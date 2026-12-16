@@ -1,6 +1,8 @@
 import SwiftUI
 import AVFoundation
 import SceneKit
+import CoreMotion
+import CoreImage
 import simd
 
 @main
@@ -10,9 +12,27 @@ struct Scan3DApp: App {
 
 struct ContentView: View {
     @StateObject private var s = Scanner()
+    @State private var show3D = false
+
     var body: some View {
         VStack(spacing: 8) {
-            SceneView(scene: s.scene, pointOfView: s.eye, options: [.allowsCameraControl])
+            ZStack {
+                Color.black
+                if show3D {
+                    SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
+                } else {
+                    if let img = s.preview {
+                        Image(decorative: img, scale: 1, orientation: .up)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                    AROverlayView(scene: s.scene, pointOfView: s.arEye)
+                        .aspectRatio(s.aspect, contentMode: .fit)
+                }
+            }
+            .clipped()
+
+            Toggle("Xem đám mây 3D", isOn: $show3D).padding(.horizontal)
             Text(s.status).font(.footnote).monospacedDigit()
             slider("Gần", $s.near, 150...500)
             slider("Xa", $s.far, 200...800)
@@ -29,11 +49,32 @@ struct ContentView: View {
         .padding(.bottom)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true; s.start() }
     }
+
     func slider(_ name: String, _ v: Binding<Float>, _ r: ClosedRange<Float>) -> some View {
         HStack {
             Text("\(name) \(Int(v.wrappedValue)) mm").font(.caption).frame(width: 100, alignment: .leading)
             Slider(value: v, in: r)
         }.padding(.horizontal)
+    }
+}
+
+struct AROverlayView: UIViewRepresentable {
+    let scene: SCNScene
+    let pointOfView: SCNNode
+
+    func makeUIView(context: Context) -> SCNView {
+        let v = SCNView()
+        v.scene = scene
+        v.pointOfView = pointOfView
+        v.backgroundColor = .clear
+        v.isOpaque = false
+        v.allowsCameraControl = false
+        v.autoenablesDefaultLighting = false
+        return v
+    }
+
+    func updateUIView(_ v: SCNView, context: Context) {
+        v.pointOfView = pointOfView
     }
 }
 
@@ -44,38 +85,59 @@ enum Format: String, CaseIterable {
 struct Voxel { var p = SIMD3<Float>(), n = SIMD3<Float>(); var c: Float = 0 }
 struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
 
-final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
+final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
     @Published var near: Float = 200
     @Published var far: Float = 450
     @Published var radius: Float = 120
     @Published var status = "Đang mở camera..."
     @Published var scanning = false
     @Published var file: URL?
+    @Published var preview: CGImage?
+    @Published var aspect: CGFloat = 3.0 / 4.0
 
     let scene = SCNScene()
-    let eye = SCNNode()
-    private let liveNode = SCNNode(), modelNode = SCNNode()
+    let arEye = SCNNode()
+    let inspectEye = SCNNode()
+
+    private let liveNode = SCNNode()
+    private let modelNode = SCNNode()
     private let session = AVCaptureSession()
-    private let output = AVCaptureDepthDataOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let depthOutput = AVCaptureDepthDataOutput()
+    private var sync: AVCaptureDataOutputSynchronizer?
     private let queue = DispatchQueue(label: "scan")
+    private let motion = CMMotionManager()
+    private let ciContext = CIContext()
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
+    private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
+    private var lastQuat: simd_quatf?
     private var recording = false
     private var frame = 0
 
+    // Chuyển đổi giữa hệ tọa độ camera (+X phải, +Y xuống, +Z tới) và SceneKit (+X phải, +Y lên, -Z tới)
+    private let flipMat = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
+    // Chuyển đổi giữa hệ tọa độ thiết bị CoreMotion (+X phải, +Y lên, +Z ra màn hình) và camera chân dung
+    private let camFromDev = simd_float3x3(diagonal: SIMD3<Float>(-1, -1, 1))
+
     override init() {
         super.init()
-        scene.background.contents = UIColor.black
-        eye.camera = SCNCamera()
-        eye.camera?.zNear = 0.01
-        eye.position = SCNVector3(0, 0, 0.1)
-        scene.rootNode.addChildNode(eye)
-        let root = SCNNode()
-        root.eulerAngles.z = -.pi / 2
-        root.addChildNode(liveNode)
-        root.addChildNode(modelNode)
-        scene.rootNode.addChildNode(root)
+        scene.background.contents = UIColor.clear
+
+        arEye.camera = SCNCamera()
+        arEye.camera?.zNear = 0.01
+        arEye.camera?.zFar = 5.0
+        scene.rootNode.addChildNode(arEye)
+
+        inspectEye.camera = SCNCamera()
+        inspectEye.camera?.zNear = 0.01
+        inspectEye.camera?.zFar = 5.0
+        inspectEye.position = SCNVector3(0, 0, 0.1)
+        scene.rootNode.addChildNode(inspectEye)
+
+        scene.rootNode.addChildNode(liveNode)
+        scene.rootNode.addChildNode(modelNode)
     }
 
     func start() {
@@ -87,14 +149,37 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private func setup() {
         if session.isRunning { return }
         guard let dev = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front),
-              let input = try? AVCaptureDeviceInput(device: dev) else { return }
+              let input = try? AVCaptureDeviceInput(device: dev) else {
+            DispatchQueue.main.async { self.status = "Không tìm thấy camera TrueDepth" }
+            return
+        }
+
+        if motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive {
+            motion.deviceMotionUpdateInterval = 1.0 / 60.0
+            motion.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+        }
+
         session.beginConfiguration()
         session.sessionPreset = .vga640x480
-        session.addInput(input)
-        session.addOutput(output)
-        output.isFilteringEnabled = false
-        output.alwaysDiscardsLateDepthData = true
-        output.setDelegate(self, callbackQueue: queue)
+        if session.canAddInput(input) { session.addInput(input) }
+
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+
+        depthOutput.isFilteringEnabled = false
+        depthOutput.alwaysDiscardsLateDepthData = true
+        if session.canAddOutput(depthOutput) { session.addOutput(depthOutput) }
+
+        if let vc = videoOutput.connection(with: .video) ?? videoOutput.connections.first {
+            if vc.isVideoOrientationSupported { vc.videoOrientation = .portrait }
+            if vc.isVideoMirroringSupported { vc.isVideoMirrored = false }
+        }
+        if let dc = depthOutput.connection(with: .depthData) ?? depthOutput.connections.first {
+            if dc.isVideoOrientationSupported { dc.videoOrientation = .portrait }
+            if dc.isVideoMirroringSupported { dc.isVideoMirrored = false }
+        }
+
         let best = dev.activeFormat.supportedDepthDataFormats
             .filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat32 }
             .max { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
@@ -104,32 +189,76 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             dev.unlockForConfiguration()
         }
         session.commitConfiguration()
+
+        sync = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOutput, depthOutput])
+        sync?.setDelegate(self, queue: queue)
         session.startRunning()
     }
 
     func toggle() {
         scanning.toggle()
         let on = scanning
+        if !on { self.file = nil }
         queue.async {
             self.recording = on
-            if !on { self.file = nil; self.write(.plyBinary, name: "goc") }
+            if on {
+                self.lastQuat = self.currentQuat()
+            } else {
+                self.write(.plyBinary, name: "goc")
+            }
         }
     }
 
     func reset() {
         queue.async {
             self.model = [:]
+            self.modelSum = SIMD3<Float>()
             self.pose = matrix_identity_float4x4
-            DispatchQueue.main.async { self.modelNode.geometry = nil; self.file = nil }
+            self.lastQuat = self.currentQuat()
+            DispatchQueue.main.async {
+                self.modelNode.geometry = nil
+                self.file = nil
+                self.arEye.simdTransform = matrix_identity_float4x4
+                self.inspectEye.position = SCNVector3(0, 0, 0.1)
+            }
         }
     }
 
     func export(_ f: Format) { queue.async { self.write(f, name: "scan") } }
 
-    func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
-                         timestamp: CMTime, connection: AVCaptureConnection) {
+    private func currentQuat() -> simd_quatf? {
+        guard let q = motion.deviceMotion?.attitude.quaternion else { return nil }
+        return simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
+    }
+
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
         frame += 1
-        let data = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+
+        var cgImage: CGImage?
+        var imgAspect: CGFloat?
+        if frame % 2 == 0,
+           let vData = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+           !vData.sampleBufferDropped,
+           let pb = CMSampleBufferGetImageBuffer(vData.sampleBuffer) {
+            let ci = CIImage(cvPixelBuffer: pb)
+            cgImage = ciContext.createCGImage(ci, from: ci.extent)
+            let vw = CVPixelBufferGetWidth(pb), vh = CVPixelBufferGetHeight(pb)
+            if vh > 0 { imgAspect = CGFloat(vw) / CGFloat(vh) }
+        }
+
+        guard let dData = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
+              !dData.depthDataDropped else {
+            if let cgImage {
+                DispatchQueue.main.async {
+                    self.preview = cgImage
+                    if let imgAspect { self.aspect = imgAspect }
+                }
+            }
+            return
+        }
+
+        let data = dData.depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         guard let cal = data.cameraCalibrationData else { return }
         let map = data.depthDataMap
         CVPixelBufferLockBaseAddress(map, .readOnly)
@@ -140,6 +269,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let k = cal.intrinsicMatrix
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
+        let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
         let (lo, hi, rad) = (near / 1000, far / 1000, radius / 1000)
 
         func depth(_ x: Int, _ y: Int) -> Float {
@@ -167,31 +297,87 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         var message = "Xem trước: \(samples.count) điểm"
         if recording && samples.count > 300 {
-            if model.isEmpty || align(samples, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
+            let qNow = currentQuat()
+            if model.isEmpty {
                 fuse(samples)
+                lastQuat = qNow
                 message = "Đang quét: \(model.count) điểm"
             } else {
-                message = "MẤT BÁM - xoay ngược lại một chút"
+                let pred = predictedPose(qNow: qNow)
+                if align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) ||
+                   align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
+                    fuse(samples)
+                    lastQuat = qNow
+                    message = "Đang quét: \(model.count) điểm"
+                } else {
+                    message = "MẤT BÁM - xoay chậm lại về vị trí cũ"
+                }
             }
         }
-        if frame % 3 == 0 {
-            let live = recording ? [] : samples.map { flip($0.p) - SIMD3(0, 0, -(lo + hi) / 2) }
-            let shown = model.values.filter { $0.c >= 2 }.map { flip($0.p / $0.c) - SIMD3(0, 0, -(lo + hi) / 2) }
-            let a = cloud(live, .green), b = cloud(shown, .white)
-            DispatchQueue.main.async {
-                self.liveNode.geometry = a
-                self.modelNode.geometry = b
+
+        let currentEye = flipMat * pose * flipMat
+        let centerScn = model.isEmpty
+            ? SIMD3<Float>(0, 0, -(lo + hi) / 2)
+            : flip(modelSum / Float(model.count))
+
+        var liveGeo: SCNGeometry?
+        var modelGeo: SCNGeometry?
+        let updateCloud = (frame % 3 == 0)
+        if updateCloud {
+            let live = recording ? [] : samples.map {
+                let p4 = pose * SIMD4($0.p, 1)
+                return flip(SIMD3(p4.x, p4.y, p4.z))
+            }
+            let shown = model.values.filter { $0.c >= 2 }.map { flip($0.p / $0.c) }
+            liveGeo = cloud(live, .green)
+            modelGeo = cloud(shown, .white)
+        }
+
+        let modelCount = model.count
+        DispatchQueue.main.async {
+            if let cgImage { self.preview = cgImage }
+            if let imgAspect { self.aspect = imgAspect }
+            self.arEye.camera?.fieldOfView = yfov
+            self.arEye.simdTransform = currentEye
+            if updateCloud {
+                self.liveNode.geometry = liveGeo
+                self.modelNode.geometry = modelGeo
                 self.status = message
+                if modelCount < 500 {
+                    self.inspectEye.position = SCNVector3(centerScn.x, centerScn.y, centerScn.z + 0.35)
+                }
             }
         }
     }
 
+    private func predictedPose(qNow: simd_quatf?) -> simd_float4x4 {
+        guard let q0 = lastQuat, let q1 = qNow, !model.isEmpty else { return pose }
+        let rDevDelta = simd_float3x3(q0.inverse * q1)
+        let rCamDelta = camFromDev * rDevDelta * camFromDev
+        let rOld = simd_float3x3(
+            SIMD3(pose.columns.0.x, pose.columns.0.y, pose.columns.0.z),
+            SIMD3(pose.columns.1.x, pose.columns.1.y, pose.columns.1.z),
+            SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
+        )
+        let rNew = rOld * rCamDelta
+        let cWorld = modelSum / Float(model.count)
+        let cCam4 = pose.inverse * SIMD4(cWorld, 1)
+        let tNew = cWorld - rNew * SIMD3(cCam4.x, cCam4.y, cCam4.z)
+        return simd_float4x4(
+            SIMD4(rNew.columns.0, 0),
+            SIMD4(rNew.columns.1, 0),
+            SIMD4(rNew.columns.2, 0),
+            SIMD4(tNew, 1)
+        )
+    }
+
     // ICP point-to-plane: khớp khung mới vào mô hình đã có
-    private func align(_ samples: [Sample], fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Bool {
+    private func align(_ samples: [Sample], initPose: simd_float4x4,
+                       fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Bool {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
-        let toCam = pose.inverse
+        let toCam = initPose.inverse
         func cell(_ world: SIMD3<Float>) -> (Int, Float)? {
             let q = toCam * SIMD4(world, 1)
             guard q.z > 0.05 else { return nil }
@@ -203,7 +389,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             if let (i, z) = cell(p), z < zbuf[i] { zbuf[i] = z; ref[i] = Sample(p: p, n: n) }
         }
 
-        var t = pose
+        var t = initPose
         var rms: Float = 1
         var count = 0
         for _ in 0..<8 {
@@ -211,7 +397,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
-                guard let (i, _) = cell(q), let m = ref[i], simd_distance(q, m.p) < 0.01,
+                guard let (i, _) = cell(q), let m = ref[i], simd_distance(q, m.p) < 0.015,
                       simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.7 else { continue }
                 pairs.append((q, m))
                 center += q
@@ -257,6 +443,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let p = SIMD3(p4.x, p4.y, p4.z)
             let key = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
             var v = model[key] ?? Voxel()
+            if v.c == 0 { modelSum += p }
             if v.c < 50 { v.p += p; v.n += SIMD3(n4.x, n4.y, n4.z); v.c += 1 }
             model[key] = v
         }
