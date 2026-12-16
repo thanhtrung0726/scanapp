@@ -1,0 +1,15 @@
+name: Scan3D
+targets:
+  Scan3D:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.scan3d
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+    scheme: {}
