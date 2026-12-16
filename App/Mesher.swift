@@ -9,16 +9,26 @@ struct MeshData {
     var indices: [Int32] = []
 }
 
+struct TSDFSnapshot {
+    let voxelSize: Float
+    let origin: SIMD3<Float>
+    let x0: Int, x1: Int
+    let y0: Int, y1: Int
+    let z0: Int, z1: Int
+    let sdf: [Float]
+    let weight: [UInt8]
+}
+
 final class TSDFMesher {
-    let n = 160
-    let voxelSize: Float = 0.002 // 2 mm -> 32 cm cube
-    let trunc: Float = 0.006     // 6 mm truncation
+    let n = 128
+    let voxelSize: Float = 0.0025 // 2.5 mm -> 32 cm cube
+    let trunc: Float = 0.0075     // 7.5 mm truncation
 
     private var sdf: [Float]
     private var weight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 160)
+    private var minB = SIMD3<Int>(repeating: 128)
     private var maxB = SIMD3<Int>(repeating: 0)
 
     private static let cubeEdges: [(Int, Int)] = [
@@ -67,7 +77,7 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0015
+        let step: Float = 0.002
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -104,32 +114,71 @@ final class TSDFMesher {
         }
     }
 
-    func extractMesh(minWeight: UInt8 = 2, smoothPasses: Int = 1) -> MeshData {
+    func makeSnapshot() -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
-            return MeshData()
+            return nil
+        }
+        let x0 = max(0, minB.x - 1), x1 = min(n, maxB.x + 2)
+        let y0 = max(0, minB.y - 1), y1 = min(n, maxB.y + 2)
+        let z0 = max(0, minB.z - 1), z1 = min(n, maxB.z + 2)
+        let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
+        guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
+
+        let count = sx * sy * sz
+        var subSdf = [Float](repeating: 1.0, count: count)
+        var subWeight = [UInt8](repeating: 0, count: count)
+
+        for z in z0..<z1 {
+            let dzBase = (z - z0) * sy
+            let szBase = z * n
+            for y in y0..<y1 {
+                let dBase = (dzBase + (y - y0)) * sx
+                let sBase = (szBase + y) * n + x0
+                for dx in 0..<sx {
+                    subSdf[dBase + dx] = sdf[sBase + dx]
+                    subWeight[dBase + dx] = weight[sBase + dx]
+                }
+            }
         }
 
-        let x0 = max(1, minB.x - 1), x1 = min(n - 2, maxB.x + 1)
-        let y0 = max(1, minB.y - 1), y1 = min(n - 2, maxB.y + 1)
-        let z0 = max(1, minB.z - 1), z1 = min(n - 2, maxB.z + 1)
+        return TSDFSnapshot(
+            voxelSize: voxelSize,
+            origin: origin,
+            x0: x0, x1: x1,
+            y0: y0, y1: y1,
+            z0: z0, z1: z1,
+            sdf: subSdf,
+            weight: subWeight
+        )
+    }
+
+    func extractMesh(minWeight: UInt8 = 2, smoothPasses: Int = 1) -> MeshData {
+        guard let snap = makeSnapshot() else { return MeshData() }
+        return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses)
+    }
+
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 2, smoothPasses: Int = 1) -> MeshData {
+        let sx = snap.x1 - snap.x0
+        let sy = snap.y1 - snap.y0
+        let sz = snap.z1 - snap.z0
+        let strideZ = sx * sy
 
         var vertices: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var cellMap: [Int: Int32] = [:]
 
         var cornerSdf = [Float](repeating: 0, count: 8)
-        for z in z0..<z1 {
-            let zBase = z * n
-            for y in y0..<y1 {
-                let yBase = (zBase + y) * n
-                for x in x0..<x1 {
+        for z in 1..<(sz - 1) {
+            for y in 1..<(sy - 1) {
+                let rowBase = (z * sy + y) * sx
+                for x in 1..<(sx - 1) {
                     var valid = true
                     var negCount = 0
                     for c in 0..<8 {
-                        let o = Self.cornerOffsets[c]
-                        let ci = ((z + o.z) * n + (y + o.y)) * n + (x + o.x)
-                        if weight[ci] < minWeight { valid = false; break }
-                        let val = sdf[ci]
+                        let o = cornerOffsets[c]
+                        let ci = ((z + o.z) * sy + (y + o.y)) * sx + (x + o.x)
+                        if snap.weight[ci] < minWeight { valid = false; break }
+                        let val = snap.sdf[ci]
                         cornerSdf[c] = val
                         if val < 0 { negCount += 1 }
                     }
@@ -137,11 +186,11 @@ final class TSDFMesher {
 
                     var avg = SIMD3<Float>()
                     var hits: Float = 0
-                    for (a, b) in Self.cubeEdges {
+                    for (a, b) in cubeEdges {
                         let sa = cornerSdf[a], sb = cornerSdf[b]
                         if (sa < 0) != (sb < 0) {
                             let t = sa / (sa - sb)
-                            let oa = Self.cornerOffsets[a], ob = Self.cornerOffsets[b]
+                            let oa = cornerOffsets[a], ob = cornerOffsets[b]
                             let pa = SIMD3<Float>(Float(oa.x), Float(oa.y), Float(oa.z))
                             let pb = SIMD3<Float>(Float(ob.x), Float(ob.y), Float(ob.z))
                             avg += pa + (pb - pa) * t
@@ -150,12 +199,15 @@ final class TSDFMesher {
                     }
                     guard hits > 0 else { continue }
                     let localPos = avg / hits
-                    let worldPos = origin + (SIMD3<Float>(Float(x), Float(y), Float(z)) + localPos) * voxelSize
+                    let gxGlobal = Float(snap.x0 + x)
+                    let gyGlobal = Float(snap.y0 + y)
+                    let gzGlobal = Float(snap.z0 + z)
+                    let worldPos = snap.origin + (SIMD3<Float>(gxGlobal, gyGlobal, gzGlobal) + localPos) * snap.voxelSize
 
-                    let idx = yBase + x
-                    let gx = sdf[idx + 1] - sdf[idx - 1]
-                    let gy = sdf[idx + n] - sdf[idx - n]
-                    let gz = sdf[idx + n * n] - sdf[idx - n * n]
+                    let idx = rowBase + x
+                    let gx = snap.sdf[idx + 1] - snap.sdf[idx - 1]
+                    let gy = snap.sdf[idx + sx] - snap.sdf[idx - sx]
+                    let gz = snap.sdf[idx + strideZ] - snap.sdf[idx - strideZ]
                     let g = SIMD3<Float>(gx, gy, gz)
                     let nrm = simd_length(g) > 1e-6 ? simd_normalize(g) : SIMD3<Float>(0, 0, -1)
 
@@ -179,52 +231,47 @@ final class TSDFMesher {
             }
         }
 
-        for z in z0..<z1 {
-            for y in y0..<y1 {
-                for x in x0..<x1 {
-                    let idx = (z * n + y) * n + x
-                    let s0 = sdf[idx]
+        for z in 1..<(sz - 1) {
+            for y in 1..<(sy - 1) {
+                let rowBase = (z * sy + y) * sx
+                for x in 1..<(sx - 1) {
+                    let idx = rowBase + x
+                    let s0 = snap.sdf[idx]
 
                     // +X edge
-                    if x + 1 < n && y > 0 && z > 0 {
-                        let s1 = sdf[idx + 1]
-                        if (s0 < 0) != (s1 < 0) {
-                            emitQuad(
-                                cellMap[((z - 1) * n + (y - 1)) * n + x],
-                                cellMap[((z - 1) * n + y) * n + x],
-                                cellMap[(z * n + y) * n + x],
-                                cellMap[(z * n + (y - 1)) * n + x],
-                                flipOrder: s0 >= 0
-                            )
-                        }
+                    let sx1 = snap.sdf[idx + 1]
+                    if (s0 < 0) != (sx1 < 0) {
+                        emitQuad(
+                            cellMap[((z - 1) * sy + (y - 1)) * sx + x],
+                            cellMap[((z - 1) * sy + y) * sx + x],
+                            cellMap[(z * sy + y) * sx + x],
+                            cellMap[(z * sy + (y - 1)) * sx + x],
+                            flipOrder: s0 >= 0
+                        )
                     }
 
                     // +Y edge
-                    if y + 1 < n && x > 0 && z > 0 {
-                        let s1 = sdf[idx + n]
-                        if (s0 < 0) != (s1 < 0) {
-                            emitQuad(
-                                cellMap[((z - 1) * n + y) * n + (x - 1)],
-                                cellMap[(z * n + y) * n + (x - 1)],
-                                cellMap[(z * n + y) * n + x],
-                                cellMap[((z - 1) * n + y) * n + x],
-                                flipOrder: s0 >= 0
-                            )
-                        }
+                    let sy1 = snap.sdf[idx + sx]
+                    if (s0 < 0) != (sy1 < 0) {
+                        emitQuad(
+                            cellMap[((z - 1) * sy + y) * sx + (x - 1)],
+                            cellMap[(z * sy + y) * sx + (x - 1)],
+                            cellMap[(z * sy + y) * sx + x],
+                            cellMap[((z - 1) * sy + y) * sx + x],
+                            flipOrder: s0 >= 0
+                        )
                     }
 
                     // +Z edge
-                    if z + 1 < n && x > 0 && y > 0 {
-                        let s1 = sdf[idx + n * n]
-                        if (s0 < 0) != (s1 < 0) {
-                            emitQuad(
-                                cellMap[(z * n + (y - 1)) * n + (x - 1)],
-                                cellMap[(z * n + (y - 1)) * n + x],
-                                cellMap[(z * n + y) * n + x],
-                                cellMap[(z * n + y) * n + (x - 1)],
-                                flipOrder: s0 >= 0
-                            )
-                        }
+                    let sz1 = snap.sdf[idx + strideZ]
+                    if (s0 < 0) != (sz1 < 0) {
+                        emitQuad(
+                            cellMap[(z * sy + (y - 1)) * sx + (x - 1)],
+                            cellMap[(z * sy + (y - 1)) * sx + x],
+                            cellMap[(z * sy + y) * sx + x],
+                            cellMap[(z * sy + y) * sx + (x - 1)],
+                            flipOrder: s0 >= 0
+                        )
                     }
                 }
             }
@@ -239,7 +286,7 @@ final class TSDFMesher {
         return mesh
     }
 
-    private func smooth(_ mesh: inout MeshData, passes: Int) {
+    private static func smooth(_ mesh: inout MeshData, passes: Int) {
         let vCount = mesh.vertices.count
         var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         var cnt = [Float](repeating: 0, count: vCount)
@@ -261,7 +308,6 @@ final class TSDFMesher {
             }
         }
 
-        // Recompute smooth vertex normals from averaged face normals
         var nSum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         for k in stride(from: 0, to: mesh.indices.count, by: 3) {
             let i0 = Int(mesh.indices[k])

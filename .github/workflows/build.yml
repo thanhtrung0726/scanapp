@@ -5,8 +5,12 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen
-      - run: xcodegen generate
+      - run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xcodegen.zip
+          unzip -q xcodegen.zip -d xcodegen_bin
+          XCODEGEN_BIN=$(find xcodegen_bin -name xcodegen -type f | head -n 1)
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" generate
       - run: xcodebuild -project Scan3D.xcodeproj -scheme Scan3D -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - run: |
           mkdir Payload
