@@ -26,7 +26,38 @@ struct ContentView: View {
             ZStack {
                 Color.black
                 if s.phase == .finished {
-                    SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
+                    ModelInspectView(scene: s.scene, pointOfView: s.inspectEye, lassoMode: s.isLassoMode) { pts, size, cam in
+                        s.applyLasso(pts, size, cam)
+                    }
+                    VStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            Picker("Chế độ", selection: $s.isLassoMode) {
+                                Text("Xoay 3D").tag(false)
+                                Text("Khoanh chọn").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 190)
+                            Spacer()
+                            Button("Hoàn tác") { s.undoEdit() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!s.canUndo || s.isEditing)
+                        }
+                        if s.isLassoMode {
+                            HStack(spacing: 8) {
+                                Button(s.lassoFrontOnly ? "Mặt trước" : "Xuyên thấu") { s.lassoFrontOnly.toggle() }
+                                Button(s.lassoSubtract ? "− Trừ" : "+ Cộng") { s.lassoSubtract.toggle() }
+                                if s.selectedCount > 0 {
+                                    Button("Bỏ chọn") { s.clearSelection() }
+                                }
+                                Spacer()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
                 } else {
                     CameraPreviewView(session: s.session) { s.volumePressed() }
                         .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -62,6 +93,28 @@ struct ContentView: View {
                     .controlSize(.large)
 
             case .finished:
+                HStack(spacing: 10) {
+                    Menu("Xóa nhiễu") {
+                        Button("Xóa vùng chọn") { s.deleteSelectedRegion(keepOnly: false) }
+                        Button("Giữ vùng chọn (xóa ngoài)") { s.deleteSelectedRegion(keepOnly: true) }
+                        Button("Tự dọn mảnh nhiễu rời") { s.cleanIsolatedNoise() }
+                    }
+                    Menu("Làm kín") {
+                        Button("Vá lỗ vùng chọn") { s.fillMeshHoles(selectedOnly: true) }
+                        Button("Tự vá các lỗ nhỏ") { s.fillMeshHoles(selectedOnly: false) }
+                    }
+                    Menu("Chỉnh hình học") {
+                        Button("Mặt phẳng") { s.applyGeometryTool(.plane) }
+                        Button("Đường thẳng / Cạnh") { s.applyGeometryTool(.line) }
+                        Button("Mặt cong (làm mượt)") { s.applyGeometryTool(.curve) }
+                        Button("Hình tròn (lỗ / viền)") { s.applyGeometryTool(.circle) }
+                        Button("Hình trụ (mặt ống)") { s.applyGeometryTool(.cylinder) }
+                        Button("Hình cầu") { s.applyGeometryTool(.sphere) }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(s.isEditing)
+
                 HStack(spacing: 20) {
                     Menu("Xuất file") {
                         ForEach(Format.allCases, id: \.self) { f in
@@ -243,6 +296,126 @@ struct AROverlayView: UIViewRepresentable {
     }
 }
 
+final class LassoOverlayUIView: UIView {
+    var onFinish: (([CGPoint]) -> Void)?
+    private var points: [CGPoint] = []
+    private let shape = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        shape.strokeColor = UIColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 1.0).cgColor
+        shape.fillColor = UIColor(red: 1.0, green: 0.62, blue: 0.18, alpha: 0.15).cgColor
+        shape.lineWidth = 2
+        shape.lineJoin = .round
+        shape.lineDashPattern = [6, 4]
+        layer.addSublayer(shape)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func redraw() {
+        guard let first = points.first else { shape.path = nil; return }
+        let path = UIBezierPath()
+        path.move(to: first)
+        for p in points.dropFirst() { path.addLine(to: p) }
+        path.close()
+        shape.path = path.cgPath
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first else { return }
+        points = [t.location(in: self)]
+        redraw()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first else { return }
+        let p = t.location(in: self)
+        if let last = points.last, hypot(p.x - last.x, p.y - last.y) < 2 { return }
+        points.append(p)
+        redraw()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let pts = points
+        points = []
+        redraw()
+        if pts.count >= 4 { onFinish?(pts) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        points = []
+        redraw()
+    }
+}
+
+final class InspectHostView: UIView {
+    let scnView = SCNView()
+    let lasso = LassoOverlayUIView()
+    var onLasso: (([CGPoint], CGSize, CameraProjection) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        scnView.backgroundColor = UIColor(white: 0.08, alpha: 1.0)
+        scnView.autoenablesDefaultLighting = false
+        addSubview(scnView)
+        addSubview(lasso)
+        lasso.onFinish = { [weak self] pts in self?.finishLasso(pts) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scnView.frame = bounds
+        lasso.frame = bounds
+    }
+
+    private func finishLasso(_ pts: [CGPoint]) {
+        guard let pov = scnView.pointOfView else { return }
+        let camWorld = pov.presentation.simdWorldTransform
+        func proj(_ c: SIMD3<Float>) -> CGPoint {
+            let w = camWorld * SIMD4<Float>(c, 1)
+            let p = scnView.projectPoint(SCNVector3(w.x, w.y, w.z))
+            return CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
+        }
+        let p0 = proj(SIMD3<Float>(0, 0, -1))
+        let px = proj(SIMD3<Float>(0.2, 0, -1))
+        let py = proj(SIMD3<Float>(0, 0.2, -1))
+        let cam = CameraProjection(
+            viewMat: camWorld.inverse,
+            cx: Float(p0.x), cy: Float(p0.y),
+            fx: Float(px.x - p0.x) / 0.2,
+            fy: Float(py.y - p0.y) / 0.2
+        )
+        onLasso?(pts, bounds.size, cam)
+    }
+}
+
+struct ModelInspectView: UIViewRepresentable {
+    let scene: SCNScene
+    let pointOfView: SCNNode
+    let lassoMode: Bool
+    let onLasso: ([CGPoint], CGSize, CameraProjection) -> Void
+
+    func makeUIView(context: Context) -> InspectHostView {
+        let v = InspectHostView()
+        v.scnView.scene = scene
+        v.scnView.pointOfView = pointOfView
+        v.scnView.allowsCameraControl = !lassoMode
+        v.lasso.isUserInteractionEnabled = lassoMode
+        v.onLasso = onLasso
+        return v
+    }
+
+    func updateUIView(_ v: InspectHostView, context: Context) {
+        v.scnView.allowsCameraControl = !lassoMode
+        v.lasso.isUserInteractionEnabled = lassoMode
+        v.onLasso = onLasso
+    }
+}
+
 enum Format: String, CaseIterable {
     case stl = "STL (Mesh)"
     case obj = "OBJ (Mesh)"
@@ -260,6 +433,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     @Published var phase: ScanPhase = .idle
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
+    @Published var isLassoMode = false
+    @Published var lassoFrontOnly = true
+    @Published var lassoSubtract = false
+    @Published var selectedCount = 0
+    @Published var canUndo = false
+    @Published var isEditing = false
+
+    private var meshOffsetScn = SIMD3<Float>()
+    private var selectedVertices = Set<Int>()
+    private var undoStack: [MeshData] = []
+    private var meshEdited = false
 
     let scene = SCNScene()
     let arEye = SCNNode()
@@ -397,6 +581,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let chosenDepth = depth
         phase = .scanning
         file = nil
+        isLassoMode = false
+        selectedCount = 0
+        canUndo = false
+        isEditing = false
 
         queue.async {
             self.scanGeneration += 1
@@ -412,6 +600,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.mesher.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
+            self.selectedVertices = []
+            self.undoStack = []
+            self.meshEdited = false
             self.pose = matrix_identity_float4x4
             self.lastKeyframePose = matrix_identity_float4x4
             self.keyframeCount = 0
@@ -459,6 +650,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.queue.async {
                     if self.scanGeneration == gen {
                         self.lastMesh = finalMesh
+                        self.meshOffsetScn = -centerScn
+                        self.selectedVertices = []
+                        self.undoStack = []
+                        self.meshEdited = false
                         self.write(.plyBinary, name: "goc")
                     }
                 }
@@ -469,6 +664,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     func reset() {
         phase = .idle
         file = nil
+        isLassoMode = false
+        selectedCount = 0
+        canUndo = false
+        isEditing = false
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
@@ -482,6 +681,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.mesher.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
+            self.selectedVertices = []
+            self.undoStack = []
+            self.meshEdited = false
             self.pose = matrix_identity_float4x4
             self.lastKeyframePose = matrix_identity_float4x4
             self.keyframeCount = 0
@@ -497,6 +699,138 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     func export(_ f: Format) { queue.async { self.write(f, name: "scan") } }
+
+    // MARK: - Hậu kỳ mesh (chạy trên queue để đồng bộ với lastMesh)
+
+    private func runEdit(_ label: String, _ work: @escaping () -> Void) {
+        guard phase == .finished, !isEditing else { return }
+        isEditing = true
+        status = label
+        queue.async { work() }
+    }
+
+    private func pushUndo() {
+        undoStack.append(lastMesh)
+        if undoStack.count > 8 { undoStack.removeFirst() }
+    }
+
+    private func publishEdit(_ msg: String) {
+        let mesh = lastMesh
+        let sel = selectedVertices
+        let offset = meshOffsetScn
+        let mask = MeshEditor.selectedTriangleMask(mesh: mesh, selectedVertices: sel)
+        let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, offset: offset,
+                                               alpha: 1.0, selectedTriangles: mask)
+        let count = sel.count
+        let undo = !undoStack.isEmpty
+        DispatchQueue.main.async {
+            self.isEditing = false
+            guard self.phase == .finished else { return }
+            self.modelNode.geometry = geo
+            self.selectedCount = count
+            self.canUndo = undo
+            self.status = msg
+            self.file = nil
+        }
+    }
+
+    func applyLasso(_ pts: [CGPoint], _ size: CGSize, _ cam: CameraProjection) {
+        let front = lassoFrontOnly, sub = lassoSubtract
+        runEdit("Đang chọn...") {
+            self.selectedVertices = MeshEditor.lassoSelect(
+                mesh: self.lastMesh, lasso: pts, viewport: size, cam: cam,
+                flip: { self.flip($0) }, offsetScn: self.meshOffsetScn,
+                frontOnly: front, subtract: sub, current: self.selectedVertices)
+            self.publishEdit("Đã chọn \(self.selectedVertices.count) điểm")
+        }
+    }
+
+    func clearSelection() {
+        runEdit("Đang bỏ chọn...") {
+            self.selectedVertices = []
+            self.publishEdit("Đã bỏ chọn")
+        }
+    }
+
+    func undoEdit() {
+        runEdit("Đang hoàn tác...") {
+            guard let prev = self.undoStack.popLast() else {
+                self.publishEdit("Không còn bước để hoàn tác")
+                return
+            }
+            self.lastMesh = prev
+            self.selectedVertices = []
+            self.meshEdited = !self.undoStack.isEmpty
+            self.publishEdit("Đã hoàn tác: \(prev.indices.count / 3) mặt")
+        }
+    }
+
+    func deleteSelectedRegion(keepOnly: Bool) {
+        runEdit("Đang xóa...") {
+            guard !self.selectedVertices.isEmpty else {
+                self.publishEdit("Hãy khoanh chọn vùng trước")
+                return
+            }
+            let (m, removed) = MeshEditor.deleteSelection(self.lastMesh, selectedVertices: self.selectedVertices,
+                                                         keepSelectedOnly: keepOnly)
+            if removed > 0 {
+                self.pushUndo()
+                self.lastMesh = m
+                self.meshEdited = true
+            }
+            self.selectedVertices = []
+            self.publishEdit("Đã xóa \(removed) mặt, còn \(self.lastMesh.indices.count / 3) mặt")
+        }
+    }
+
+    func cleanIsolatedNoise() {
+        runEdit("Đang dọn nhiễu rời...") {
+            let (m, removed) = MeshEditor.removeIsolatedNoise(self.lastMesh)
+            if removed > 0 {
+                self.pushUndo()
+                self.lastMesh = m
+                self.meshEdited = true
+                self.selectedVertices = []
+            }
+            self.publishEdit(removed > 0 ? "Đã dọn \(removed) mặt nhiễu rời" : "Không có mảnh nhiễu rời")
+        }
+    }
+
+    func fillMeshHoles(selectedOnly: Bool) {
+        runEdit("Đang vá lỗ...") {
+            if selectedOnly && self.selectedVertices.isEmpty {
+                self.publishEdit("Hãy khoanh chọn quanh lỗ cần vá")
+                return
+            }
+            let sel: Set<Int> = selectedOnly ? self.selectedVertices : []
+            let (m, filled) = MeshEditor.fillHoles(self.lastMesh, selectedVertices: sel)
+            if filled > 0 {
+                self.pushUndo()
+                self.lastMesh = m
+                self.meshEdited = true
+                self.selectedVertices = []
+            }
+            self.publishEdit(filled > 0 ? "Đã vá \(filled) lỗ" : "Không tìm thấy lỗ phù hợp")
+        }
+    }
+
+    func applyGeometryTool(_ kind: GeometryToolKind) {
+        runEdit("Đang khớp hình học...") {
+            guard !self.selectedVertices.isEmpty else {
+                self.publishEdit("Hãy khoanh chọn vùng trước")
+                return
+            }
+            guard let result = MeshEditor.apply(kind, mesh: self.lastMesh, selected: self.selectedVertices) else {
+                self.publishEdit("Không khớp được - chọn vùng rõ hơn")
+                return
+            }
+            let (m, msg) = result
+            self.pushUndo()
+            self.lastMesh = m
+            self.meshEdited = true
+            self.publishEdit(msg)
+        }
+    }
 
     private func currentQuat() -> simd_quatf? {
         guard let q = motion.deviceMotion?.attitude.quaternion else { return nil }
@@ -536,6 +870,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 guard z > lo, z < hi else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
                 guard abs(a - z) < 0.0040, abs(b - z) < 0.0040, abs(c - z) < 0.0040, abs(d - z) < 0.0040 else { continue }
+                // Luật hở 2 mm: bỏ điểm nằm trên vách sâu >= 2 mm một phía (không phải dốc phẳng)
+                if max(abs(a - z), abs(b - z)) >= 0.0020 && abs(a + b - 2.0 * z) >= 0.0018 { continue }
+                if max(abs(c - z), abs(d - z)) >= 0.0020 && abs(c + d - 2.0 * z) >= 0.0018 { continue }
                 var zAvg = z, zW: Float = 1.0
                 if abs(a - z) < 0.0016 { zAvg += a; zW += 1.0 }
                 if abs(b - z) < 0.0016 { zAvg += b; zW += 1.0 }
@@ -580,7 +917,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
                     )
                     let isKeyframe = keyframeCount < 8 || kfRot >= 0.014 || kfTrans >= 0.0015
-                    if isKeyframe && rms < 0.0019 {
+                    if isKeyframe && rms < 0.0027 {
                         fuse(samples)
                         mesher.integrate(samples: samples, pose: pose)
                         lastKeyframePose = pose
@@ -818,7 +1155,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             return
         }
 
-        let pts = model.values.filter { $0.c >= 3 }.map { ($0.p / $0.c * 1000, simd_normalize($0.n)) }
+        let pts: [(SIMD3<Float>, SIMD3<Float>)]
+        if name != "goc" && meshEdited && !lastMesh.vertices.isEmpty {
+            pts = zip(lastMesh.vertices, lastMesh.normals).map { ($0 * 1000, $1) }
+        } else {
+            pts = model.values.filter { $0.c >= 3 }.map { ($0.p / $0.c * 1000, simd_normalize($0.n)) }
+        }
         guard !pts.isEmpty else { return }
         let ext: String
         switch f {

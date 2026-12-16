@@ -40,3 +40,20 @@ Sau khi bấm Dừng ở chế độ `review`, bổ sung bộ công cụ chỉnh
 2. **Xóa mesh nhiễu**: Xóa tam giác trong vùng chọn hoặc xóa cụm nhiễu rời.
 3. **Làm kín lỗ (Hole Filling)**: Khoanh hoặc chọn biên lỗ hở để đan vá mặt kín mượt.
 4. **Hiệu chỉnh & khớp hình học CAD**: Khớp mặt phẳng (Plane), đường thẳng (Line), đường cong mượt (Curve), hình tròn / trụ (Circle / Cylinder), hình cầu (Sphere) để phục vụ đo đạc và reverse engineering.
+
+
+## v5 – Lõi 1 mm + Luật hở 2 mm + Công cụ hậu kỳ (kiểu Creality / Elegoo)
+
+### Lõi quét (giữ nguyên cách quét live sáp xanh)
+- TSDF `288³` × `1.0 mm` (khối 28.8 cm), ICP chia khối không giới hạn điểm (hết mất bám ở ~400k).
+- Đỉnh Surface Nets chiếu mặt phẳng có giảm chấn: mặt phẳng/cong giữ mịn, góc vuông sắc hơn, vẫn hàn kín (không chia ô).
+- **Luật hở 2 mm**: lọc điểm trên vách sâu ≥ 2 mm, bỏ quad có cạnh ≥ 2 mm, bỏ giao cắt giả qua vách; mép hở chỉ làm mượt dọc theo mép, không bo tròn/co vào khe.
+- Cổng keyframe RMS nới lên `2.7 mm` để quét xa 500–750 mm vẫn tích hợp.
+
+### Hậu kỳ sau khi quét (màn hình Model View)
+- **Xoay 3D / Khoanh chọn**: vẽ vòng lasso bằng 1 ngón; `Mặt trước` / `Xuyên thấu`, `+ Cộng` / `− Trừ`, `Bỏ chọn`; vùng chọn tô màu cam.
+- **Hoàn tác** tối đa 8 bước.
+- **Xóa nhiễu**: Xóa vùng chọn · Giữ vùng chọn (xóa ngoài) · Tự dọn mảnh nhiễu rời.
+- **Làm kín**: Vá lỗ vùng chọn · Tự vá các lỗ nhỏ (vòng thu dần + làm mượt song-Laplacian như sáp).
+- **Chỉnh hình học**: Mặt phẳng · Đường thẳng/Cạnh (mép biên, giao tuyến 2 mặt) · Mặt cong (làm mượt) · Hình tròn (Ø) · Hình trụ (Ø) · Hình cầu (R) — có hiển thị kích thước và sai số cũ.
+- Xuất file: STL/OBJ và cả PLY/XYZ/ASC đều theo mesh đã chỉnh (file `goc_*.ply` vẫn là dữ liệu gốc).
