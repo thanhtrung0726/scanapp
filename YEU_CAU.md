@@ -1,19 +1,42 @@
-# Tổng hợp Yêu cầu & Mốc chuẩn vàng Scan3D
+# Yêu Cầu & Lộ Trình Phát Triển Scan3D (TrueDepth iOS)
 
-**Mốc chuẩn vàng số 1 (Champion Baseline)**: Commit **`efd34a0`** (`tag: v2-1.5mm`, GitHub Actions run **`49866180847`**) là bản tốt nhất và mịn nhất theo đánh giá thực tế. Mọi bản sửa đều **giữ nguyên 100% lõi lọc độ sâu, tính pháp tuyến, ICP và TSDF `1.5 mm` của `efd34a0`**.
+Mục tiêu cốt lõi: Ứng dụng quét 3D cho iPhone XS Max (camera TrueDepth) dùng cho thiết kế ngược (reverse engineering) vật thể 5–30 cm, ưu tiên **độ chính xác dưới 1 mm**, bề mặt **mịn như sáp đất nặn** (không áp texture màu), mượt mà khi quét trực tiếp.
 
 ---
 
-## 1. Vì sao `efd34a0` vượt trội các bản khác
-1. **Luồng depth trực tiếp + Pinhole thuần**: Không đồng bộ video qua CPU, không áp `LensRectifier` làm cong dữ liệu đã được Apple hiệu chỉnh thẳng.
-2. **Cổng lọc mép nhiễu chặt (`0.005`, `0.34`, `x ± 2`)**: Loại bỏ sạch điểm nhiễu góc xéo và mép răng cưa trước khi vào ICP và TSDF.
-3. **TSDF `192³` (`1.5 mm`) + Surface Nets hàn kín + Taubin 2 vòng (`0.40 / -0.42`)**: Khớp đúng sàn nhiễu thực của TrueDepth nên bề mặt sáp xanh vừa mịn đều vừa giữ chi tiết tốt, không bị rỗ hay chia ô mảng.
+## Nền Tảng Đang Dùng (Baseline `bb9e1f3` từ `efd34a0`)
 
-## 2. Những gì bổ sung trên đúng nền `efd34a0` (không đổi thuật toán lõi)
-1. **Giao diện 3 trạng thái & Thao tác gọn**:
-   - **Chờ quét**: Chỉ thanh **`Độ sâu` (200–800 mm)** + nút **`Quét`**.
-   - **Đang quét**: Chỉ nút **`Dừng`** (vẫn xem live mesh sáp xanh mượt y như `efd34a0`).
-   - **Quét xong**: Tự chuyển thẳng sang **Model View 3D** (đưa tâm vật về `(0, 0, 0)` để xoay 1 ngón cực dễ), có menu **`Xuất file`** (`STL`, `OBJ`, `PLY nhị phân`, `PLY chữ`, `XYZ`, `ASC`), tự lưu `goc_*.ply`, và nút **`Xóa`** có xác nhận **Xóa / Không**.
-2. **Phím cứng Tăng / Giảm âm lượng**: Bấm nút âm lượng bất kỳ trên cạnh iPhone để **Quét / Dừng**.
-3. **Mở trần `135k` điểm an toàn**: Tăng giới hạn neo `icpCloud` từ `15.000 -> 45.000` (cấp phát sẵn bộ nhớ `model` `262144` ô để không bị giật khi quét lớn, không ghi đè điểm trôi).
-4. **Chống tự xoay mesh ở 0.9 vòng**: Chặn bước nhảy frame đơn vượt quá `0.16 rad (~9°)` hoặc `25 mm`, và tăng tốc `reset()` chỉ xóa vùng đã quét.
+- **Kiến trúc live-mesh**: Quét trực tiếp lên TSDF voxel và tái tạo lưới Surface Nets kết hợp làm mịn Taubin mượt như sáp.
+- **Giao diện 3 trạng thái đơn giản**:
+  1. `idle`: Camera + thanh chỉnh độ sâu vùng quét + nút Bắt đầu (hỗ trợ nút âm lượng +/-).
+  2. `scanning`: Chỉ hiển thị nút Dừng (hỗ trợ nút âm lượng +/-) + mesh sáp xanh lá trực tiếp.
+  3. `review`: Model view 3D + nút Xóa (có hộp thoại xác nhận Yes/No) + xuất STL / OBJ.
+- **Phản hồi thực tế trên bản `bb9e1f3`**:
+  - Cách quét thực dụng, giao diện ổn định, mesh mịn.
+  - Còn nhược điểm: dễ mất bám khi quét lên ~400k điểm (`icpCloud` bị trần 45,000 mốc), độ chi tiết/mịn chưa đạt mức tốt nhất trên lượt quét dài, góc cạnh bị bo tròn, đôi khi nối nhầm các khe hở sát nhau.
+
+---
+
+## Giai Đoạn 1: Tối Ưu Lõi Quét & Độ Chính Xác (< 1 mm, Quy Tắc Hở 2 mm)
+
+1. **Mở khóa bám không giới hạn điểm (Frustum Spatial-Block ICP)**:
+   - Bỏ trần `maxICPPoints = 45,000`.
+   - Chia không gian điểm neo `3 mm` thành các block `2.4 cm` (`icpBlocks`); mỗi frame chỉ chiếu các block nằm trong vùng nhìn camera và cùng hướng pháp tuyến (`dot(camFwd, n) < 0.25`), giúp quét hàng trăm nghìn đến hàng triệu điểm mà tốc độ ICP vẫn hằng định, không mất bám khi xoay lâu.
+2. **Nâng độ phân giải TSDF lên `1.0 mm` (`256³`)**:
+   - Lưới `256 × 256 × 256` tại `voxelSize = 1.0 mm` (khối quét `25.6 cm`), `truncFront = 4.5 mm`, `truncBack = 1.5 mm` (`< 2.0 mm` để không xuyên lấp khe hở phía sau bề mặt mỏng).
+   - Live preview chạy ở độ phân giải `2.0 mm` (`downsample = 2`) để không lag máy; khi bấm Dừng sẽ trích xuất lưới đầy đủ `1.0 mm` + lọc bụi nổi (`removeFloatingDust`).
+3. **Quy tắc khe hở ≥ 2.0 mm & giữ bề mặt sáp mịn**:
+   - **Không nối khe hở ≥ 2.0 mm**: Kiểm tra độ dài cạnh từng tam giác khi trích xuất lưới; loại bỏ tam giác có cạnh lớn hơn ngưỡng (~`2.15 mm`), đồng thời giữ các chi tiết thật tách biệt (chỉ lọc cụm bụi nhỏ hơn `max(50, largest/30)` đỉnh).
+   - **Keyframe gating + bảo vệ bề mặt đã hội tụ**: Chỉ tích hợp khung hình khi máy dịch chuyển đủ (`>= 0.014 rad` hoặc `>= 1.5 mm`) và `rms < 0.0019`; bảo vệ voxel có trọng số cao (`oldW >= 120`) trước tia quét xiên góc yếu để mặt đã mịn không bị rỗ lại.
+   - **Làm mịn Taubin giữ cạnh (`smoothRidgePreserving`)**: 3 vòng lặp `+0.42 / -0.435` với trọng số góc nhị diện (`max(0.08, max(0, dot(na, nb))^3)`), giữ 100% đỉnh hàn liền (không tách tile/mảng) giúp bề mặt vẫn mịn như sáp nhưng giảm rõ hiện tượng bo góc.
+   - **Lọc nhiễu trước khi tích hợp**: Siết bước nhảy cạnh `0.0040 m` (2 px), trung bình vi mô 4 lân cận đồng phẳng trong ngưỡng `1.6 mm`.
+
+---
+
+## Giai Đoạn 2: Công Cụ Hậu Kỳ 3D (Kiểu Creality / Elegoo) — *Triển khai sau khi test xong Giai đoạn 1*
+
+Sau khi bấm Dừng ở chế độ `review`, bổ sung bộ công cụ chỉnh sửa trực tiếp trên lưới (`MeshEditor.swift`):
+1. **Khoanh vùng chọn (Lasso) + Undo**: Vẽ vùng chọn 2D chiếu lên lưới 3D.
+2. **Xóa mesh nhiễu**: Xóa tam giác trong vùng chọn hoặc xóa cụm nhiễu rời.
+3. **Làm kín lỗ (Hole Filling)**: Khoanh hoặc chọn biên lỗ hở để đan vá mặt kín mượt.
+4. **Hiệu chỉnh & khớp hình học CAD**: Khớp mặt phẳng (Plane), đường thẳng (Line), đường cong mượt (Curve), hình tròn / trụ (Circle / Cylinder), hình cầu (Sphere) để phục vụ đo đạc và reverse engineering.

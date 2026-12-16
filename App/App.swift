@@ -279,11 +279,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var scanGeneration = 0
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
-    private let maxICPPoints = 45000
-    private var icpCloud: [Sample] = []
+    private var icpBlocks: [SIMD3<Int32>: [Sample]] = [:]
     private var icpKeys = Set<SIMD3<Int32>>()
     private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
+    private var lastKeyframePose = matrix_identity_float4x4
+    private var keyframeCount = 0
     private var lastQuat: simd_quatf?
     private var currentDepthLimit: Float = 450
     private var currentPhase: ScanPhase = .idle
@@ -403,15 +404,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentPhase = .scanning
             self.model = [:]
             self.model.reserveCapacity(262144)
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
+            self.icpBlocks = [:]
+            self.icpBlocks.reserveCapacity(1024)
             self.icpKeys = []
-            self.icpKeys.reserveCapacity(65536)
+            self.icpKeys.reserveCapacity(131072)
             self.modelSum = SIMD3<Float>()
             self.mesher.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
+            self.lastKeyframePose = matrix_identity_float4x4
+            self.keyframeCount = 0
             self.lastQuat = self.currentQuat()
 
             DispatchQueue.main.async {
@@ -438,7 +441,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
 
             self.meshQueue.async {
-                let finalMesh = snap.map { TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2) } ?? MeshData()
+                let finalMesh = snap.map { TSDFMesher.extractMesh(from: $0, minWeight: 14, smoothPasses: 3, filterDust: true) } ?? MeshData()
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
                     var sum = SIMD3<Float>()
@@ -471,15 +474,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentPhase = .idle
             self.model = [:]
             self.model.reserveCapacity(262144)
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
+            self.icpBlocks = [:]
+            self.icpBlocks.reserveCapacity(1024)
             self.icpKeys = []
-            self.icpKeys.reserveCapacity(65536)
+            self.icpKeys.reserveCapacity(131072)
             self.modelSum = SIMD3<Float>()
             self.mesher.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
+            self.lastKeyframePose = matrix_identity_float4x4
+            self.keyframeCount = 0
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
@@ -529,10 +534,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             for x in stride(from: 2, to: w - 2, by: 2) {
                 let z = depthAt(x, y)
                 guard z > lo, z < hi else { continue }
-                let p = point(x, y, z)
-                guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                guard abs(a - z) < 0.0040, abs(b - z) < 0.0040, abs(c - z) < 0.0040, abs(d - z) < 0.0040 else { continue }
+                var zAvg = z, zW: Float = 1.0
+                if abs(a - z) < 0.0016 { zAvg += a; zW += 1.0 }
+                if abs(b - z) < 0.0016 { zAvg += b; zW += 1.0 }
+                if abs(c - z) < 0.0016 { zAvg += c; zW += 1.0 }
+                if abs(d - z) < 0.0016 { zAvg += d; zW += 1.0 }
+                let p = point(x, y, zAvg / zW)
+                guard abs(p.x) < 0.125, abs(p.y) < 0.125 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
@@ -549,6 +559,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             if model.isEmpty {
                 fuse(samples)
                 mesher.integrate(samples: samples, pose: pose)
+                lastKeyframePose = pose
+                keyframeCount = 1
                 lastQuat = qNow
                 message = "Đang quét: \(model.count) điểm"
             } else {
@@ -562,8 +574,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     ?? (rotDiff > 0.02 ? align(samples, initPose: pose, prevPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
                 if let rms {
                     lastQuat = qNow
-                    if rms < 0.0025 { fuse(samples) }
-                    if rms < 0.0022 { mesher.integrate(samples: samples, pose: pose) }
+                    let kfRot = rotationAngle(lastKeyframePose, pose)
+                    let kfTrans = simd_distance(
+                        SIMD3(lastKeyframePose.columns.3.x, lastKeyframePose.columns.3.y, lastKeyframePose.columns.3.z),
+                        SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+                    )
+                    let isKeyframe = keyframeCount < 8 || kfRot >= 0.014 || kfTrans >= 0.0015
+                    if isKeyframe && rms < 0.0019 {
+                        fuse(samples)
+                        mesher.integrate(samples: samples, pose: pose)
+                        lastKeyframePose = pose
+                        keyframeCount += 1
+                    }
                     message = "Đang quét: \(lastMesh.indices.count / 3) mặt"
                 } else {
                     message = "MẤT BÁM - xoay chậm lại về vị trí cũ"
@@ -583,11 +605,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
+        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot(downsample: 2) {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1, filterDust: false)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
@@ -654,13 +676,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         func projectRef(using camPose: simd_float4x4) {
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
-            for m in icpCloud {
-                let q = toCam * SIMD4(m.p, 1)
-                guard q.z > 0.05 else { continue }
-                let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
-                guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
-                let i = v * gw + u
-                if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
+            let camFwd = SIMD3(camPose.columns.2.x, camPose.columns.2.y, camPose.columns.2.z)
+            let tanHalfX = Float(w) / (2.0 * fx) + 0.12
+            let tanHalfY = Float(h) / (2.0 * fy) + 0.12
+            for (bk, block) in icpBlocks {
+                let bc = SIMD3<Float>(Float(bk.x * 8 + 4), Float(bk.y * 8 + 4), Float(bk.z * 8 + 4)) / 333.0
+                let qbc = toCam * SIMD4(bc, 1)
+                guard qbc.z > 0.03,
+                      abs(qbc.x) < qbc.z * tanHalfX + 0.035,
+                      abs(qbc.y) < qbc.z * tanHalfY + 0.035 else { continue }
+                for m in block {
+                    guard simd_dot(camFwd, m.n) < 0.25 else { continue }
+                    let q = toCam * SIMD4(m.p, 1)
+                    guard q.z > 0.05 else { continue }
+                    let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
+                    guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
+                    let i = v * gw + u
+                    if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
+                }
             }
         }
 
@@ -738,11 +771,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             if v.c < 50 { v.p += p; v.n += n; v.c += 1 }
             model[key] = v
 
-            if icpCloud.count < maxICPPoints {
-                let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
-                if icpKeys.insert(ik).inserted {
-                    icpCloud.append(Sample(p: p, n: n))
-                }
+            let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
+            if icpKeys.insert(ik).inserted {
+                let bk = SIMD3<Int32>(ik.x >> 3, ik.y >> 3, ik.z >> 3)
+                icpBlocks[bk, default: []].append(Sample(p: p, n: n))
             }
         }
     }
