@@ -324,7 +324,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var modelGeo: SCNGeometry?
         let updateCloud = (frame % 3 == 0)
         if updateCloud {
-            let live = recording ? [] : samples.map {
+            let live: [SIMD3<Float>] = recording ? [] : samples.map {
                 let p4 = pose * SIMD4($0.p, 1)
                 return flip(SIMD3(p4.x, p4.y, p4.z))
             }
