@@ -255,7 +255,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     ? SIMD3<Float>(0, 0, -0.3)
                     : self.flip(self.modelSum / Float(self.model.count))
                 self.meshQueue.async {
-                    let finalMesh = snap.map { TSDFMesher.extractMesh(from: $0, minWeight: 2, smoothPasses: 2) } ?? MeshData()
+                    let finalMesh = snap.map { TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2) } ?? MeshData()
                     let geo = TSDFMesher.makeSceneGeometry(finalMesh, flip: { self.flip($0) }, alpha: 1.0)
                     DispatchQueue.main.async {
                         self.liveNode.geometry = nil
@@ -334,7 +334,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let z = depthAt(x, y)
                 guard z > lo, z < hi else { continue }
                 let p = point(x, y, z)
-                guard abs(p.x) < 0.16, abs(p.y) < 0.16 else { continue }
+                guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
                 guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
@@ -362,12 +362,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     pred.columns.0.y - pose.columns.0.y,
                     pred.columns.0.z - pose.columns.0.z
                 ))
-                let ok = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) ||
-                         (rotDiff > 0.02 && align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h))
-                if ok {
-                    fuse(samples)
-                    mesher.integrate(samples: samples, pose: pose)
+                let rms = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
+                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
+                if let rms {
                     lastQuat = qNow
+                    if rms < 0.0025 { fuse(samples) }
+                    if rms < 0.0022 { mesher.integrate(samples: samples, pose: pose) }
                     message = "Đang quét: \(lastMesh.indices.count / 3) mặt"
                 } else {
                     message = "MẤT BÁM - xoay chậm lại về vị trí cũ"
@@ -390,12 +390,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        if recording && !isMeshing && frame % 4 == 0, let snap = mesher.makeSnapshot() {
+        if recording && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             let modelCount = model.count
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 2, smoothPasses: 1)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     self.liveNode.geometry = nil
@@ -449,7 +449,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     // ICP point-to-plane coarse-to-fine trên tập điểm tham chiếu 3mm
     private func align(_ samples: [Sample], initPose: simd_float4x4,
-                       fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Bool {
+                       fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Float? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
@@ -490,7 +490,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 center += q
             }
             count = pairs.count
-            guard count > 100 else { return false }
+            guard count > 100 else { return nil }
             center /= Float(count)
             var A = [[Double]](repeating: [Double](repeating: 0, count: 7), count: 6)
             var err: Float = 0
@@ -519,9 +519,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             d.columns.3 = SIMD4(center - q.act(center) + SIMD3(x[3], x[4], x[5]), 1)
             t = d * t
         }
-        guard rms < 0.003 else { return false }
+        guard rms < 0.003 else { return nil }
         pose = t
-        return true
+        return rms
     }
 
     private func fuse(_ samples: [Sample]) {
@@ -564,7 +564,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = mesher.extractMesh(minWeight: 2, smoothPasses: 2)
+                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 2)
             }
             guard !lastMesh.indices.isEmpty else {
                 DispatchQueue.main.async { self.status = "Chưa có mesh để xuất" }

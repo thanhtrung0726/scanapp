@@ -20,15 +20,16 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    let n = 128
-    let voxelSize: Float = 0.0025 // 2.5 mm -> 32 cm cube
-    let trunc: Float = 0.0075     // 7.5 mm truncation
+    let n = 192
+    let voxelSize: Float = 0.0015 // 1.5 mm -> 28.8 cm cube
+    let truncFront: Float = 0.006 // 6 mm free-space carving in front
+    let truncBack: Float = 0.003  // 3 mm behind surface to avoid filling crevices
 
     private var sdf: [Float]
     private var weight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 128)
+    private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
 
     private static let cubeEdges: [(Int, Int)] = [
@@ -77,7 +78,7 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.002
+        let step: Float = 0.0012
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -87,19 +88,22 @@ final class TSDFMesher {
             guard len > 0.05 else { continue }
             let dir = delta / len
 
-            var d = -trunc
-            while d <= trunc {
+            let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
+            let wAdd = max(Float(1.5), 10.0 * cosTheta * cosTheta)
+
+            var d = -truncFront
+            while d <= truncBack {
                 let pt = pWorld + dir * d
                 let gx = Int(floor((pt.x - origin.x) * invVoxel))
                 let gy = Int(floor((pt.y - origin.y) * invVoxel))
                 let gz = Int(floor((pt.z - origin.z) * invVoxel))
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let tsdf = max(-1.0, min(1.0, -d / trunc))
+                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
                     let oldW = Float(weight[idx])
-                    let newW = min(60.0, oldW + 1.0)
-                    sdf[idx] = (sdf[idx] * oldW + tsdf) / newW
+                    let newW = min(240.0, oldW + wAdd)
+                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
                     weight[idx] = UInt8(newW)
 
                     if gx < minB.x { minB.x = gx }
@@ -152,12 +156,12 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 2, smoothPasses: Int = 1) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 2, smoothPasses: Int = 1) -> MeshData {
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
         let sz = snap.z1 - snap.z0
@@ -286,26 +290,33 @@ final class TSDFMesher {
         return mesh
     }
 
+    private static func taubinStep(_ mesh: inout MeshData, factor: Float,
+                                   sum: inout [SIMD3<Float>], cnt: inout [Float]) {
+        let vCount = mesh.vertices.count
+        for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let i0 = Int(mesh.indices[k])
+            let i1 = Int(mesh.indices[k + 1])
+            let i2 = Int(mesh.indices[k + 2])
+            let p0 = mesh.vertices[i0], p1 = mesh.vertices[i1], p2 = mesh.vertices[i2]
+            sum[i0] += p1 + p2; cnt[i0] += 2
+            sum[i1] += p0 + p2; cnt[i1] += 2
+            sum[i2] += p0 + p1; cnt[i2] += 2
+        }
+        for i in 0..<vCount where cnt[i] > 0 {
+            let avg = sum[i] / cnt[i]
+            mesh.vertices[i] += factor * (avg - mesh.vertices[i])
+        }
+    }
+
     private static func smooth(_ mesh: inout MeshData, passes: Int) {
         let vCount = mesh.vertices.count
         var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         var cnt = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
-            for k in stride(from: 0, to: mesh.indices.count, by: 3) {
-                let i0 = Int(mesh.indices[k])
-                let i1 = Int(mesh.indices[k + 1])
-                let i2 = Int(mesh.indices[k + 2])
-                let p0 = mesh.vertices[i0], p1 = mesh.vertices[i1], p2 = mesh.vertices[i2]
-                sum[i0] += p1 + p2; cnt[i0] += 2
-                sum[i1] += p0 + p2; cnt[i1] += 2
-                sum[i2] += p0 + p1; cnt[i2] += 2
-            }
-            for i in 0..<vCount where cnt[i] > 0 {
-                let avg = sum[i] / cnt[i]
-                mesh.vertices[i] = mesh.vertices[i] * 0.55 + avg * 0.45
-            }
+            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
         }
 
         var nSum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
