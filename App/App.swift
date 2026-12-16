@@ -17,17 +17,6 @@ enum ScanPhase {
     case finished
 }
 
-enum Format: String, CaseIterable {
-    case stl = "STL (Mesh)"
-    case obj = "OBJ (Mesh)"
-    case plyBinary = "PLY nhị phân (Điểm)"
-    case plyText = "PLY chữ (Điểm)"
-    case xyz = "XYZ (Điểm)"
-    case asc = "ASC (Điểm)"
-}
-
-struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
-
 struct ContentView: View {
     @StateObject private var s = Scanner()
     @State private var confirmDelete = false
@@ -254,7 +243,19 @@ struct AROverlayView: UIViewRepresentable {
     }
 }
 
-final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
+enum Format: String, CaseIterable {
+    case stl = "STL (Mesh)"
+    case obj = "OBJ (Mesh)"
+    case plyBinary = "PLY nhị phân (Điểm)"
+    case plyText = "PLY chữ (Điểm)"
+    case xyz = "XYZ (Điểm)"
+    case asc = "ASC (Điểm)"
+}
+
+struct Voxel { var p = SIMD3<Float>(), n = SIMD3<Float>(); var c: Float = 0 }
+struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
+
+final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
     @Published var depth: Float = 450
     @Published var phase: ScanPhase = .idle
     @Published var status = "Đang mở camera..."
@@ -266,37 +267,31 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     let session = AVCaptureSession()
 
     private let liveNode = SCNNode()
-    private let sparseNode = SCNNode()
-    private let denseNode = SCNNode()
     private let modelNode = SCNNode()
-
-    private let videoOutput = AVCaptureVideoDataOutput()
     private let depthOutput = AVCaptureDepthDataOutput()
-    private var sync: AVCaptureDataOutputSynchronizer?
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
     private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
     private let motion = CMMotionManager()
 
-    private var surfelMap: [SIMD3<Int32>: Int] = [:]
-    private var surfels: [Surfel] = []
-    private var surfelSum = SIMD3<Float>()
-
-    private let maxICPPoints = 50000
-    private var icpCloud: [Sample] = []
-    private var icpKeys = Set<SIMD3<Int32>>()
-
+    private let mesher = TSDFMesher()
     private var lastMesh = MeshData()
-    private var isUpdatingCloud = false
+    private var isMeshing = false
     private var scanGeneration = 0
 
+    private var model: [SIMD3<Int32>: Voxel] = [:]
+    private let maxICPPoints = 45000
+    private var icpCloud: [Sample] = []
+    private var icpKeys = Set<SIMD3<Int32>>()
+    private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
     private var lastQuat: simd_quatf?
-
     private var currentDepthLimit: Float = 450
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
 
+    // Chuyển đổi giữa hệ tọa độ camera (+X phải, +Y xuống, +Z tới) và SceneKit (+X phải, +Y lên, -Z tới)
     private let flipMat = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
+    // Chuyển đổi giữa hệ tọa độ thiết bị CoreMotion (+X phải, +Y lên, +Z ra màn hình) và camera chân dung
     private let camFromDev = simd_float3x3(diagonal: SIMD3<Float>(-1, -1, 1))
 
     override init() {
@@ -306,7 +301,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let ambNode = SCNNode()
         let amb = SCNLight()
         amb.type = .ambient
-        amb.intensity = 400
+        amb.intensity = 350
         ambNode.light = amb
         scene.rootNode.addChildNode(ambNode)
 
@@ -330,16 +325,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         inspectEye.camera = SCNCamera()
         inspectEye.camera?.zNear = 0.01
         inspectEye.camera?.zFar = 5.0
-        inspectEye.position = SCNVector3(0, 0, 0.35)
+        inspectEye.position = SCNVector3(0, 0, 0.1)
         let inspectLight = SCNLight()
         inspectLight.type = .directional
-        inspectLight.intensity = 500
+        inspectLight.intensity = 450
         inspectEye.light = inspectLight
         scene.rootNode.addChildNode(inspectEye)
 
         scene.rootNode.addChildNode(liveNode)
-        scene.rootNode.addChildNode(sparseNode)
-        scene.rootNode.addChildNode(denseNode)
         scene.rootNode.addChildNode(modelNode)
     }
 
@@ -368,20 +361,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         session.sessionPreset = .vga640x480
         if session.canAddInput(input) { session.addInput(input) }
 
-        videoOutput.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        ]
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-
         depthOutput.isFilteringEnabled = false
         depthOutput.alwaysDiscardsLateDepthData = true
+        depthOutput.setDelegate(self, callbackQueue: queue)
         if session.canAddOutput(depthOutput) { session.addOutput(depthOutput) }
 
-        if let vc = videoOutput.connection(with: .video) ?? videoOutput.connections.first {
-            if vc.isVideoOrientationSupported { vc.videoOrientation = .portrait }
-            if vc.isVideoMirroringSupported { vc.isVideoMirrored = false }
-        }
         if let dc = depthOutput.connection(with: .depthData) ?? depthOutput.connections.first {
             if dc.isVideoOrientationSupported { dc.videoOrientation = .portrait }
             if dc.isVideoMirroringSupported { dc.isVideoMirrored = false }
@@ -396,9 +380,6 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             dev.unlockForConfiguration()
         }
         session.commitConfiguration()
-
-        sync = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOutput, depthOutput])
-        sync?.setDelegate(self, queue: queue)
         session.startRunning()
     }
 
@@ -408,24 +389,6 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         case .scanning: stopScan()
         case .finished: break
         }
-    }
-
-    private func resetTrackingBuffers() {
-        surfelMap.removeAll(keepingCapacity: false)
-        surfelMap.reserveCapacity(262144)
-        surfels.removeAll(keepingCapacity: false)
-        surfels.reserveCapacity(200000)
-        surfelSum = SIMD3<Float>()
-
-        icpCloud.removeAll(keepingCapacity: false)
-        icpCloud.reserveCapacity(maxICPPoints)
-        icpKeys.removeAll(keepingCapacity: false)
-        icpKeys.reserveCapacity(65536)
-
-        lastMesh = MeshData()
-        isUpdatingCloud = false
-        pose = matrix_identity_float4x4
-        lastQuat = currentQuat()
     }
 
     func startScan() {
@@ -438,14 +401,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.scanGeneration += 1
             self.currentDepthLimit = chosenDepth
             self.currentPhase = .scanning
-            self.resetTrackingBuffers()
+            self.model = [:]
+            self.model.reserveCapacity(262144)
+            self.icpCloud = []
+            self.icpCloud.reserveCapacity(self.maxICPPoints)
+            self.icpKeys = []
+            self.icpKeys.reserveCapacity(65536)
+            self.modelSum = SIMD3<Float>()
+            self.mesher.reset()
+            self.lastMesh = MeshData()
+            self.isMeshing = false
+            self.pose = matrix_identity_float4x4
+            self.lastQuat = self.currentQuat()
 
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
-                self.sparseNode.geometry = nil
-                self.denseNode.geometry = nil
                 self.modelNode.geometry = nil
-                self.modelNode.simdPosition = SIMD3<Float>()
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.status = "Đang khởi tạo quét..."
             }
@@ -459,37 +430,29 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         queue.async {
             self.currentPhase = .finished
-            let snapSurfels = self.surfels
+            let snap = self.mesher.makeSnapshot()
             let gen = self.scanGeneration
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
-                self.sparseNode.geometry = nil
-                self.denseNode.geometry = nil
-                self.status = "Đang dựng mesh mịn từ \(snapSurfels.count) điểm..."
+                self.status = "Đang hoàn thiện mesh..."
             }
 
             self.meshQueue.async {
-                let finalMesh = IMLSMesher.reconstruct(from: snapSurfels) { msg in
-                    DispatchQueue.main.async { self.status = msg }
-                }
-
+                let finalMesh = snap.map { TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2) } ?? MeshData()
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
                     var sum = SIMD3<Float>()
                     for v in finalMesh.vertices { sum += self.flip(v) }
                     centerScn = sum / Float(finalMesh.vertices.count)
                 }
-                let geo = IMLSMesher.makeSceneGeometry(finalMesh, flip: { self.flip($0) }, offset: -centerScn, alpha: 1.0)
+                let geo = TSDFMesher.makeSceneGeometry(finalMesh, flip: { self.flip($0) }, offset: -centerScn, alpha: 1.0)
                 let triCount = finalMesh.indices.count / 3
-
                 DispatchQueue.main.async {
                     guard self.phase == .finished else { return }
-                    self.modelNode.simdPosition = SIMD3<Float>()
                     if let geo { self.modelNode.geometry = geo }
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
-                    self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt (\(snapSurfels.count) điểm)" : "Chưa thu được bề mặt"
+                    self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt" : "Chưa thu được bề mặt"
                 }
-
                 self.queue.async {
                     if self.scanGeneration == gen {
                         self.lastMesh = finalMesh
@@ -506,13 +469,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
-            self.resetTrackingBuffers()
+            self.model = [:]
+            self.model.reserveCapacity(262144)
+            self.icpCloud = []
+            self.icpCloud.reserveCapacity(self.maxICPPoints)
+            self.icpKeys = []
+            self.icpKeys.reserveCapacity(65536)
+            self.modelSum = SIMD3<Float>()
+            self.mesher.reset()
+            self.lastMesh = MeshData()
+            self.isMeshing = false
+            self.pose = matrix_identity_float4x4
+            self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
-                self.sparseNode.geometry = nil
-                self.denseNode.geometry = nil
                 self.modelNode.geometry = nil
-                self.modelNode.simdPosition = SIMD3<Float>()
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.inspectEye.position = SCNVector3(0, 0, 0.35)
                 self.status = "Sẵn sàng quét"
@@ -527,121 +498,73 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         return simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
     }
 
-    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
-                                didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
+    func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
+                         timestamp: CMTime, connection: AVCaptureConnection) {
         if currentPhase == .finished { return }
         frame += 1
-
-        guard let dData = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
-              !dData.depthDataWasDropped else { return }
-
-        let data = dData.depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        let data = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         guard let cal = data.cameraCalibrationData else { return }
         let map = data.depthDataMap
         CVPixelBufferLockBaseAddress(map, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(map) else { return }
-
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let row = CVPixelBufferGetBytesPerRow(map)
-        let rectifier = LensRectifier(cal: cal, width: w, height: h)
-        let yfov = 2.0 * atan(Double(h) / (2.0 * Double(rectifier.fy))) * 180.0 / .pi
+        let k = cal.intrinsicMatrix
+        let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
+        let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
+        let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
         let lo: Float = 0.15
-        let hi = currentDepthLimit / 1000.0
+        let hi = currentDepthLimit / 1000
 
-        @inline(__always)
         func depthAt(_ x: Int, _ y: Int) -> Float {
             base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)[x]
         }
+        func point(_ x: Int, _ y: Int, _ z: Float) -> SIMD3<Float> {
+            SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
+        }
 
-        // Exact ed2648b edge-preserving Lorentzian bilateral filter + 1-px adaptive normals
         var samples: [Sample] = []
-        samples.reserveCapacity(12000)
-
         for y in stride(from: 2, to: h - 2, by: 2) {
             for x in stride(from: 2, to: w - 2, by: 2) {
-                let zc = depthAt(x, y)
-                guard zc > lo, zc < hi else { continue }
-
-                var wSum: Float = 0
-                var zSum: Float = 0
-                for oy in -1...1 {
-                    for ox in -1...1 {
-                        let zn = depthAt(x + ox, y + oy)
-                        if zn > lo && zn < hi {
-                            let dz = zn - zc
-                            if abs(dz) < 0.012 {
-                                let t = dz / 0.006
-                                let wt = 1.0 / (1.0 + t * t)
-                                wSum += wt
-                                zSum += wt * zn
-                            }
-                        }
-                    }
-                }
-                let z = wSum > 0 ? zSum / wSum : zc
-                let p = rectifier.unproject(Float(x), Float(y), z)
-                guard abs(p.x) < 0.15, abs(p.y) < 0.15 else { continue }
-
-                let zL = depthAt(x - 1, y), zR = depthAt(x + 1, y)
-                let zU = depthAt(x, y - 1), zD = depthAt(x, y + 1)
-                let okL = zL > lo && zL < hi && abs(zL - z) < 0.015
-                let okR = zR > lo && zR < hi && abs(zR - z) < 0.015
-                let okU = zU > lo && zU < hi && abs(zU - z) < 0.015
-                let okD = zD > lo && zD < hi && abs(zD - z) < 0.015
-
-                let dxVec: SIMD3<Float>
-                if okL && okR {
-                    dxVec = rectifier.unproject(Float(x + 1), Float(y), zR) - rectifier.unproject(Float(x - 1), Float(y), zL)
-                } else if okR {
-                    dxVec = rectifier.unproject(Float(x + 1), Float(y), zR) - p
-                } else if okL {
-                    dxVec = p - rectifier.unproject(Float(x - 1), Float(y), zL)
-                } else {
-                    continue
-                }
-
-                let dyVec: SIMD3<Float>
-                if okU && okD {
-                    dyVec = rectifier.unproject(Float(x), Float(y + 1), zD) - rectifier.unproject(Float(x), Float(y - 1), zU)
-                } else if okD {
-                    dyVec = rectifier.unproject(Float(x), Float(y + 1), zD) - p
-                } else if okU {
-                    dyVec = p - rectifier.unproject(Float(x), Float(y - 1), zU)
-                } else {
-                    continue
-                }
-
-                let crossVec = simd_cross(dxVec, dyVec)
-                let crossLen = simd_length(crossVec)
-                guard crossLen > 1e-9 else { continue }
-                var n = crossVec / crossLen
+                let z = depthAt(x, y)
+                guard z > lo, z < hi else { continue }
+                let p = point(x, y, z)
+                guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
+                let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
+                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
+                                                  point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
-                if -simd_dot(n, simd_normalize(p)) > 0.20 {
-                    samples.append(Sample(p: p, n: n))
-                }
+                if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
             }
         }
 
-        var message = "Xem trước: \(samples.count) điểm"
-        if currentPhase == .scanning && samples.count > 200 {
+        var message = model.isEmpty
+            ? "Xem trước: \(samples.count) điểm"
+            : "Đã dừng: \(lastMesh.indices.count / 3) mặt"
+
+        if currentPhase == .scanning && samples.count > 300 {
             let qNow = currentQuat()
-            if surfels.isEmpty {
-                fuse(samples, seedICP: true)
+            if model.isEmpty {
+                fuse(samples)
+                mesher.integrate(samples: samples, pose: pose)
                 lastQuat = qNow
-                message = "Đang quét: \(surfels.count) điểm"
+                message = "Đang quét: \(model.count) điểm"
             } else {
                 let pred = predictedPose(qNow: qNow)
-                let rotDiff = rotationDiff(pred, pose)
-                let rms = align(samples, initPose: pred, prevPose: pose, fx: rectifier.fx, fy: rectifier.fy, cx: rectifier.cx, cy: rectifier.cy, w: w, h: h)
-                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, prevPose: pose, fx: rectifier.fx, fy: rectifier.fy, cx: rectifier.cx, cy: rectifier.cy, w: w, h: h) : nil)
-
+                let rotDiff = simd_length(SIMD3(
+                    pred.columns.0.x - pose.columns.0.x,
+                    pred.columns.0.y - pose.columns.0.y,
+                    pred.columns.0.z - pose.columns.0.z
+                ))
+                let rms = align(samples, initPose: pred, prevPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
+                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, prevPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
                 if let rms {
                     lastQuat = qNow
-                    if rms < 0.0022 {
-                        fuse(samples, seedICP: false)
-                    }
-                    message = "Đang quét: \(surfels.count) điểm"
+                    if rms < 0.0025 { fuse(samples) }
+                    if rms < 0.0022 { mesher.integrate(samples: samples, pose: pose) }
+                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt"
                 } else {
                     message = "MẤT BÁM - xoay chậm lại về vị trí cũ"
                 }
@@ -650,46 +573,32 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         let currentEye = flipMat * pose * flipMat
 
-        let updateIdle = (currentPhase == .idle && frame % 3 == 0)
+        let updateLive = (currentPhase == .idle && frame % 3 == 0)
         var liveGeo: SCNGeometry?
-        if updateIdle {
-            let live: [SIMD3<Float>] = samples.map { flip($0.p) }
-            liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85), maxRadius: 4)
+        if updateLive {
+            let live: [SIMD3<Float>] = samples.map {
+                let p4 = pose * SIMD4($0.p, 1)
+                return flip(SIMD3(p4.x, p4.y, p4.z))
+            }
+            liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        // While scanning: show 2-color live point cloud (yellow = sparse, emerald = dense/converged)
-        if currentPhase == .scanning && !isUpdatingCloud && frame % 4 == 0 && !surfels.isEmpty {
-            isUpdatingCloud = true
+        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
+            isMeshing = true
             let gen = scanGeneration
-            let dispStride = max(1, surfels.count / 90000 + 1)
-            var sparsePts: [SIMD3<Float>] = []
-            var densePts: [SIMD3<Float>] = []
-            let approxCount = surfels.count / dispStride + 16
-            sparsePts.reserveCapacity(approxCount)
-            densePts.reserveCapacity(approxCount)
-
-            for i in stride(from: 0, to: surfels.count, by: dispStride) {
-                let sf = surfels[i]
-                let pScn = flip(sf.pos)
-                if sf.hits >= 5 {
-                    densePts.append(pScn)
-                } else {
-                    sparsePts.append(pScn)
-                }
-            }
-
             meshQueue.async {
-                let sGeo = self.cloud(sparsePts, UIColor(red: 1.0, green: 0.78, blue: 0.20, alpha: 0.95), maxRadius: 3.5)
-                let dGeo = self.cloud(densePts, UIColor(red: 0.18, green: 0.88, blue: 0.48, alpha: 0.95), maxRadius: 3.5)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1)
+                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
-                    if self.phase == .scanning {
-                        self.liveNode.geometry = nil
-                        self.sparseNode.geometry = sGeo
-                        self.denseNode.geometry = dGeo
-                    }
+                    guard self.phase == .scanning else { return }
+                    self.liveNode.geometry = nil
+                    if let geo { self.modelNode.geometry = geo }
                 }
                 self.queue.async {
-                    self.isUpdatingCloud = false
+                    if self.scanGeneration == gen {
+                        self.lastMesh = mesh
+                    }
+                    self.isMeshing = false
                 }
             }
         }
@@ -698,32 +607,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         DispatchQueue.main.async {
             self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
-            if updateIdle {
+            if updateLive {
                 self.liveNode.geometry = liveGeo
-            }
-            if frameCopy % 3 == 0 {
+                self.status = message
+            } else if frameCopy % 3 == 0 {
                 self.status = message
             }
         }
     }
 
-    private func rotationDiff(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
-        simd_length(SIMD3(
-            a.columns.0.x - b.columns.0.x,
-            a.columns.0.y - b.columns.0.y,
-            a.columns.0.z - b.columns.0.z
-        ))
-    }
-
-    private func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
-        let trace = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
-                  + a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
-                  + a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
-        return acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5)))
-    }
-
     private func predictedPose(qNow: simd_quatf?) -> simd_float4x4 {
-        guard let q0 = lastQuat, let q1 = qNow, !surfels.isEmpty else { return pose }
+        guard let q0 = lastQuat, let q1 = qNow, !model.isEmpty else { return pose }
         let rDevDelta = simd_float3x3(q0.inverse * q1)
         let rCamDelta = camFromDev * rDevDelta * camFromDev
         let rOld = simd_float3x3(
@@ -732,7 +626,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
         )
         let rNew = rOld * rCamDelta
-        let cWorld = surfelSum / Float(surfels.count)
+        let cWorld = modelSum / Float(model.count)
         let cCam4 = pose.inverse * SIMD4(cWorld, 1)
         let tNew = cWorld - rNew * SIMD3(cCam4.x, cCam4.y, cCam4.z)
         return simd_float4x4(
@@ -743,12 +637,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         )
     }
 
-    // Finer w/3 x h/3 grid, 10-iteration 3-stage coarse-to-fine Huber Point-to-Plane ICP
-    private func align(_ samples: [Sample],
-                       initPose: simd_float4x4,
-                       prevPose: simd_float4x4,
+    private func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
+        let trace = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
+                  + a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
+                  + a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
+        return acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5)))
+    }
+
+    // ICP point-to-plane coarse-to-fine trên tập điểm tham chiếu 3mm
+    private func align(_ samples: [Sample], initPose: simd_float4x4, prevPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Float? {
-        let gw = w / 3, gh = h / 3
+        let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
 
@@ -758,7 +657,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             for m in icpCloud {
                 let q = toCam * SIMD4(m.p, 1)
                 guard q.z > 0.05 else { continue }
-                let u = Int((q.x * fx / q.z + cx) / 3), v = Int((q.y * fy / q.z + cy) / 3)
+                let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
                 let i = v * gw + u
                 if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
@@ -768,12 +667,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var t = initPose
         var rms: Float = 1
         var count = 0
-        let huberDelta: Float = 0.0020
-
-        for iter in 0..<10 {
-            if iter == 0 || iter == 3 || iter == 6 { projectRef(using: t) }
+        for iter in 0..<8 {
+            if iter == 0 || iter == 4 { projectRef(using: t) }
             let toCam = t.inverse
-            let maxDist: Float = iter < 3 ? 0.025 : (iter < 6 ? 0.012 : 0.006)
+            let maxDist: Float = iter < 3 ? 0.035 : 0.012
 
             var center = SIMD3<Float>(), pairs: [(SIMD3<Float>, Sample)] = []
             for j in stride(from: 0, to: samples.count, by: 4) {
@@ -781,31 +678,27 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 let q = SIMD3(q4.x, q4.y, q4.z)
                 let qc = toCam * SIMD4(q, 1)
                 guard qc.z > 0.05 else { continue }
-                let u = Int((qc.x * fx / qc.z + cx) / 3), v = Int((qc.y * fy / qc.z + cy) / 3)
+                let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
                 guard let m = ref[v * gw + u],
                       simd_distance(q, m.p) < maxDist,
-                      simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.68 else { continue }
+                      simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.65 else { continue }
                 pairs.append((q, m))
                 center += q
             }
             count = pairs.count
             guard count > 100 else { return nil }
             center /= Float(count)
-
             var A = [[Double]](repeating: [Double](repeating: 0, count: 7), count: 6)
             var err: Float = 0
             for (q, m) in pairs {
                 let c = simd_cross(q - center, m.n)
-                let J: [Double] = [Double(c.x), Double(c.y), Double(c.z), Double(m.n.x), Double(m.n.y), Double(m.n.z)]
+                let J: [Double] = [c.x, c.y, c.z, m.n.x, m.n.y, m.n.z].map(Double.init)
                 let r = simd_dot(q - m.p, m.n)
                 err += r * r
-                let absR = abs(r)
-                let wH = Double(absR <= huberDelta ? 1.0 : huberDelta / absR)
                 for a in 0..<6 {
-                    let wJ = wH * J[a]
-                    for b in 0..<6 { A[a][b] += wJ * J[b] }
-                    A[a][6] -= wJ * Double(r)
+                    for b in 0..<6 { A[a][b] += J[a] * J[b] }
+                    A[a][6] -= J[a] * Double(r)
                 }
             }
             rms = (err / Float(count)).squareRoot()
@@ -823,71 +716,32 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             d.columns.3 = SIMD4(center - q.act(center) + SIMD3(x[3], x[4], x[5]), 1)
             t = d * t
         }
-
-        guard rms < 0.0025 else { return nil }
+        guard rms < 0.003 else { return nil }
         let dAngle = rotationAngle(prevPose, t)
         let dTrans = simd_distance(
             SIMD3(prevPose.columns.3.x, prevPose.columns.3.y, prevPose.columns.3.z),
             SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         )
-        guard dAngle <= 0.14 && dTrans <= 0.025 else { return nil }
-
+        guard dAngle <= 0.16 && dTrans <= 0.025 else { return nil }
         pose = t
         return rms
     }
 
-    // Normal-merged 1.0 mm surfel accumulation: merges overlapping scans into 1 single sharp surface sheet
-    private func fuse(_ samples: [Sample], seedICP: Bool) {
+    private func fuse(_ samples: [Sample]) {
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
             let p = SIMD3(p4.x, p4.y, p4.z)
             let n = SIMD3(n4.x, n4.y, n4.z)
-            let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
-            let w = max(Float(0.15), cosTheta * cosTheta)
+            let key = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
+            var v = model[key] ?? Voxel()
+            if v.c == 0 { modelSum += p }
+            if v.c < 50 { v.p += p; v.n += n; v.c += 1 }
+            model[key] = v
 
-            let k0 = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
-            let dn = SIMD3<Int32>(Int32(round(n.x)), Int32(round(n.y)), Int32(round(n.z)))
-
-            var matchedIdx = -1
-            for candKey in [k0, k0 &+ dn, k0 &- dn] {
-                if let idx = surfelMap[candKey] {
-                    let ex = surfels[idx]
-                    let exN = ex.nrm
-                    if simd_dot(n, exN) > 0.75 && abs(simd_dot(p - ex.pos, exN)) < 0.0014 {
-                        matchedIdx = idx
-                        break
-                    }
-                }
-            }
-
-            if matchedIdx >= 0 {
-                if surfels[matchedIdx].hits < 60 {
-                    let oldPos = surfels[matchedIdx].pos
-                    surfels[matchedIdx].sumP += p * w
-                    surfels[matchedIdx].sumN += n * w
-                    surfels[matchedIdx].sumW += w
-                    surfels[matchedIdx].hits += 1
-                    let newPos = surfels[matchedIdx].pos
-                    surfelSum += (newPos - oldPos)
-
-                    if surfels[matchedIdx].hits == 3 && icpCloud.count < maxICPPoints {
-                        let ik = SIMD3<Int32>(Int32(floor(newPos.x * 400)), Int32(floor(newPos.y * 400)), Int32(floor(newPos.z * 400)))
-                        if icpKeys.insert(ik).inserted {
-                            icpCloud.append(Sample(p: newPos, n: surfels[matchedIdx].nrm))
-                        }
-                    }
-                }
-            } else {
-                let newIdx = surfels.count
-                surfelMap[k0] = newIdx
-                surfels.append(Surfel(sumP: p * w, sumN: n * w, sumW: w, hits: 1))
-                surfelSum += p
-
-                if seedICP && icpCloud.count < maxICPPoints {
-                    let ik = SIMD3<Int32>(Int32(floor(p.x * 400)), Int32(floor(p.y * 400)), Int32(floor(p.z * 400)))
-                    if icpKeys.insert(ik).inserted {
-                        icpCloud.append(Sample(p: p, n: n))
-                    }
+            if icpCloud.count < maxICPPoints {
+                let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
+                if icpKeys.insert(ik).inserted {
+                    icpCloud.append(Sample(p: p, n: n))
                 }
             }
         }
@@ -895,13 +749,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
     private func flip(_ p: SIMD3<Float>) -> SIMD3<Float> { SIMD3(p.x, -p.y, -p.z) }
 
-    private func cloud(_ pts: [SIMD3<Float>], _ color: UIColor, maxRadius: CGFloat) -> SCNGeometry? {
+    private func cloud(_ pts: [SIMD3<Float>], _ color: UIColor) -> SCNGeometry? {
         if pts.isEmpty { return nil }
         let src = SCNGeometrySource(vertices: pts.map { SCNVector3($0.x, $0.y, $0.z) })
         let el = SCNGeometryElement(indices: (0..<Int32(pts.count)).map { $0 }, primitiveType: .point)
         el.pointSize = 0.001
         el.minimumPointScreenSpaceRadius = 1
-        el.maximumPointScreenSpaceRadius = maxRadius
+        el.maximumPointScreenSpaceRadius = 4
         let g = SCNGeometry(sources: [src], elements: [el])
         g.firstMaterial?.lightingModel = .constant
         g.firstMaterial?.diffuse.contents = color
@@ -913,14 +767,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = IMLSMesher.reconstruct(from: surfels)
+                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 2)
             }
             guard !lastMesh.indices.isEmpty else {
                 DispatchQueue.main.async { self.status = "Chưa có mesh để xuất" }
                 return
             }
             let ext = (f == .stl) ? "stl" : "obj"
-            let data = (f == .stl) ? IMLSMesher.encodeSTL(lastMesh) : IMLSMesher.encodeOBJ(lastMesh)
+            let data = (f == .stl) ? TSDFMesher.encodeSTL(lastMesh) : TSDFMesher.encodeOBJ(lastMesh)
             let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
             do {
                 try data.write(to: url)
@@ -932,30 +786,36 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             return
         }
 
-        guard !surfels.isEmpty else { return }
+        let pts = model.values.filter { $0.c >= 3 }.map { ($0.p / $0.c * 1000, simd_normalize($0.n)) }
+        guard !pts.isEmpty else { return }
         let ext: String
-        let out: (data: Data, count: Int)
         switch f {
-        case .plyBinary:
-            ext = "ply"
-            out = IMLSMesher.encodeSurfelsPLY(surfels, binary: true)
-        case .plyText:
-            ext = "ply"
-            out = IMLSMesher.encodeSurfelsPLY(surfels, binary: false)
-        case .xyz:
-            ext = "xyz"
-            out = IMLSMesher.encodeSurfelsText(surfels)
-        case .asc:
-            ext = "asc"
-            out = IMLSMesher.encodeSurfelsText(surfels)
-        case .stl, .obj:
-            return
+        case .plyBinary, .plyText: ext = "ply"
+        case .xyz: ext = "xyz"
+        case .asc: ext = "asc"
+        case .stl, .obj: ext = "obj"
         }
-
+        var data = Data()
+        if ext == "ply" {
+            let kind = f == .plyBinary ? "binary_little_endian" : "ascii"
+            let props = ["x", "y", "z", "nx", "ny", "nz"].map { "property float \($0)\n" }.joined()
+            data.append(Data("ply\nformat \(kind) 1.0\nelement vertex \(pts.count)\n\(props)end_header\n".utf8))
+        }
+        var text = ""
+        for (p, n) in pts {
+            if f == .plyBinary {
+                for var v in [p.x, p.y, p.z, n.x, n.y, n.z] { withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
+            } else if f == .plyText {
+                text += "\(p.x) \(p.y) \(p.z) \(n.x) \(n.y) \(n.z)\n"
+            } else {
+                text += "\(p.x) \(p.y) \(p.z)\n"
+            }
+        }
+        data.append(Data(text.utf8))
         let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
         do {
-            try out.data.write(to: url)
-            DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(out.count) điểm" }
+            try data.write(to: url)
+            DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(pts.count) điểm" }
         } catch {
             DispatchQueue.main.async { self.status = "Lỗi lưu file" }
         }
