@@ -1,59 +1,37 @@
 # Yêu Cầu & Lộ Trình Phát Triển Scan3D (TrueDepth iOS)
 
-Mục tiêu cốt lõi: Ứng dụng quét 3D cho iPhone XS Max (camera TrueDepth) dùng cho thiết kế ngược (reverse engineering) vật thể 5–30 cm, ưu tiên **độ chính xác dưới 1 mm**, bề mặt **mịn như sáp đất nặn** (không áp texture màu), mượt mà khi quét trực tiếp.
+Mục tiêu cốt lõi: Ứng dụng quét 3D cho iPhone XS Max (camera TrueDepth) dùng cho thiết kế ngược (reverse engineering) vật thể 5–30 cm, ưu tiên **độ chính xác dưới 1 mm**, bề mặt **mịn như sáp đất nặn** (không áp texture màu), **bám model cực chắc** và **mượt ổn định không tụt hiệu năng** khi quét lâu.
 
 ---
 
-## Nền Tảng Đang Dùng (Baseline `bb9e1f3` từ `efd34a0`)
+## Kiến Trúc Hiện Tại (v6 — Multi-Hit TSDF `1.0 mm` + Giới Hạn `40 cm` Giữ Bám)
 
-- **Kiến trúc live-mesh**: Quét trực tiếp lên TSDF voxel và tái tạo lưới Surface Nets kết hợp làm mịn Taubin mượt như sáp.
-- **Giao diện 3 trạng thái đơn giản**:
-  1. `idle`: Camera + thanh chỉnh độ sâu vùng quét + nút Bắt đầu (hỗ trợ nút âm lượng +/-).
-  2. `scanning`: Chỉ hiển thị nút Dừng (hỗ trợ nút âm lượng +/-) + mesh sáp xanh lá trực tiếp.
-  3. `review`: Model view 3D + nút Xóa (có hộp thoại xác nhận Yes/No) + xuất STL / OBJ.
-- **Phản hồi thực tế trên bản `bb9e1f3`**:
-  - Cách quét thực dụng, giao diện ổn định, mesh mịn.
-  - Còn nhược điểm: dễ mất bám khi quét lên ~400k điểm (`icpCloud` bị trần 45,000 mốc), độ chi tiết/mịn chưa đạt mức tốt nhất trên lượt quét dài, góc cạnh bị bo tròn, đôi khi nối nhầm các khe hở sát nhau.
+### 1. Giới Hạn Độ Sâu `40 cm` & Cảnh Báo Quá Xa Không Mất Bám
+- Thanh chỉnh độ sâu khóa tối đa **`400 mm` (`200–400 mm`, mặc định `360 mm`)** để chỉ tích hợp dữ liệu trong vùng TrueDepth chuẩn xác nhất.
+- Nới rộng biên ngang (`±19 cm`, tổng vùng nhìn ngang `38 cm`) và khối TSDF **`304³ × 1.0 mm = 30.4 cm`** (dịch tâm lùi `5.5 cm` vào trong vật thể) để ôm trọn model lớn.
+- **Vùng đệm bám từ xa (`40–68 cm`)**: Khi lỡ đưa máy ra quá `40 cm`, app hiện banner cam `"Quá xa (> ... mm) — đưa máy lại gần (đang giữ bám)"`, **ngừng tích hợp điểm sai số** nhưng vẫn chạy ICP bám liên tục ở nền nên **không bao giờ mất bám**; đưa máy lại `< 40 cm` là quét nối tiếp ngay lập tức.
 
----
+### 2. Tích Lũy Đa Lượt Tia IR Trước Khi Dựng Mesh (Chống Rỗ & Chống Bo Góc Khuất)
+- Mỗi voxel lưu riêng bộ đếm số khung hình thực tế đã quan sát (`obsCount` kèm `lastStamp` chống 1 frame cộng dồn nhiều pixel).
+- **Không dựng mesh ngay từ lần bắn đầu tiên**:
+  - Live preview (`2 mm` downsample): chỉ hiện lưới sáp xanh ở vùng đã có `≥ 3` lượt IR độc lập; đồng thời phủ điểm xanh nhạt trực tiếp để thấy rõ vùng mới đang gom tia.
+  - Mesh cuối (`1.0 mm`): đòi hỏi **`obsCount ≥ 4` và `weight ≥ 10`**:
+    - Mặt phẳng trực diện hội tụ sau **4 lượt IR** rồi mới nối lưới -> mịn như sáp, triệt nhiễu 1 frame.
+    - Góc khuất / mặt nghiêng có `cos²θ` nhỏ hơn tự động đòi **5–7 lượt IR** mới nối lưới -> nét hơn, tránh bo tròn sớm.
+- **Khóa trần chống sai số tích lũy**: Khi voxel đạt `≥ 16` lượt quan sát hội tụ sẽ chặn tia xiên yếu (`cosθ < 0.62`) và dừng cập nhật ở ngưỡng `28` lượt (vẫn cho phép tia trực diện khắc khoảng trống mở góc khuất).
 
-## Giai Đoạn 1: Tối Ưu Lõi Quét & Độ Chính Xác (< 1 mm, Quy Tắc Hở 2 mm)
+### 3. Quy Tắc Khe Hở `> 2.0 mm` Nghiêm Ngặt & Giữ Góc Sắc Không Chia Ô
+- Lọc nhảy độ sâu 1 pixel (`< 2.0 mm`) ngay từ depth map để diệt 100% điểm bay vắt ngang khe hở.
+- Khắc bất đối xứng (`truncFront = 4.5 mm`, `truncBack = 1.4 mm < 2.0 mm`) + chặn giao cắt giả (`|sa - sb| ≤ 0.72`).
+- Cấm nối mọi tam giác có cạnh **`> 2.0 mm`** tại lưới `1.0 mm`.
+- Chiếu mặt phẳng giảm chấn (`lambda = 0.50`) + hàn đỉnh liền (không tách tile/mảng) + làm mịn Taubin giữ cạnh (`smoothRidgePreserving`) khóa đỉnh biên hở để mép khe `> 2 mm` không bị co tròn.
 
-1. **Mở khóa bám không giới hạn điểm (Frustum Spatial-Block ICP)**:
-   - Bỏ trần `maxICPPoints = 45,000`.
-   - Chia không gian điểm neo `3 mm` thành các block `2.4 cm` (`icpBlocks`); mỗi frame chỉ chiếu các block nằm trong vùng nhìn camera và cùng hướng pháp tuyến (`dot(camFwd, n) < 0.25`), giúp quét hàng trăm nghìn đến hàng triệu điểm mà tốc độ ICP vẫn hằng định, không mất bám khi xoay lâu.
-2. **Nâng độ phân giải TSDF lên `1.0 mm` (`256³`)**:
-   - Lưới `256 × 256 × 256` tại `voxelSize = 1.0 mm` (khối quét `25.6 cm`), `truncFront = 4.5 mm`, `truncBack = 1.5 mm` (`< 2.0 mm` để không xuyên lấp khe hở phía sau bề mặt mỏng).
-   - Live preview chạy ở độ phân giải `2.0 mm` (`downsample = 2`) để không lag máy; khi bấm Dừng sẽ trích xuất lưới đầy đủ `1.0 mm` + lọc bụi nổi (`removeFloatingDust`).
-3. **Quy tắc khe hở ≥ 2.0 mm & giữ bề mặt sáp mịn**:
-   - **Không nối khe hở ≥ 2.0 mm**: Kiểm tra độ dài cạnh từng tam giác khi trích xuất lưới; loại bỏ tam giác có cạnh lớn hơn ngưỡng (~`2.15 mm`), đồng thời giữ các chi tiết thật tách biệt (chỉ lọc cụm bụi nhỏ hơn `max(50, largest/30)` đỉnh).
-   - **Keyframe gating + bảo vệ bề mặt đã hội tụ**: Chỉ tích hợp khung hình khi máy dịch chuyển đủ (`>= 0.014 rad` hoặc `>= 1.5 mm`) và `rms < 0.0019`; bảo vệ voxel có trọng số cao (`oldW >= 120`) trước tia quét xiên góc yếu để mặt đã mịn không bị rỗ lại.
-   - **Làm mịn Taubin giữ cạnh (`smoothRidgePreserving`)**: 3 vòng lặp `+0.42 / -0.435` với trọng số góc nhị diện (`max(0.08, max(0, dot(na, nb))^3)`), giữ 100% đỉnh hàn liền (không tách tile/mảng) giúp bề mặt vẫn mịn như sáp nhưng giảm rõ hiện tượng bo góc.
-   - **Lọc nhiễu trước khi tích hợp**: Siết bước nhảy cạnh `0.0040 m` (2 px), trung bình vi mô 4 lân cận đồng phẳng trong ngưỡng `1.6 mm`.
+### 4. Bám Model Bền Bỉ Không Giới Hạn Điểm (Hết Mất Bám & Đứng Quét Ở 400k Điểm)
+- Loại bỏ hoàn toàn bảng băm `model` `1 mm` gây lag/rehash khi đạt ~400k điểm.
+- Dùng hệ mốc ICP phân khối `3 mm` (`icpBlocks`, trung bình hóa tới 10 lượt mỗi mốc) với tốc độ hằng định mọi kích thước vật thể.
+- Tối ưu ICP: chọn mẫu đều ~850 điểm/vòng, tra dự phòng 4 ô lân cận khi xoay góc mới, trọng số bền vững **Huber** (`delta = 2 mm`), và cơ chế **tự bắt lại (relocalization)** mở rộng biên độ khi vừa khôi phục bám.
 
----
-
-## Giai Đoạn 2: Công Cụ Hậu Kỳ 3D (Kiểu Creality / Elegoo) — *Triển khai sau khi test xong Giai đoạn 1*
-
-Sau khi bấm Dừng ở chế độ `review`, bổ sung bộ công cụ chỉnh sửa trực tiếp trên lưới (`MeshEditor.swift`):
-1. **Khoanh vùng chọn (Lasso) + Undo**: Vẽ vùng chọn 2D chiếu lên lưới 3D.
-2. **Xóa mesh nhiễu**: Xóa tam giác trong vùng chọn hoặc xóa cụm nhiễu rời.
-3. **Làm kín lỗ (Hole Filling)**: Khoanh hoặc chọn biên lỗ hở để đan vá mặt kín mượt.
-4. **Hiệu chỉnh & khớp hình học CAD**: Khớp mặt phẳng (Plane), đường thẳng (Line), đường cong mượt (Curve), hình tròn / trụ (Circle / Cylinder), hình cầu (Sphere) để phục vụ đo đạc và reverse engineering.
-
-
-## v5 – Lõi 1 mm + Luật hở 2 mm + Công cụ hậu kỳ (kiểu Creality / Elegoo)
-
-### Lõi quét (giữ nguyên cách quét live sáp xanh)
-- TSDF `288³` × `1.0 mm` (khối 28.8 cm), ICP chia khối không giới hạn điểm (hết mất bám ở ~400k).
-- Đỉnh Surface Nets chiếu mặt phẳng có giảm chấn: mặt phẳng/cong giữ mịn, góc vuông sắc hơn, vẫn hàn kín (không chia ô).
-- **Luật hở 2 mm**: lọc điểm trên vách sâu ≥ 2 mm, bỏ quad có cạnh ≥ 2 mm, bỏ giao cắt giả qua vách; mép hở chỉ làm mượt dọc theo mép, không bo tròn/co vào khe.
-- Cổng keyframe RMS nới lên `2.7 mm` để quét xa 500–750 mm vẫn tích hợp.
-
-### Hậu kỳ sau khi quét (màn hình Model View)
-- **Xoay 3D / Khoanh chọn**: vẽ vòng lasso bằng 1 ngón; `Mặt trước` / `Xuyên thấu`, `+ Cộng` / `− Trừ`, `Bỏ chọn`; vùng chọn tô màu cam.
-- **Hoàn tác** tối đa 8 bước.
-- **Xóa nhiễu**: Xóa vùng chọn · Giữ vùng chọn (xóa ngoài) · Tự dọn mảnh nhiễu rời.
-- **Làm kín**: Vá lỗ vùng chọn · Tự vá các lỗ nhỏ (vòng thu dần + làm mượt song-Laplacian như sáp).
-- **Chỉnh hình học**: Mặt phẳng · Đường thẳng/Cạnh (mép biên, giao tuyến 2 mặt) · Mặt cong (làm mượt) · Hình tròn (Ø) · Hình trụ (Ø) · Hình cầu (R) — có hiển thị kích thước và sai số cũ.
-- Xuất file: STL/OBJ và cả PLY/XYZ/ASC đều theo mesh đã chỉnh (file `goc_*.ply` vẫn là dữ liệu gốc).
+### 5. Giao Diện Tối Giản 3 Trạng Thái
+- `idle`: Camera + thanh chỉnh độ sâu `200–400 mm` + nút **Quét** (hỗ trợ nút âm lượng +/-).
+- `scanning`: Chỉ nút **Dừng** (nút âm lượng +/-) + lưới sáp xanh live + banner cảnh báo `Quá xa` / `Mất bám`.
+- `finished`: Model view 3D tự động + **Xuất file** (`STL`, `OBJ`, `PLY`, `XYZ`, `ASC`) + nút **Xóa** có hộp thoại xác nhận **Xóa / Không**.
