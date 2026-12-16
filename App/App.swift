@@ -239,7 +239,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var imgAspect: CGFloat?
         if frame % 2 == 0,
            let vData = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
-           !vData.sampleBufferDropped,
+           !vData.sampleBufferWasDropped,
            let pb = CMSampleBufferGetImageBuffer(vData.sampleBuffer) {
             let ci = CIImage(cvPixelBuffer: pb)
             cgImage = ciContext.createCGImage(ci, from: ci.extent)
@@ -248,7 +248,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
 
         guard let dData = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
-              !dData.depthDataDropped else {
+              !dData.depthDataWasDropped else {
             if let cgImage {
                 DispatchQueue.main.async {
                     self.preview = cgImage
@@ -337,7 +337,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         DispatchQueue.main.async {
             if let cgImage { self.preview = cgImage }
             if let imgAspect { self.aspect = imgAspect }
-            self.arEye.camera?.fieldOfView = yfov
+            self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
             if updateCloud {
                 self.liveNode.geometry = liveGeo
