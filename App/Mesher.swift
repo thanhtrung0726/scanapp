@@ -35,10 +35,10 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    let voxelSize: Float = 0.001   // 1.0 mm resolution
-    let truncFront: Float = 0.005  // 5.0 mm free-space carving in front
-    let truncBack: Float = 0.0025  // 2.5 mm behind surface
-    let maxBlocks = 16000
+    let voxelSize: Float = 0.0008  // 0.8 mm voxel resolution
+    let truncFront: Float = 0.0035 // 3.5 mm free-space carving in front
+    let truncBack: Float = 0.0018  // 1.8 mm thin band behind surface
+    let maxBlocks = 80000
 
     private var blockMap: [SIMD3<Int32>: Int32] = [:]
     private var blockCoords: [SIMD3<Int32>] = []
@@ -56,8 +56,13 @@ final class TSDFMesher {
         SIMD3(0, 0, 1), SIMD3(1, 0, 1), SIMD3(0, 1, 1), SIMD3(1, 1, 1)
     ]
 
+    init() {
+        blockMap.reserveCapacity(16384)
+    }
+
     func reset() {
         blockMap.removeAll(keepingCapacity: false)
+        blockMap.reserveCapacity(16384)
         blockCoords.removeAll(keepingCapacity: false)
         sdfPool.removeAll(keepingCapacity: false)
         weightPool.removeAll(keepingCapacity: false)
@@ -68,7 +73,7 @@ final class TSDFMesher {
 
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel: Float = 1.0 / voxelSize
-        let step: Float = 0.0009
+        let step: Float = 0.0007
 
         var lastKey = SIMD3<Int32>(Int32.max, Int32.max, Int32.max)
         var lastBase = -1
@@ -135,12 +140,13 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(step: Int = 1, minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
+    func extractMesh(step: Int = 1, minWeight: UInt8 = 10, smoothPasses: Int = 1) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, step: step, minWeight: minWeight, smoothPasses: smoothPasses)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, step: Int = 1, minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
+    // QEF Dual Contouring: preserves sharp 90-degree edges and corners instead of rounding into fillets
+    static func extractMesh(from snap: TSDFSnapshot, step: Int = 1, minWeight: UInt8 = 10, smoothPasses: Int = 1) -> MeshData {
         let s = Int32(max(1, step))
         let sFloat = Float(s)
 
@@ -150,7 +156,11 @@ final class TSDFMesher {
         var activeCells: [(SIMD3<Int32>, Float)] = []
 
         var cornerSdf = [Float](repeating: 0, count: 8)
+        var cornerGrad = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, -1), count: 8)
+        var edgePts = [SIMD3<Float>](repeating: SIMD3<Float>(), count: 12)
+        var edgeNrms = [SIMD3<Float>](repeating: SIMD3<Float>(), count: 12)
         let strides = stride(from: Int32(0), to: 8, by: Int(s))
+        let reg: Float = 0.06
 
         for (bIdx, bk) in snap.blockCoords.enumerated() {
             let bBase = bIdx * 512
@@ -189,8 +199,24 @@ final class TSDFMesher {
 
                         if !valid || negCount == 0 || negCount == 8 { continue }
 
-                        var avg = SIMD3<Float>()
-                        var hits: Float = 0
+                        for c in 0..<8 {
+                            let o = cornerOffsets[c]
+                            let cx = gx + o.x * s
+                            let cy = gy + o.y * s
+                            let cz = gz + o.z * s
+                            let g = SIMD3<Float>(
+                                snap.getSdf(cx + s, cy, cz) - snap.getSdf(cx - s, cy, cz),
+                                snap.getSdf(cx, cy + s, cz) - snap.getSdf(cx, cy - s, cz),
+                                snap.getSdf(cx, cy, cz + s) - snap.getSdf(cx, cy, cz - s)
+                            )
+                            let gLen = simd_length(g)
+                            cornerGrad[c] = gLen > 1e-6 ? g / gLen : SIMD3<Float>(0, 0, -1)
+                        }
+
+                        var hitCount = 0
+                        var massPoint = SIMD3<Float>()
+                        var avgNormal = SIMD3<Float>()
+
                         for (a, b) in cubeEdges {
                             let sa = cornerSdf[a], sb = cornerSdf[b]
                             if (sa < 0) != (sb < 0) {
@@ -198,20 +224,61 @@ final class TSDFMesher {
                                 let oa = cornerOffsets[a], ob = cornerOffsets[b]
                                 let pa = SIMD3<Float>(Float(oa.x), Float(oa.y), Float(oa.z))
                                 let pb = SIMD3<Float>(Float(ob.x), Float(ob.y), Float(ob.z))
-                                avg += pa + (pb - pa) * t
-                                hits += 1
+                                let pk = pa + (pb - pa) * t
+
+                                let nRaw = cornerGrad[a] * (1.0 - t) + cornerGrad[b] * t
+                                let nLen = simd_length(nRaw)
+                                let nk = nLen > 1e-6 ? nRaw / nLen : cornerGrad[a]
+
+                                edgePts[hitCount] = pk
+                                edgeNrms[hitCount] = nk
+                                massPoint += pk
+                                avgNormal += nk
+                                hitCount += 1
                             }
                         }
-                        guard hits > 0 else { continue }
+                        guard hitCount > 0 else { continue }
+                        massPoint /= Float(hitCount)
 
-                        let localPos = (avg / hits) * sFloat
-                        let worldPos = (SIMD3<Float>(Float(gx), Float(gy), Float(gz)) + localPos) * snap.voxelSize
+                        // Solve regularized 3x3 QEF: (M + reg*I) * delta = r
+                        var m00: Float = reg, m01: Float = 0, m02: Float = 0
+                        var m11: Float = reg, m12: Float = 0, m22: Float = reg
+                        var r0: Float = 0, r1: Float = 0, r2: Float = 0
 
-                        let gradX = snap.getSdf(gx + s, gy, gz) - snap.getSdf(gx - s, gy, gz)
-                        let gradY = snap.getSdf(gx, gy + s, gz) - snap.getSdf(gx, gy - s, gz)
-                        let gradZ = snap.getSdf(gx, gy, gz + s) - snap.getSdf(gx, gy, gz - s)
-                        let g = SIMD3<Float>(gradX, gradY, gradZ)
-                        let nrm = simd_length(g) > 1e-6 ? simd_normalize(g) : SIMD3<Float>(0, 0, -1)
+                        for k in 0..<hitCount {
+                            let n = edgeNrms[k]
+                            let dp = edgePts[k] - massPoint
+                            let proj = simd_dot(n, dp)
+                            m00 += n.x * n.x; m01 += n.x * n.y; m02 += n.x * n.z
+                            m11 += n.y * n.y; m12 += n.y * n.z; m22 += n.z * n.z
+                            r0 += n.x * proj; r1 += n.y * proj; r2 += n.z * proj
+                        }
+
+                        let c00 = m11 * m22 - m12 * m12
+                        let c01 = m02 * m12 - m01 * m22
+                        let c02 = m01 * m12 - m02 * m11
+                        let c11 = m00 * m22 - m02 * m02
+                        let c12 = m02 * m01 - m00 * m12
+                        let c22 = m00 * m11 - m01 * m01
+                        let det = m00 * c00 + m01 * c01 + m02 * c02
+
+                        let localPos: SIMD3<Float>
+                        if abs(det) > 1e-8 {
+                            let dx = (c00 * r0 + c01 * r1 + c02 * r2) / det
+                            let dy = (c01 * r0 + c11 * r1 + c12 * r2) / det
+                            let dz = (c02 * r0 + c12 * r1 + c22 * r2) / det
+                            localPos = simd_clamp(
+                                massPoint + SIMD3(dx, dy, dz),
+                                SIMD3<Float>(repeating: -0.05),
+                                SIMD3<Float>(repeating: 1.05)
+                            )
+                        } else {
+                            localPos = massPoint
+                        }
+
+                        let worldPos = (SIMD3<Float>(Float(gx), Float(gy), Float(gz)) + localPos * sFloat) * snap.voxelSize
+                        let nLen = simd_length(avgNormal)
+                        let nrm = nLen > 1e-6 ? avgNormal / nLen : SIMD3<Float>(0, 0, -1)
 
                         let coord = SIMD3<Int32>(gx, gy, gz)
                         cellMap[coord] = Int32(vertices.count)
@@ -281,41 +348,15 @@ final class TSDFMesher {
         if indices.isEmpty { return MeshData() }
 
         var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
+        recomputeNormals(&mesh)
         if smoothPasses > 0 {
-            smooth(&mesh, passes: smoothPasses)
+            smoothBilateral(&mesh, passes: smoothPasses)
         }
         return mesh
     }
 
-    private static func taubinStep(_ mesh: inout MeshData, factor: Float,
-                                   sum: inout [SIMD3<Float>], cnt: inout [Float]) {
+    private static func recomputeNormals(_ mesh: inout MeshData) {
         let vCount = mesh.vertices.count
-        for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
-        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
-            let i0 = Int(mesh.indices[k])
-            let i1 = Int(mesh.indices[k + 1])
-            let i2 = Int(mesh.indices[k + 2])
-            let p0 = mesh.vertices[i0], p1 = mesh.vertices[i1], p2 = mesh.vertices[i2]
-            sum[i0] += p1 + p2; cnt[i0] += 2
-            sum[i1] += p0 + p2; cnt[i1] += 2
-            sum[i2] += p0 + p1; cnt[i2] += 2
-        }
-        for i in 0..<vCount where cnt[i] > 0 {
-            let avg = sum[i] / cnt[i]
-            mesh.vertices[i] += factor * (avg - mesh.vertices[i])
-        }
-    }
-
-    private static func smooth(_ mesh: inout MeshData, passes: Int) {
-        let vCount = mesh.vertices.count
-        var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
-        var cnt = [Float](repeating: 0, count: vCount)
-
-        for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
-        }
-
         var nSum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         for k in stride(from: 0, to: mesh.indices.count, by: 3) {
             let i0 = Int(mesh.indices[k])
@@ -334,16 +375,85 @@ final class TSDFMesher {
         }
     }
 
+    private static func bilateralTaubinStep(_ mesh: inout MeshData, factor: Float,
+                                            sum: inout [SIMD3<Float>], wSum: inout [Float]) {
+        let vCount = mesh.vertices.count
+        for i in 0..<vCount { sum[i] = SIMD3<Float>(); wSum[i] = 0 }
+
+        @inline(__always)
+        func accumEdge(_ a: Int, _ b: Int) {
+            let sim = simd_dot(mesh.normals[a], mesh.normals[b])
+            guard sim > 0.70 else { return } // Locks corners > 45 deg
+            let u = (sim - 0.70) / 0.30
+            let w = u * u
+            sum[a] += mesh.vertices[b] * w
+            wSum[a] += w
+            sum[b] += mesh.vertices[a] * w
+            wSum[b] += w
+        }
+
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let i0 = Int(mesh.indices[k])
+            let i1 = Int(mesh.indices[k + 1])
+            let i2 = Int(mesh.indices[k + 2])
+            accumEdge(i0, i1)
+            accumEdge(i1, i2)
+            accumEdge(i2, i0)
+        }
+
+        for i in 0..<vCount where wSum[i] > 1e-6 {
+            let avg = sum[i] / wSum[i]
+            mesh.vertices[i] += factor * (avg - mesh.vertices[i])
+        }
+    }
+
+    private static func smoothBilateral(_ mesh: inout MeshData, passes: Int) {
+        let vCount = mesh.vertices.count
+        var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
+        var wSum = [Float](repeating: 0, count: vCount)
+
+        for _ in 0..<passes {
+            bilateralTaubinStep(&mesh, factor: 0.35, sum: &sum, wSum: &wSum)
+            bilateralTaubinStep(&mesh, factor: -0.36, sum: &sum, wSum: &wSum)
+        }
+        recomputeNormals(&mesh)
+    }
+
+    // Crease-aware shading: splits normals at sharp edges (> ~44 deg) so 90-degree corners look crisp
     static func makeSceneGeometry(_ mesh: MeshData,
                                   flip: (SIMD3<Float>) -> SIMD3<Float>,
                                   offset: SIMD3<Float> = SIMD3<Float>(),
                                   alpha: CGFloat = 1.0) -> SCNGeometry? {
         guard !mesh.indices.isEmpty else { return nil }
-        let verts = mesh.vertices.map { let p = flip($0) + offset; return SCNVector3(p.x, p.y, p.z) }
-        let norms = mesh.normals.map { let n = flip($0); return SCNVector3(n.x, n.y, n.z) }
+        let triCount = mesh.indices.count / 3
+        var verts: [SCNVector3] = []
+        var norms: [SCNVector3] = []
+        verts.reserveCapacity(triCount * 3)
+        norms.reserveCapacity(triCount * 3)
+
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let i0 = Int(mesh.indices[k])
+            let i1 = Int(mesh.indices[k + 1])
+            let i2 = Int(mesh.indices[k + 2])
+
+            let v0 = mesh.vertices[i0], v1 = mesh.vertices[i1], v2 = mesh.vertices[i2]
+            let c = simd_cross(v1 - v0, v2 - v0)
+            let len = simd_length(c)
+            let fn = len > 1e-8 ? c / len : SIMD3<Float>(0, 0, -1)
+
+            for vi in [i0, i1, i2] {
+                let p = flip(mesh.vertices[vi]) + offset
+                let vn = mesh.normals[vi]
+                let n = flip(simd_dot(fn, vn) >= 0.72 ? vn : fn)
+                verts.append(SCNVector3(p.x, p.y, p.z))
+                norms.append(SCNVector3(n.x, n.y, n.z))
+            }
+        }
+
         let vSrc = SCNGeometrySource(vertices: verts)
         let nSrc = SCNGeometrySource(normals: norms)
-        let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
+        let flatIndices = (0..<Int32(verts.count)).map { $0 }
+        let el = SCNGeometryElement(indices: flatIndices, primitiveType: .triangles)
 
         let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
         let mat = SCNMaterial()
@@ -359,7 +469,7 @@ final class TSDFMesher {
     static func encodeSTL(_ mesh: MeshData) -> Data {
         let triCount = UInt32(mesh.indices.count / 3)
         var data = Data(capacity: 84 + Int(triCount) * 50)
-        var header = Data("Scan3D 1mm mesh (mm)".utf8)
+        var header = Data("Scan3D 0.8mm QEF mesh (mm)".utf8)
         if header.count < 80 { header.append(Data(count: 80 - header.count)) }
         data.append(header.prefix(80))
         var countLE = triCount.littleEndian
@@ -382,7 +492,7 @@ final class TSDFMesher {
     }
 
     static func encodeOBJ(_ mesh: MeshData) -> Data {
-        var text = "# Scan3D 1mm mesh (mm)\n"
+        var text = "# Scan3D 0.8mm QEF mesh (mm)\n"
         text.reserveCapacity(mesh.vertices.count * 48 + mesh.indices.count * 16)
         for v in mesh.vertices {
             let p = v * 1000
@@ -396,6 +506,43 @@ final class TSDFMesher {
             let i1 = mesh.indices[k + 1] + 1
             let i2 = mesh.indices[k + 2] + 1
             text += "f \(i0)//\(i0) \(i1)//\(i1) \(i2)//\(i2)\n"
+        }
+        return Data(text.utf8)
+    }
+
+    static func encodePLY(_ mesh: MeshData, binary: Bool) -> Data {
+        let count = mesh.vertices.count
+        let kind = binary ? "binary_little_endian" : "ascii"
+        let props = ["x", "y", "z", "nx", "ny", "nz"].map { "property float \($0)\n" }.joined()
+        var data = Data("ply\nformat \(kind) 1.0\nelement vertex \(count)\n\(props)end_header\n".utf8)
+        if binary {
+            data.reserveCapacity(data.count + count * 24)
+            for i in 0..<count {
+                let p = mesh.vertices[i] * 1000
+                let n = mesh.normals[i]
+                for var v in [p.x, p.y, p.z, n.x, n.y, n.z] {
+                    withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+                }
+            }
+        } else {
+            var text = ""
+            text.reserveCapacity(count * 56)
+            for i in 0..<count {
+                let p = mesh.vertices[i] * 1000
+                let n = mesh.normals[i]
+                text += "\(p.x) \(p.y) \(p.z) \(n.x) \(n.y) \(n.z)\n"
+            }
+            data.append(Data(text.utf8))
+        }
+        return data
+    }
+
+    static func encodeTextCloud(_ mesh: MeshData) -> Data {
+        var text = ""
+        text.reserveCapacity(mesh.vertices.count * 32)
+        for v in mesh.vertices {
+            let p = v * 1000
+            text += "\(p.x) \(p.y) \(p.z)\n"
         }
         return Data(text.utf8)
     }
