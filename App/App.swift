@@ -32,11 +32,15 @@ struct ContentView: View {
             }
             .clipped()
 
-            Toggle("Xem đám mây 3D", isOn: $show3D).padding(.horizontal)
+            Toggle("Xem 3D", isOn: $show3D).padding(.horizontal)
             Text(s.status).font(.footnote).monospacedDigit()
-            slider("Gần", $s.near, 150...500)
-            slider("Xa", $s.far, 200...800)
-            slider("Rộng", $s.radius, 30...250)
+
+            HStack {
+                Text("Độ sâu \(Int(s.depth)) mm").font(.caption).frame(width: 110, alignment: .leading)
+                Slider(value: $s.depth, in: 200...800)
+            }
+            .padding(.horizontal)
+
             HStack(spacing: 20) {
                 Button(s.scanning ? "Dừng" : "Quét") { s.toggle() }.buttonStyle(.borderedProminent)
                 Button("Xóa") { s.reset() }
@@ -48,13 +52,6 @@ struct ContentView: View {
         }
         .padding(.bottom)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true; s.start() }
-    }
-
-    func slider(_ name: String, _ v: Binding<Float>, _ r: ClosedRange<Float>) -> some View {
-        HStack {
-            Text("\(name) \(Int(v.wrappedValue)) mm").font(.caption).frame(width: 100, alignment: .leading)
-            Slider(value: v, in: r)
-        }.padding(.horizontal)
     }
 }
 
@@ -79,16 +76,19 @@ struct AROverlayView: UIViewRepresentable {
 }
 
 enum Format: String, CaseIterable {
-    case plyBinary = "PLY nhị phân", plyText = "PLY chữ", xyz = "XYZ", asc = "ASC", obj = "OBJ (điểm)"
+    case stl = "STL (Mesh)"
+    case obj = "OBJ (Mesh)"
+    case plyBinary = "PLY nhị phân (Điểm)"
+    case plyText = "PLY chữ (Điểm)"
+    case xyz = "XYZ (Điểm)"
+    case asc = "ASC (Điểm)"
 }
 
 struct Voxel { var p = SIMD3<Float>(), n = SIMD3<Float>(); var c: Float = 0 }
 struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
 
 final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
-    @Published var near: Float = 200
-    @Published var far: Float = 450
-    @Published var radius: Float = 120
+    @Published var depth: Float = 450
     @Published var status = "Đang mở camera..."
     @Published var scanning = false
     @Published var file: URL?
@@ -109,6 +109,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private let motion = CMMotionManager()
     private let ciContext = CIContext()
 
+    private let mesher = TSDFMesher()
+    private var lastMesh = MeshData()
     private var model: [SIMD3<Int32>: Voxel] = [:]
     private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
@@ -125,15 +127,38 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         super.init()
         scene.background.contents = UIColor.clear
 
+        let ambNode = SCNNode()
+        let amb = SCNLight()
+        amb.type = .ambient
+        amb.intensity = 350
+        ambNode.light = amb
+        scene.rootNode.addChildNode(ambNode)
+
+        let topNode = SCNNode()
+        let top = SCNLight()
+        top.type = .directional
+        top.intensity = 550
+        topNode.light = top
+        topNode.eulerAngles = SCNVector3(-0.6, 0.4, 0)
+        scene.rootNode.addChildNode(topNode)
+
         arEye.camera = SCNCamera()
         arEye.camera?.zNear = 0.01
         arEye.camera?.zFar = 5.0
+        let arLight = SCNLight()
+        arLight.type = .directional
+        arLight.intensity = 550
+        arEye.light = arLight
         scene.rootNode.addChildNode(arEye)
 
         inspectEye.camera = SCNCamera()
         inspectEye.camera?.zNear = 0.01
         inspectEye.camera?.zFar = 5.0
         inspectEye.position = SCNVector3(0, 0, 0.1)
+        let inspectLight = SCNLight()
+        inspectLight.type = .directional
+        inspectLight.intensity = 450
+        inspectEye.light = inspectLight
         scene.rootNode.addChildNode(inspectEye)
 
         scene.rootNode.addChildNode(liveNode)
@@ -204,6 +229,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             if on {
                 self.lastQuat = self.currentQuat()
             } else {
+                let finalMesh = self.mesher.extractMesh(minWeight: 2, smoothPasses: 2)
+                self.lastMesh = finalMesh
+                let geo = TSDFMesher.makeSceneGeometry(finalMesh, flip: { self.flip($0) }, alpha: 1.0)
+                let centerScn = self.model.isEmpty
+                    ? SIMD3<Float>(0, 0, -0.3)
+                    : self.flip(self.modelSum / Float(self.model.count))
+                DispatchQueue.main.async {
+                    self.liveNode.geometry = nil
+                    if let geo { self.modelNode.geometry = geo }
+                    self.inspectEye.position = SCNVector3(centerScn.x, centerScn.y, centerScn.z + 0.35)
+                }
                 self.write(.plyBinary, name: "goc")
             }
         }
@@ -213,13 +249,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         queue.async {
             self.model = [:]
             self.modelSum = SIMD3<Float>()
+            self.mesher.reset()
+            self.lastMesh = MeshData()
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
+                self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
                 self.file = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.inspectEye.position = SCNVector3(0, 0, 0.1)
+                self.status = "Đã xóa mô hình"
             }
         }
     }
@@ -270,9 +310,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
         let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
-        let (lo, hi, rad) = (near / 1000, far / 1000, radius / 1000)
+        let lo: Float = 0.15
+        let hi = depth / 1000
 
-        func depth(_ x: Int, _ y: Int) -> Float {
+        func depthAt(_ x: Int, _ y: Int) -> Float {
             base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)[x]
         }
         func point(_ x: Int, _ y: Int, _ z: Float) -> SIMD3<Float> {
@@ -282,11 +323,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var samples: [Sample] = []
         for y in stride(from: 2, to: h - 2, by: 2) {
             for x in stride(from: 2, to: w - 2, by: 2) {
-                let z = depth(x, y)
+                let z = depthAt(x, y)
                 guard z > lo, z < hi else { continue }
                 let p = point(x, y, z)
-                guard abs(p.x) < rad, abs(p.y) < rad else { continue }
-                let a = depth(x - 2, y), b = depth(x + 2, y), c = depth(x, y - 2), d = depth(x, y + 2)
+                let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
                 guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
@@ -295,11 +335,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             }
         }
 
-        var message = "Xem trước: \(samples.count) điểm"
+        var message = model.isEmpty
+            ? "Xem trước: \(samples.count) điểm"
+            : "Đã dừng: \(lastMesh.indices.count / 3) mặt"
+
         if recording && samples.count > 300 {
             let qNow = currentQuat()
             if model.isEmpty {
                 fuse(samples)
+                mesher.integrate(samples: samples, pose: pose)
                 lastQuat = qNow
                 message = "Đang quét: \(model.count) điểm"
             } else {
@@ -307,8 +351,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 if align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) ||
                    align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
                     fuse(samples)
+                    mesher.integrate(samples: samples, pose: pose)
                     lastQuat = qNow
-                    message = "Đang quét: \(model.count) điểm"
+                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt"
                 } else {
                     message = "MẤT BÁM - xoay chậm lại về vị trí cũ"
                 }
@@ -322,15 +367,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         var liveGeo: SCNGeometry?
         var modelGeo: SCNGeometry?
-        let updateCloud = (frame % 3 == 0)
-        if updateCloud {
-            let live: [SIMD3<Float>] = recording ? [] : samples.map {
+        let updateLive = (!recording && model.isEmpty && frame % 3 == 0)
+        let updateMesh = (recording && frame % 6 == 0)
+
+        if updateLive {
+            let live: [SIMD3<Float>] = samples.map {
                 let p4 = pose * SIMD4($0.p, 1)
                 return flip(SIMD3(p4.x, p4.y, p4.z))
             }
-            let shown = model.values.filter { $0.c >= 2 }.map { flip($0.p / $0.c) }
-            liveGeo = cloud(live, .green)
-            modelGeo = cloud(shown, .white)
+            liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
+        }
+
+        if updateMesh {
+            let mesh = mesher.extractMesh(minWeight: 2, smoothPasses: 1)
+            lastMesh = mesh
+            modelGeo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
         }
 
         let modelCount = model.count
@@ -339,13 +390,19 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             if let imgAspect { self.aspect = imgAspect }
             self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
-            if updateCloud {
+
+            if updateLive {
                 self.liveNode.geometry = liveGeo
-                self.modelNode.geometry = modelGeo
+                self.status = message
+            } else if updateMesh {
+                self.liveNode.geometry = nil
+                if let modelGeo { self.modelNode.geometry = modelGeo }
                 self.status = message
                 if modelCount < 500 {
                     self.inspectEye.position = SCNVector3(centerScn.x, centerScn.y, centerScn.z + 0.35)
                 }
+            } else if self.frame % 3 == 0 {
+                self.status = message
             }
         }
     }
@@ -465,6 +522,29 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     private func write(_ f: Format, name: String) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+        if f == .stl || f == .obj {
+            if lastMesh.indices.isEmpty {
+                lastMesh = mesher.extractMesh(minWeight: 2, smoothPasses: 2)
+            }
+            guard !lastMesh.indices.isEmpty else {
+                DispatchQueue.main.async { self.status = "Chưa có mesh để xuất" }
+                return
+            }
+            let ext = (f == .stl) ? "stl" : "obj"
+            let data = (f == .stl) ? TSDFMesher.encodeSTL(lastMesh) : TSDFMesher.encodeOBJ(lastMesh)
+            let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
+            do {
+                try data.write(to: url)
+                let triCount = lastMesh.indices.count / 3
+                DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(triCount) mặt" }
+            } catch {
+                DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+            }
+            return
+        }
+
         let pts = model.values.filter { $0.c >= 3 }.map { ($0.p / $0.c * 1000, simd_normalize($0.n)) }
         guard !pts.isEmpty else { return }
         let ext: String
@@ -472,7 +552,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         case .plyBinary, .plyText: ext = "ply"
         case .xyz: ext = "xyz"
         case .asc: ext = "asc"
-        case .obj: ext = "obj"
+        case .stl, .obj: ext = "obj"
         }
         var data = Data()
         if ext == "ply" {
@@ -487,11 +567,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             } else if f == .plyText {
                 text += "\(p.x) \(p.y) \(p.z) \(n.x) \(n.y) \(n.z)\n"
             } else {
-                text += "\(f == .obj ? "v " : "")\(p.x) \(p.y) \(p.z)\n"
+                text += "\(p.x) \(p.y) \(p.z)\n"
             }
         }
         data.append(Data(text.utf8))
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
         do {
             try data.write(to: url)
