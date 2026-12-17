@@ -25,7 +25,7 @@ struct VisualKeyframe {
 /// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) khi mất bám.
 final class MarkerRelocalizer {
     let maxKeyframes = 60
-    let maxFeaturesPerFrame = 80
+    let maxFeaturesPerFrame = 120
     let maxDisplayedMarkers = 120
 
     private(set) var lockedCount = 0

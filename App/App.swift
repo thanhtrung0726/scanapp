@@ -621,7 +621,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var goodFrameCount = 0
     private var scanGeneration = 0
 
-    private let maxICPPoints = 18000
+    private let maxICPPoints = 22000
     private var icpCloud: [Sample] = []
     private var icpSum = SIMD3<Float>()
     private var icpKeys = Set<SIMD3<Int32>>()
@@ -1483,7 +1483,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         } else {
                             framesSinceIntegrate += 1
                         }
-                        if goodFrameCount % 15 == 1 && !isRelocBusy && storedKeyframeCount < 60,
+                        if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 60,
                            let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                      w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                             scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
@@ -1543,7 +1543,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                     cachedRedWorldPts = updatedRed
                                 }
                             }
-                            if goodFrameCount % 15 == 1 && !isRelocBusy && storedKeyframeCount < 60,
+                            if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 60,
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                          w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                                 scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
@@ -1558,11 +1558,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     } else {
                         lostFrames += 1
                         var recovered = false
+                        let checkedSamples = max(1, (samples.count + 3) / 4)
+                        let minRelocPairs = min(160, max(80, checkedSamples / 3))
                         if let verify = pendingVerifyPose {
                             pendingVerifyPose = nil
                             if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                      roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1),
-                               confirmed.rms < 0.0020, confirmed.inlierRatio >= 0.46, confirmed.count >= 160 {
+                               confirmed.rms < 0.0021, confirmed.inlierRatio >= 0.44, confirmed.count >= minRelocPairs {
                                 lastDeltaPose = matrix_identity_float4x4
                                 pose = confirmed.pose
                                 lastQuat = qNow
@@ -1580,7 +1582,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             for cand in cands {
                                 if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1, wideCapture: true),
-                                   fit.rms < 0.0020, fit.inlierRatio >= 0.48, fit.count >= 180 {
+                                   fit.rms < 0.0022, fit.inlierRatio >= 0.44, fit.count >= minRelocPairs {
                                     if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
                                         bestPose = fit.pose
                                         bestRatio = fit.inlierRatio
@@ -1770,7 +1772,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     // Giải hệ 6x6 chuẩn hóa bằng phân rã trị riêng Jacobi, tự khóa hướng suy biến (vật đối xứng) về vị trí dự đoán
-    private static func solveDegeneracyAware6x6(_ A: [Double]) -> (dx: [Double], isDegenerate: Bool) {
+    private static func solveDegeneracyAware6x6(_ A: [Double], wideCapture: Bool = false) -> (dx: [Double], isDegenerate: Bool) {
         let scale: [Double] = [12.5, 12.5, 12.5, 1.0, 1.0, 1.0]
         var M = [Double](repeating: 0, count: 36)
         var V = [Double](repeating: 0, count: 36)
@@ -1835,8 +1837,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         guard lamMax > 1e-12 else { return ([0, 0, 0, 0, 0, 0], true) }
 
         let isDegenerate = lamMin < 0.018 * lamMax
-        let dampThresh = 0.022 * lamMax
-        let dampSigma = 0.12 * lamMax
+        let dampThresh = (wideCapture ? 0.004 : 0.022) * lamMax
+        let dampSigma = (wideCapture ? 0.04 : 0.12) * lamMax
 
         var alpha = [Double](repeating: 0, count: 6)
         for k in 0..<6 {
@@ -1872,20 +1874,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
 
         func projectRef(using camPose: simd_float4x4) {
-            if !wideCapture {
-                let hits: Int
-                if let gpu = gpuMesher {
-                    hits = gpu.raycastForICP(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
-                                             gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
-                                             roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                                             outRef: &ref)
-                } else {
-                    hits = fallbackMesher.raycast(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
-                                                  gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
-                                                  outRef: &ref)
-                }
-                if hits >= 150 { return }
+            let hits: Int
+            let rX0 = wideCapture ? 0 : roiX0
+            let rX1 = wideCapture ? (w - 1) : roiX1
+            let rY0 = wideCapture ? 0 : roiY0
+            let rY1 = wideCapture ? (h - 1) : roiY1
+            if let gpu = gpuMesher {
+                hits = gpu.raycastForICP(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
+                                         gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
+                                         roiX0: rX0, roiX1: rX1, roiY0: rY0, roiY1: rY1,
+                                         outRef: &ref)
+            } else {
+                hits = fallbackMesher.raycast(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
+                                              gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
+                                              outRef: &ref)
             }
+            if hits >= 120 { return }
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
             let camPos = SIMD3<Float>(camPose.columns.3.x, camPose.columns.3.y, camPose.columns.3.z)
@@ -1905,9 +1909,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var count = 0
         var finalDegenerate = false
         let totalIters = wideCapture ? 10 : 8
-        let minPairs = wideCapture ? 150 : 100
-        let maxRms: Float = wideCapture ? 0.0022 : 0.003
         let checkedCount = max(1, (samples.count + 3) / 4)
+        let minPairs = wideCapture ? min(150, max(80, checkedCount / 3)) : min(100, max(60, checkedCount / 4))
+        let maxRms: Float = wideCapture ? 0.0022 : 0.003
 
         var A = [Double](repeating: 0, count: 42)
         var J = [Double](repeating: 0, count: 6)
@@ -1962,7 +1966,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
             }
             rms = Float((err / Double(count)).squareRoot())
-            let sol = Self.solveDegeneracyAware6x6(A)
+            let sol = Self.solveDegeneracyAware6x6(A, wideCapture: wideCapture)
             finalDegenerate = sol.isDegenerate
             let rot = SIMD3(Float(sol.dx[0]), Float(sol.dx[1]), Float(sol.dx[2]))
             let angle = simd_length(rot)
@@ -1982,7 +1986,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 if icpCloud.count >= maxICPPoints { break }
                 let p4 = pose * SIMD4(s.p, 1)
                 let p = SIMD3(p4.x, p4.y, p4.z)
-                let ik = SIMD3<Int32>(Int32(floor(p.x * 200)), Int32(floor(p.y * 200)), Int32(floor(p.z * 200)))
+                let ik = SIMD3<Int32>(Int32(floor(p.x * 250)), Int32(floor(p.y * 250)), Int32(floor(p.z * 250)))
                 if icpKeys.insert(ik).inserted {
                     let n4 = pose * SIMD4(s.n, 0)
                     let n = SIMD3(n4.x, n4.y, n4.z)
