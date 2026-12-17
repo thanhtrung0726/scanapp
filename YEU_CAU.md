@@ -1,20 +1,20 @@
 # Yêu Cầu & Lộ Trình Phát Triển Scan3D (TrueDepth iOS)
 
-Mục tiêu cốt lõi: Ứng dụng quét 3D cho iPhone XS Max (camera TrueDepth) dùng cho thiết kế ngược (reverse engineering) vật thể 5–30 cm, ưu tiên **độ chính xác dưới 1 mm**, bề mặt **mịn như sáp đất nặn** (không áp texture màu), **bám model cực chắc** và tự phục hồi tức thì khi mất bám.
+Mục tiêu cốt lõi: Ứng dụng quét 3D cho iPhone XS Max (camera TrueDepth) dùng cho thiết kế ngược (reverse engineering) vật thể 5–30 cm, ưu tiên **độ chính xác dưới 1 mm**, bề mặt **mịn như sáp đất nặn** (không áp texture màu), **bám model cực chắc**, tự tạo **marker 3D màu vàng không cần dán giấy** để tự khớp từ mọi góc xoay ngẫu nhiên.
 
 ---
 
-## Kiến Trúc Hiện Tại (v8.2 — Khóa Cứng Voxel Đã Hội Tụ `weight = 160` + Quét 2 Lần Sửa Đè `≥ 0.5 mm`)
+## Kiến Trúc Hiện Tại (v9 — Marker 3D Vàng Tự Động + ICP 4 Bước Chiếu Lại + Quét 2 Lần Khóa Cứng)
 
-### 1. Khóa Cứng Bề Mặt Đã Quét Đủ Mịn (`lockWeight = 160`)
-- Khắc phục triệt để hiện tượng phần sáp xanh tự biến dạng theo chuyển động muộn (ví dụ nhắm mắt khi quét mặt hay tia xiên góc làm nhòe cạnh cũ):
-  - Trước v8.2, khi `weight` chạm trần `240`, mỗi khung hình vẫn ghi đè ~4% vào trung bình trượt khiến bề mặt liên tục bị thay đổi.
-  - Từ v8.2: khi một voxel đạt **`weight ≥ 160`** (~15–18 khung hình trực diện ≈ `0.5–0.6 giây`, còn tia xiên yếu `cos²θ` nhỏ cần ~70–100 khung hình nên không bao giờ khóa nhầm từ góc nghiêng), voxel đó được **khóa cứng hoàn toàn** trong cả Lần 1 và Lần 2.
+### 1. Hệ Thống Marker 3D Vàng Tự Tạo (`App/AutoMarker.swift`)
+- **Không cần dán marker vật lý**: trong quá trình quét, `AutoMarkerTracker` tự trích xuất các điểm đặc trưng hình học 3D bất biến theo góc xoay (góc, gờ, đỉnh cong, hốc lõm) thông qua độ cong có dấu `curvMm` 8 lân cận và độ tản pháp tuyến `spread`, tự loại bỏ mặt bàn/tường phẳng.
+- **Hiển thị trực quan màu vàng**: tích hợp và khóa tới `220` marker cách đều tối thiểu `10 mm` trực tiếp trên lưới sáp xanh dưới dạng các **chấm sáng màu vàng** (`markerNode`), tắt tự động khi hoàn tất để giữ view 3D sáp xanh thuần sạch sẽ.
+- **Định vị 6-DoF toàn cục bằng Point-Pair Feature (`ppfTable`)**: lập bảng băm 4 chiều `(khoảng cách, ∠(n1, u), ∠(n2, u), ∠(n1, n2))` cho các cặp marker đã khóa (`hits ≥ 3`). Khi bạn xoay vật ngẫu nhiên trước camera hoặc vừa chuyển sang Lần 2 / vừa mất bám, chỉ cần thấy `3–4` chấm vàng là máy tự giải ma trận `(R, t)` và snap bám khít ngay lập tức mà không phụ thuộc con quay.
 
-### 2. Lần 1 (Quét Thô Chuẩn `efd34a0`) & Lần 2 (Quét Mịn Sửa Đè `≥ 0.5 mm`)
-- **Lần 1**: TSDF `192³ × 1.5 mm = 28.8 cm`, `truncFront = 6.0 mm`, `truncBack = 3.0 mm`, `step = 1.2 mm`, `minWeight = 12`, thanh độ sâu `200–800 mm` (mặc định `450 mm`), biên `±16 cm`, mốc ICP `icpCloud` bất biến tối đa `90,000` điểm.
-- **Lần 2**: `prepareFineFromCoarse()` giữ nguyên bản thô làm nền (`weight = 18`) và tách riêng bộ tích lũy mịn `fineSdf` / `fineWeight` (`232³`, `0.95–1.25 mm`, chỉ nạp tia chính xác gần `≤ min(depth, 400 mm)`). Khi `fineWeight ≥ 20`, mọi vùng lệch **`≥ 0.5 mm`** được sửa đè 100% và tự khóa cứng khi đạt `fineWeight = 160`.
-- **Quét Bồi Mịn**: gọi `commitFineLayerForResume()` dồn lớp mịn vừa quét vào nền và mở khóa lớp mới để người dùng có thể sửa bồi thêm.
+### 2. ICP 4 Bước Chiếu Lại & Cứu Bám Tức Thì (`App/App.swift`)
+- `align()` chiếu lại `projectICP` tới **4 bước (`iter = 0, 2, 4, 6`)**, cho phép tra lân cận 4 ô và góc pháp tuyến rộng (`dot > 0.50`) ở 2 vòng thô đầu để tăng lực hút bám liên tục khi xoay nhanh, sau đó siết chặt `ref[idx]` & `dot > 0.65` ở 6 vòng tinh.
+- **Cứu bám trong 1 frame**: ngay khi ICP thường hụt ở 1 frame (xoay vật quá nhanh), máy gọi `markerTracker.estimatePoses` để cứu pose ngay lập tức trước khi phải reset.
 
-### 3. Mất Bám Reset Về 0 & Tự Bắt Bám Lại Tức Thì
-- Khi `lostFrames ≥ 3` (hoặc lúc mới vào Lần 2 / `Quét Bồi Mịn`), `pose` reset về `0` (`matrix_identity_float4x4`), còn `tryRelocalize` bắt khớp ngay trong 1 frame theo tọa độ bề mặt trước thật (`homeFrontCentroid`, `lastGoodPose`, `CoreMotion` 360° có bù độ dày bề mặt).
+### 3. Quét 2 Lần Khóa Cứng & Sửa Đè `≥ 0.5 mm` (`App/Mesher.swift`)
+- **Lần 1 (`192³ × 1.5 mm`, lõi `efd34a0`)**: khóa cứng voxel khi đạt `weight = 160` (~0.5–0.6s trực diện) để phần sáp xanh đã quét không bao giờ biến dạng khi nhắm mắt hay xoay lâu.
+- **Lần 2 (`232³ × 0.95–1.25 mm`, `≤ 400 mm`)**: tách riêng `fineSdf` / `fineWeight`, tự động **sửa đè 100%** vùng lệch `≥ 0.5 mm` rồi khóa cứng ở `160`; hỗ trợ `Quét Bồi Mịn`, reset về 0 tự bắt lại, nút âm lượng +/-, xác nhận Xóa Yes/No, xuất `STL/OBJ/PLY/XYZ/ASC`.
