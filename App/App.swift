@@ -38,16 +38,16 @@ struct ContentView: View {
                 if s.phase == .finished {
                     SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
                 } else {
-                    CameraPreviewView(session: s.session) { s.volumePressed() }
-                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                    if s.phase == .scanning, let liveImg = s.liveOverlayImage {
-                        Image(uiImage: liveImg)
-                            .resizable()
-                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                            .allowsHitTesting(false)
+                    ZStack {
+                        CameraPreviewView(session: s.session) { s.volumePressed() }
+                        if s.phase == .scanning, let liveImg = s.liveOverlayImage {
+                            Image(uiImage: liveImg)
+                                .resizable()
+                        }
+                        AROverlayView(scene: s.scene, pointOfView: s.arEye)
+                        CropOverlayView(roi: $s.scanROI, editable: s.phase == .idle)
                     }
-                    AROverlayView(scene: s.scene, pointOfView: s.arEye)
-                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 }
             }
             .clipped()
@@ -117,6 +117,7 @@ struct ContentView: View {
         .padding(.bottom)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true; s.start() }
         .onChange(of: s.depth) { v in s.setDepth(v) }
+        .onChange(of: s.scanROI) { r in s.setROI(r) }
         .alert("Xóa bản quét này?", isPresented: $confirmDelete) {
             Button("Xóa", role: .destructive) { s.reset() }
             Button("Không", role: .cancel) {}
@@ -273,12 +274,134 @@ struct AROverlayView: UIViewRepresentable {
         v.autoenablesDefaultLighting = false
         v.antialiasingMode = .none
         v.contentScaleFactor = min(UIScreen.main.scale, 2.0)
-        v.preferredFramesPerSecond = 30
+        v.preferredFramesPerSecond = 15
         return v
     }
 
     func updateUIView(_ v: SCNView, context: Context) {
         if v.pointOfView !== pointOfView { v.pointOfView = pointOfView }
+    }
+}
+
+struct CropOverlayView: View {
+    @Binding var roi: CGRect
+    let editable: Bool
+
+    @State private var dragStartROI: CGRect?
+    private static let defaultROI = CGRect(x: 0.15, y: 0.18, width: 0.70, height: 0.64)
+    private let minSide: CGFloat = 0.22
+    private let edgeMargin: CGFloat = 0.04
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let pxRect = CGRect(
+                x: roi.minX * w,
+                y: roi.minY * h,
+                width: roi.width * w,
+                height: roi.height * h
+            )
+
+            ZStack(alignment: .topLeading) {
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: geo.size))
+                    path.addRect(pxRect)
+                }
+                .fill(Color.black.opacity(editable ? 0.45 : 0.22), style: FillStyle(eoFill: true))
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .strokeBorder(Color.green.opacity(editable ? 0.95 : 0.70), lineWidth: editable ? 2 : 1.5)
+                    .frame(width: pxRect.width, height: pxRect.height)
+                    .position(x: pxRect.midX, y: pxRect.midY)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { val in
+                                guard editable else { return }
+                                let base = dragStartROI ?? roi
+                                if dragStartROI == nil { dragStartROI = base }
+                                let dx = val.translation.width / w
+                                let dy = val.translation.height / h
+                                let nx = min(1.0 - edgeMargin - base.width, max(edgeMargin, base.minX + dx))
+                                let ny = min(1.0 - edgeMargin - base.height, max(edgeMargin, base.minY + dy))
+                                roi = CGRect(x: nx, y: ny, width: base.width, height: base.height)
+                            }
+                            .onEnded { _ in dragStartROI = nil }
+                    )
+
+                if editable {
+                    cornerHandle(x: pxRect.minX, y: pxRect.minY, moveLeft: true, moveTop: true, w: w, h: h)
+                    cornerHandle(x: pxRect.maxX, y: pxRect.minY, moveLeft: false, moveTop: true, w: w, h: h)
+                    cornerHandle(x: pxRect.minX, y: pxRect.maxY, moveLeft: true, moveTop: false, w: w, h: h)
+                    cornerHandle(x: pxRect.maxX, y: pxRect.maxY, moveLeft: false, moveTop: false, w: w, h: h)
+
+                    HStack(spacing: 8) {
+                        Text("Kéo khung hoặc 4 góc để crop")
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.6))
+                            .clipShape(Capsule())
+                        if abs(roi.minX - Self.defaultROI.minX) > 0.01 ||
+                           abs(roi.minY - Self.defaultROI.minY) > 0.01 ||
+                           abs(roi.width - Self.defaultROI.width) > 0.01 ||
+                           abs(roi.height - Self.defaultROI.height) > 0.01 {
+                            Button("Đặt lại") { roi = Self.defaultROI }
+                                .font(.caption2.bold())
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.7))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+                }
+            }
+        }
+        .allowsHitTesting(editable)
+    }
+
+    private func cornerHandle(x: CGFloat, y: CGFloat, moveLeft: Bool, moveTop: Bool, w: CGFloat, h: CGFloat) -> some View {
+        Circle()
+            .fill(Color.green)
+            .overlay(Circle().stroke(Color.white, lineWidth: 2))
+            .frame(width: 14, height: 14)
+            .frame(width: 30, height: 30)
+            .contentShape(Rectangle())
+            .position(x: x, y: y)
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { val in
+                        guard editable else { return }
+                        let base = dragStartROI ?? roi
+                        if dragStartROI == nil { dragStartROI = base }
+                        let dx = val.translation.width / w
+                        let dy = val.translation.height / h
+
+                        var left = base.minX
+                        var right = base.maxX
+                        var top = base.minY
+                        var bottom = base.maxY
+
+                        if moveLeft {
+                            left = min(right - minSide, max(edgeMargin, base.minX + dx))
+                        } else {
+                            right = max(left + minSide, min(1.0 - edgeMargin, base.maxX + dx))
+                        }
+                        if moveTop {
+                            top = min(bottom - minSide, max(edgeMargin, base.minY + dy))
+                        } else {
+                            bottom = max(top + minSide, min(1.0 - edgeMargin, base.maxY + dy))
+                        }
+                        roi = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+                    }
+                    .onEnded { _ in dragStartROI = nil }
+            )
     }
 }
 
@@ -302,6 +425,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
     @Published var liveOverlayImage: UIImage?
+    @Published var scanROI = CGRect(x: 0.15, y: 0.18, width: 0.70, height: 0.64)
 
     var isCurrentModeReady: Bool { objectMode == .staticModel && markerMode == .noMarker }
 
@@ -344,6 +468,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var pendingRelocCandidates: [simd_float4x4] = []
     private var pendingVerifyPose: simd_float4x4?
     private var currentDepthLimit: Float = 450
+    private var currentROI = CGRect(x: 0.15, y: 0.18, width: 0.70, height: 0.64)
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
     private var rayLUTX: [Float] = []
@@ -409,6 +534,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     func setDepth(_ v: Float) { queue.async { self.currentDepthLimit = v } }
+    func setROI(_ r: CGRect) { queue.async { self.currentROI = r } }
 
     private func setup() {
         if session.isRunning { return }
@@ -472,12 +598,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     func startScan() {
         guard phase == .idle, isCurrentModeReady else { return }
         let chosenDepth = depth
+        let chosenROI = scanROI
         phase = .scanning
         file = nil
 
         queue.async {
             self.scanGeneration += 1
             self.currentDepthLimit = chosenDepth
+            self.currentROI = chosenROI
             self.currentPhase = .scanning
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
@@ -689,14 +817,20 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             return SIMD3(rayLUTX[idx] * z, rayLUTY[idx] * z, z)
         }
 
+        let roiX0 = max(2, min(w - 5, Int(floor(currentROI.minX * CGFloat(w)))))
+        let roiX1 = max(roiX0 + 2, min(w - 3, Int(ceil(currentROI.maxX * CGFloat(w)))))
+        let roiY0 = max(2, min(h - 5, Int(floor(currentROI.minY * CGFloat(h)))))
+        let roiY1 = max(roiY0 + 2, min(h - 3, Int(ceil(currentROI.maxY * CGFloat(h)))))
+
         var samples: [Sample] = []
         samples.reserveCapacity(20000)
 
         if let gpu = gpuMesher,
-           let filtPtr = gpu.filterDepth(base: base, w: w, h: h, bytesPerRow: row, lo: lo, hi: hi) {
-            for y in stride(from: 2, to: h - 2, by: 2) {
+           let filtPtr = gpu.filterDepth(base: base, w: w, h: h, bytesPerRow: row, lo: lo, hi: hi,
+                                         roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+            for y in stride(from: roiY0, through: roiY1, by: 2) {
                 let fRow = y * w
-                for x in stride(from: 2, to: w - 2, by: 2) {
+                for x in stride(from: roiX0, through: roiX1, by: 2) {
                     let z = filtPtr[fRow + x]
                     guard z > lo, z < hi else { continue }
                     let p = point(x, y, z)
@@ -735,6 +869,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     let fRow = hy * hw
                     for hx in 1..<(hw - 1) {
                         let x = hx * 2
+                        if x < roiX0 - 2 || x > roiX1 + 2 || y < roiY0 - 2 || y > roiY1 + 2 {
+                            filtDepth[fRow + hx] = 0
+                            continue
+                        }
                         let zc = depthAt(x, y)
                         guard zc > lo, zc < hi else {
                             filtDepth[fRow + hx] = 0
@@ -762,9 +900,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 }
                 for hy in 1..<(hh - 1) {
                     let y = hy * 2
+                    guard y >= roiY0 && y <= roiY1 else { continue }
                     let fRow = hy * hw
                     for hx in 1..<(hw - 1) {
                         let x = hx * 2
+                        guard x >= roiX0 && x <= roiX1 else { continue }
                         let z = filtDepth[fRow + hx]
                         guard z > lo, z < hi else { continue }
                         let p = point(x, y, z)
@@ -796,13 +936,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             ? "Đưa vật vào khung (14–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
             : (icpCloud.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
+        var gpuLiveImg: UIImage?
+        var integratedThisFrame = false
+
         if currentPhase == .scanning && samples.count > 200 {
             let qNow = currentQuat()
             if icpCloud.isEmpty {
                 goodFrameCount = 1
                 fuse(samples, updateModel: true)
                 if let gpu = gpuMesher {
-                    gpu.integrate(samples: samples, pose: pose, w: w, h: h, cal: cal, lo: lo, hi: hi)
+                    gpuLiveImg = gpu.integrateAndRenderLive(
+                        samples: samples, pose: pose,
+                        w: w, h: h, fx: fx, fy: fy, cx: cx, cy: cy,
+                        cal: cal, lo: lo, hi: hi,
+                        minDepth: 0.08, maxDepth: hi + 0.08,
+                        roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1
+                    )
+                    integratedThisFrame = true
                 } else {
                     fallbackMesher.integrate(samples: samples, pose: pose)
                 }
@@ -830,7 +980,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
                         if let gpu = gpuMesher {
-                            gpu.integrate(samples: samples, pose: pose, w: w, h: h, cal: cal, lo: lo, hi: hi)
+                            gpuLiveImg = gpu.integrateAndRenderLive(
+                                samples: samples, pose: pose,
+                                w: w, h: h, fx: fx, fy: fy, cx: cx, cy: cy,
+                                cal: cal, lo: lo, hi: hi,
+                                minDepth: 0.08, maxDepth: hi + 0.08,
+                                roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1
+                            )
+                            integratedThisFrame = true
                         } else {
                             fallbackMesher.integrate(samples: samples, pose: pose)
                         }
@@ -901,15 +1058,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        var gpuLiveImg: UIImage?
         if currentPhase == .scanning {
             if let gpu = gpuMesher {
-                gpuLiveImg = gpu.renderLiveWaxImage(
-                    camPose: pose,
-                    fx: fx, fy: fy, cx: cx, cy: cy,
-                    w: w, h: h,
-                    minDepth: 0.08, maxDepth: hi + 0.08
-                )
+                if !integratedThisFrame {
+                    gpuLiveImg = gpu.renderLiveWaxImage(
+                        camPose: pose,
+                        fx: fx, fy: fy, cx: cx, cy: cy,
+                        w: w, h: h,
+                        minDepth: 0.08, maxDepth: hi + 0.08
+                    )
+                }
             } else if !isMeshing && fallbackMesher.hasPendingMeshUpdate && (now - lastMeshFinishTime >= liveInterval),
                       let snap = fallbackMesher.makeSnapshot() {
                 isMeshing = true
@@ -1070,13 +1228,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         for iter in 0..<totalIters {
             if wideCapture {
                 if iter == 0 || iter == 3 || iter == 6 { projectRef(using: t) }
-            } else if iter == 0 || iter == 4 {
+            } else if iter == 0 {
                 projectRef(using: t)
             }
             let toCam = t.inverse
             let maxDist: Float = wideCapture
-                ? (iter < 4 ? 0.040 : 0.012)
-                : (iter < 3 ? 0.035 : 0.012)
+                ? (iter < 4 ? 0.045 : 0.012)
+                : (iter < 3 ? 0.045 : 0.012)
             var center = SIMD3<Float>()
             pairs.removeAll(keepingCapacity: true)
             for j in stride(from: 0, to: samples.count, by: 4) {

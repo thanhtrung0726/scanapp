@@ -10,6 +10,10 @@ private struct BilateralParamsGPU {
     var height: Int32
     var lo: Float
     var hi: Float
+    var roiX0: Int32
+    var roiX1: Int32
+    var roiY0: Int32
+    var roiY1: Int32
 }
 
 private struct IntegrateParamsGPU {
@@ -23,6 +27,18 @@ private struct IntegrateParamsGPU {
     var width: Int32
     var height: Int32
     var lutCount: Int32
+    var minX: Int32
+    var maxX: Int32
+    var minY: Int32
+    var maxY: Int32
+    var minZ: Int32
+    var maxZ: Int32
+    var roiX0: Int32
+    var roiX1: Int32
+    var roiY0: Int32
+    var roiY1: Int32
+    var pad0: Int32 = 0
+    var pad1: Int32 = 0
 }
 
 private struct RaycastParamsGPU {
@@ -169,7 +185,8 @@ final class MetalTSDFEngine {
     }
 
     func filterDepth(base: UnsafeMutableRawPointer, w: Int, h: Int, bytesPerRow: Int,
-                     lo: Float, hi: Float) -> UnsafePointer<Float>? {
+                     lo: Float, hi: Float,
+                     roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int) -> UnsafePointer<Float>? {
         let count = w * h
         guard count > 0 else { return nil }
         if depthCap < count || rawDepthBuffer == nil || filtDepthBuffer == nil {
@@ -190,7 +207,10 @@ final class MetalTSDFEngine {
             }
         }
 
-        var params = BilateralParamsGPU(width: Int32(w), height: Int32(h), lo: lo, hi: hi)
+        var params = BilateralParamsGPU(
+            width: Int32(w), height: Int32(h), lo: lo, hi: hi,
+            roiX0: Int32(roiX0), roiX1: Int32(roiX1), roiY0: Int32(roiY0), roiY1: Int32(roiY1)
+        )
         guard let cb = cmdQueue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else {
             return UnsafePointer(dst)
@@ -209,13 +229,17 @@ final class MetalTSDFEngine {
         return UnsafePointer(filtBuf.contents().assumingMemoryBound(to: Float.self))
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4,
-                   w: Int, h: Int, cal: AVCameraCalibrationData,
-                   lo: Float, hi: Float) {
+    func integrateAndRenderLive(samples: [Sample], pose: simd_float4x4,
+                                w: Int, h: Int,
+                                fx: Float, fy: Float, cx: Float, cy: Float,
+                                cal: AVCameraCalibrationData,
+                                lo: Float, hi: Float,
+                                minDepth: Float, maxDepth: Float,
+                                roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int) -> UIImage? {
         guard !samples.isEmpty,
               let filtBuf = filtDepthBuffer,
               let lutXBuf = rayLUTXBuffer,
-              let lutYBuf = rayLUTYBuffer else { return }
+              let lutYBuf = rayLUTYBuffer else { return nil }
 
         let invVoxel = 1.0 / voxelSize
         if !initialized {
@@ -229,20 +253,32 @@ final class MetalTSDFEngine {
             initialized = true
         }
 
+        var fMinX = n - 2, fMinY = n - 2, fMinZ = n - 2
+        var fMaxX = 1, fMaxY = 1, fMaxZ = 1
         for j in stride(from: 0, to: samples.count, by: 2) {
             let p4 = pose * SIMD4(samples[j].p, 1)
             let gx = Int(floor((p4.x - origin.x) * invVoxel))
             let gy = Int(floor((p4.y - origin.y) * invVoxel))
             let gz = Int(floor((p4.z - origin.z) * invVoxel))
-            if gx < minB.x { minB.x = max(0, gx - 6) }
-            if gy < minB.y { minB.y = max(0, gy - 6) }
-            if gz < minB.z { minB.z = max(0, gz - 6) }
-            if gx > maxB.x { maxB.x = min(n - 1, gx + 6) }
-            if gy > maxB.y { maxB.y = min(n - 1, gy + 6) }
-            if gz > maxB.z { maxB.z = min(n - 1, gz + 6) }
+            if gx - 6 < fMinX { fMinX = gx - 6 }
+            if gy - 6 < fMinY { fMinY = gy - 6 }
+            if gz - 6 < fMinZ { fMinZ = gz - 6 }
+            if gx + 6 > fMaxX { fMaxX = gx + 6 }
+            if gy + 6 > fMaxY { fMaxY = gy + 6 }
+            if gz + 6 > fMaxZ { fMaxZ = gz + 6 }
         }
-        minB.x = max(0, minB.x); minB.y = max(0, minB.y); minB.z = max(0, minB.z)
-        maxB.x = min(n - 1, maxB.x); maxB.y = min(n - 1, maxB.y); maxB.z = min(n - 1, maxB.z)
+        fMinX = max(1, fMinX); fMinY = max(1, fMinY); fMinZ = max(1, fMinZ)
+        fMaxX = min(n - 2, fMaxX); fMaxY = min(n - 2, fMaxY); fMaxZ = min(n - 2, fMaxZ)
+
+        let hasFrameBox = (fMinX <= fMaxX && fMinY <= fMaxY && fMinZ <= fMaxZ)
+        if hasFrameBox {
+            if fMinX < minB.x { minB.x = fMinX }
+            if fMinY < minB.y { minB.y = fMinY }
+            if fMinZ < minB.z { minB.z = fMinZ }
+            if fMaxX > maxB.x { maxB.x = fMaxX }
+            if fMaxY > maxB.y { maxB.y = fMaxY }
+            if fMaxZ > maxB.z { maxB.z = fMaxZ }
+        }
 
         if fwdLutBuffer == nil, let fwdData = cal.lensDistortionLookupTable {
             let floats: [Float] = fwdData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
@@ -257,47 +293,89 @@ final class MetalTSDFEngine {
             fwdLutBuffer = device.makeBuffer(length: MemoryLayout<Float>.stride, options: .storageModeShared)
             fwdLutCount = 0
         }
-        guard let fLutBuf = fwdLutBuffer else { return }
+        guard let fLutBuf = fwdLutBuffer else { return nil }
 
         let k = cal.intrinsicMatrix
         let refW = Float(cal.intrinsicMatrixReferenceDimensions.width)
         let refH = Float(cal.intrinsicMatrixReferenceDimensions.height)
-        guard refW > 0, refH > 0 else { return }
+        guard refW > 0, refH > 0 else { return nil }
 
         let distCenter = SIMD2<Float>(Float(cal.lensDistortionCenter.x), Float(cal.lensDistortionCenter.y))
         let dxMax = max(distCenter.x, refW - distCenter.x)
         let dyMax = max(distCenter.y, refH - distCenter.y)
         let maxRadius = sqrt(dxMax * dxMax + dyMax * dyMax)
 
-        var params = IntegrateParamsGPU(
-            toCam: pose.inverse,
-            originAndVoxel: SIMD4(origin.x, origin.y, origin.z, voxelSize),
-            intrinsics: SIMD4(k[0][0], k[1][1], k[2][0], k[2][1]),
-            refAndDistCenter: SIMD4(refW, refH, distCenter.x, distCenter.y),
-            limits: SIMD4(lo, hi, truncFront, truncBack),
-            scaleAndRadius: SIMD4(Float(w) / refW, Float(h) / refH, maxRadius, 0),
-            n: Int32(n),
-            width: Int32(w),
-            height: Int32(h),
-            lutCount: Int32(fwdLutCount)
-        )
+        let outW = w / 2
+        let outH = h / 2
+        let outTotal = outW * outH
+        let bytes = outTotal * 4
+        if liveBGRACap < outTotal || liveBGRABuffer == nil {
+            liveBGRABuffer = device.makeBuffer(length: bytes, options: .storageModeShared)
+            liveBGRACap = outTotal
+        }
+        guard let outBuf = liveBGRABuffer else { return nil }
 
-        guard let cb = cmdQueue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(integratePSO)
-        enc.setBuffer(sdfBuffer, offset: 0, index: 0)
-        enc.setBuffer(weightBuffer, offset: 0, index: 1)
-        enc.setBuffer(filtBuf, offset: 0, index: 2)
-        enc.setBuffer(lutXBuf, offset: 0, index: 3)
-        enc.setBuffer(lutYBuf, offset: 0, index: 4)
-        enc.setBuffer(fLutBuf, offset: 0, index: 5)
-        enc.setBytes(&params, length: MemoryLayout<IntegrateParamsGPU>.stride, index: 6)
-        let tg = MTLSize(width: 16, height: 16, depth: 1)
-        let grid = MTLSize(width: n, height: n, depth: 1)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-        enc.endEncoding()
+        guard let cb = cmdQueue.makeCommandBuffer() else { return nil }
+
+        if hasFrameBox, let encInt = cb.makeComputeCommandEncoder() {
+            var iParams = IntegrateParamsGPU(
+                toCam: pose.inverse,
+                originAndVoxel: SIMD4(origin.x, origin.y, origin.z, voxelSize),
+                intrinsics: SIMD4(k[0][0], k[1][1], k[2][0], k[2][1]),
+                refAndDistCenter: SIMD4(refW, refH, distCenter.x, distCenter.y),
+                limits: SIMD4(lo, hi, truncFront, truncBack),
+                scaleAndRadius: SIMD4(Float(w) / refW, Float(h) / refH, maxRadius, 0),
+                n: Int32(n),
+                width: Int32(w),
+                height: Int32(h),
+                lutCount: Int32(fwdLutCount),
+                minX: Int32(fMinX), maxX: Int32(fMaxX),
+                minY: Int32(fMinY), maxY: Int32(fMaxY),
+                minZ: Int32(fMinZ), maxZ: Int32(fMaxZ),
+                roiX0: Int32(roiX0), roiX1: Int32(roiX1),
+                roiY0: Int32(roiY0), roiY1: Int32(roiY1)
+            )
+            encInt.setComputePipelineState(integratePSO)
+            encInt.setBuffer(sdfBuffer, offset: 0, index: 0)
+            encInt.setBuffer(weightBuffer, offset: 0, index: 1)
+            encInt.setBuffer(filtBuf, offset: 0, index: 2)
+            encInt.setBuffer(lutXBuf, offset: 0, index: 3)
+            encInt.setBuffer(lutYBuf, offset: 0, index: 4)
+            encInt.setBuffer(fLutBuf, offset: 0, index: 5)
+            encInt.setBytes(&iParams, length: MemoryLayout<IntegrateParamsGPU>.stride, index: 6)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(width: fMaxX - fMinX + 1, height: fMaxY - fMinY + 1, depth: 1)
+            encInt.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            encInt.endEncoding()
+        }
+
+        let canRaycast = minB.x < maxB.x && minB.y < maxB.y && minB.z < maxB.z && outTotal > 0
+        if canRaycast, let encRay = cb.makeComputeCommandEncoder() {
+            let hasLUT = (rayLUTW == w && rayLUTH == h)
+            var rParams = buildRaycastParams(
+                camPose: pose, fx: Float(k[0][0]) * Float(w) / refW, fy: Float(k[1][1]) * Float(w) / refW,
+                cx: Float(k[2][0]) * Float(w) / refW, cy: Float(k[2][1]) * Float(w) / refW,
+                outW: outW, outH: outH, minDepth: minDepth, maxDepth: maxDepth,
+                minWeight: 12, stepScale: 2, useRayLUT: hasLUT ? 1 : 0
+            )
+            encRay.setComputePipelineState(raycastLivePSO)
+            encRay.setBuffer(sdfBuffer, offset: 0, index: 0)
+            encRay.setBuffer(weightBuffer, offset: 0, index: 1)
+            encRay.setBuffer(lutXBuf, offset: 0, index: 2)
+            encRay.setBuffer(lutYBuf, offset: 0, index: 3)
+            encRay.setBuffer(outBuf, offset: 0, index: 4)
+            encRay.setBytes(&rParams, length: MemoryLayout<RaycastParamsGPU>.stride, index: 5)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(width: outW, height: outH, depth: 1)
+            encRay.dispatchThreads(grid, threadsPerThreadgroup: tg)
+            encRay.endEncoding()
+        }
+
         cb.commit()
         cb.waitUntilCompleted()
+
+        guard canRaycast else { return nil }
+        return buildBGRAImage(from: outBuf, outW: outW, outH: outH, bytes: bytes)
     }
 
     private func buildRaycastParams(camPose: simd_float4x4,
@@ -314,7 +392,7 @@ final class MetalTSDFEngine {
             boxMinAndTrunc: SIMD4(boxMin.x, boxMin.y, boxMin.z, truncFront),
             boxMaxAndMinW: SIMD4(boxMax.x, boxMax.y, boxMax.z, minDepth),
             intrinsics: SIMD4(fx, fy, cx, cy),
-            depthAndScale: SIMD4(maxDepth, voxelSize * 0.8, voxelSize * 2.0, 0),
+            depthAndScale: SIMD4(maxDepth, voxelSize * 0.8, voxelSize * 1.2, 0),
             n: Int32(n),
             outW: Int32(outW),
             outH: Int32(outH),
@@ -424,6 +502,10 @@ final class MetalTSDFEngine {
         cb.commit()
         cb.waitUntilCompleted()
 
+        return buildBGRAImage(from: outBuf, outW: outW, outH: outH, bytes: bytes)
+    }
+
+    private func buildBGRAImage(from outBuf: MTLBuffer, outW: Int, outH: Int, bytes: Int) -> UIImage? {
         let imgData = Data(bytes: outBuf.contents(), count: bytes)
         guard let provider = CGDataProvider(data: imgData as CFData) else { return nil }
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)

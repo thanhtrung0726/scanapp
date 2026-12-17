@@ -6,6 +6,10 @@ struct BilateralParams {
     int height;
     float lo;
     float hi;
+    int roiX0;
+    int roiX1;
+    int roiY0;
+    int roiY1;
 };
 
 struct IntegrateParams {
@@ -19,6 +23,18 @@ struct IntegrateParams {
     int width;
     int height;
     int lutCount;
+    int minX;
+    int maxX;
+    int minY;
+    int maxY;
+    int minZ;
+    int maxZ;
+    int roiX0;
+    int roiX1;
+    int roiY0;
+    int roiY1;
+    int pad0;
+    int pad1;
 };
 
 struct RaycastParams {
@@ -65,6 +81,10 @@ kernel void bilateralFilterDepth(
     if (x >= p.width || y >= p.height) return;
 
     int idx = y * p.width + x;
+    if (x < p.roiX0 - 2 || x > p.roiX1 + 2 || y < p.roiY0 - 2 || y > p.roiY1 + 2) {
+        outDepth[idx] = 0.0f;
+        return;
+    }
     float zc = inDepth[idx];
     if (!(zc > p.lo && zc < p.hi)) {
         outDepth[idx] = 0.0f;
@@ -109,10 +129,10 @@ kernel void integrateTSDF(
     constant IntegrateParams& p [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    int gx = int(gid.x);
-    int gy = int(gid.y);
+    int gx = p.minX + int(gid.x);
+    int gy = p.minY + int(gid.y);
     int n = p.n;
-    if (gx < 1 || gx >= n - 1 || gy < 1 || gy >= n - 1) return;
+    if (gx < 1 || gx >= n - 1 || gy < 1 || gy >= n - 1 || gx > p.maxX || gy > p.maxY) return;
 
     float3 origin = p.originAndVoxel.xyz;
     float voxelSize = p.originAndVoxel.w;
@@ -134,8 +154,10 @@ kernel void integrateTSDF(
     uint un = uint(n);
     uint strideZ = un * un;
     uint xyOffset = uint(gy) * un + uint(gx);
+    int z0 = max(1, p.minZ);
+    int z1 = min(n - 2, p.maxZ);
 
-    for (int gz = 1; gz < n - 1; ++gz) {
+    for (int gz = z0; gz <= z1; ++gz) {
         uint idx = uint(gz) * strideZ + xyOffset;
         uchar rawW = weight[idx];
         if (rawW == 255) continue;
@@ -169,7 +191,7 @@ kernel void integrateTSDF(
 
         int u = int(floor(uDistRef * sx));
         int v = int(floor(vDistRef * sy));
-        if (u < 2 || u >= p.width - 2 || v < 2 || v >= p.height - 2) continue;
+        if (u < p.roiX0 || u > p.roiX1 || v < p.roiY0 || v > p.roiY1) continue;
 
         int row = v * p.width;
         float z = filtDepth[row + u];
