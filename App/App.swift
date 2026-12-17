@@ -417,7 +417,7 @@ enum Format: String, CaseIterable {
 struct Voxel { var p = SIMD3<Float>(), n = SIMD3<Float>(); var c: Float = 0 }
 struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
 
-final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
+final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
     @Published var depth: Float = 450
     @Published var phase: ScanPhase = .idle
     @Published var objectMode: ScanObjectMode = .staticModel
@@ -438,6 +438,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let modelNode = SCNNode()
     private let markerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private var outputSynchronizer: AVCaptureDataOutputSynchronizer?
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
     private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
     private let relocQueue = DispatchQueue(label: "reloc", qos: .utility)
@@ -464,6 +466,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var lastQuat: simd_quatf?
     private var isRelocBusy = false
     private var lockedMarkerCount = 0
+    private var storedKeyframeCount = 0
     private var lostFrames = 0
     private var pendingRelocCandidates: [simd_float4x4] = []
     private var pendingVerifyPose: simd_float4x4?
@@ -555,12 +558,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         depthOutput.isFilteringEnabled = false
         depthOutput.alwaysDiscardsLateDepthData = true
-        depthOutput.setDelegate(self, callbackQueue: queue)
         if session.canAddOutput(depthOutput) { session.addOutput(depthOutput) }
 
         if let dc = depthOutput.connection(with: .depthData) ?? depthOutput.connections.first {
             if dc.isVideoOrientationSupported { dc.videoOrientation = .portrait }
             if dc.isVideoMirroringSupported { dc.isVideoMirrored = false }
+        }
+
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+
+        if let vc = videoOutput.connection(with: .video) ?? videoOutput.connections.first {
+            if vc.isVideoOrientationSupported { vc.videoOrientation = .portrait }
+            if vc.isVideoMirroringSupported { vc.isVideoMirrored = false }
         }
 
         let best = dev.activeFormat.supportedDepthDataFormats
@@ -571,6 +584,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             dev.activeDepthDataFormat = best
             dev.unlockForConfiguration()
         }
+
+        let sync = AVCaptureDataOutputSynchronizer(dataOutputs: [depthOutput, videoOutput])
+        sync.setDelegate(self, queue: queue)
+        outputSynchronizer = sync
 
         session.commitConfiguration()
         session.startRunning()
@@ -618,6 +635,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
+            self.storedKeyframeCount = 0
             self.lostFrames = 0
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pendingVerifyPose = nil
@@ -701,6 +719,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
+            self.storedKeyframeCount = 0
             self.lostFrames = 0
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pendingVerifyPose = nil
@@ -785,8 +804,70 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         gpuMesher?.uploadRayLUT(x: rayLUTX, y: rayLUTY, w: w, h: h)
     }
 
-    func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
-                         timestamp: CMTime, connection: AVCaptureConnection) {
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                              didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
+        guard let syncedDepth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
+              !syncedDepth.depthDataWasDropped else { return }
+
+        var videoBuffer: CVPixelBuffer? = nil
+        if let syncedVideo = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+           !syncedVideo.sampleBufferWasDropped {
+            videoBuffer = CMSampleBufferGetImageBuffer(syncedVideo.sampleBuffer)
+        }
+
+        processFrame(depthData: syncedDepth.depthData, videoBuffer: videoBuffer)
+    }
+
+    private func buildVisualFrame(videoBuffer: CVPixelBuffer?,
+                                  filtPtr: UnsafePointer<Float>?,
+                                  depthBase: UnsafeMutableRawPointer,
+                                  depthRow: Int,
+                                  w: Int, h: Int,
+                                  lo: Float, hi: Float,
+                                  roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int) -> VisualDepthFrame? {
+        guard let vb = videoBuffer, CVPixelBufferGetPlaneCount(vb) > 0 else { return nil }
+        CVPixelBufferLockBaseAddress(vb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(vb, .readOnly) }
+        guard let rawY = CVPixelBufferGetBaseAddressOfPlane(vb, 0) else { return nil }
+        let yPtr = UnsafePointer(rawY.assumingMemoryBound(to: UInt8.self))
+        let vw = CVPixelBufferGetWidthOfPlane(vb, 0)
+        let vh = CVPixelBufferGetHeightOfPlane(vb, 0)
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(vb, 0)
+        guard vw > 4, vh > 4 else { return nil }
+
+        let hw = w / 2, hh = h / 2
+        let count = hw * hh
+        var gray = [UInt8](repeating: 0, count: count)
+        var pts3D = [SIMD3<Float>](repeating: SIMD3<Float>(), count: count)
+
+        for hy in 0..<hh {
+            let y = hy * 2
+            let vy = min(vh - 1, y * vh / h)
+            let yLine = yPtr.advanced(by: vy * yRow)
+            let dstRow = hy * hw
+            let inY = (y >= roiY0 && y <= roiY1)
+            for hx in 0..<hw {
+                let x = hx * 2
+                let vx = min(vw - 1, x * vw / w)
+                gray[dstRow + hx] = yLine[vx]
+                if inY && x >= roiX0 && x <= roiX1 {
+                    let z: Float
+                    if let fp = filtPtr {
+                        z = fp[y * w + x]
+                    } else {
+                        z = depthBase.advanced(by: y * depthRow).assumingMemoryBound(to: Float32.self)[x]
+                    }
+                    if z > lo && z < hi {
+                        let lutIdx = y * w + x
+                        pts3D[dstRow + hx] = SIMD3<Float>(rayLUTX[lutIdx] * z, rayLUTY[lutIdx] * z, z)
+                    }
+                }
+            }
+        }
+        return VisualDepthFrame(width: hw, height: hh, gray: gray, pts3D: pts3D)
+    }
+
+    private func processFrame(depthData: AVDepthData, videoBuffer: CVPixelBuffer?) {
         if currentPhase == .finished { return }
         frame += 1
         let data = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
@@ -824,10 +905,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         var samples: [Sample] = []
         samples.reserveCapacity(20000)
+        var activeFiltPtr: UnsafePointer<Float>? = nil
 
         if let gpu = gpuMesher,
            let filtPtr = gpu.filterDepth(base: base, w: w, h: h, bytesPerRow: row, lo: lo, hi: hi,
                                          roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+            activeFiltPtr = filtPtr
             for y in stride(from: roiY0, through: roiY1, by: 2) {
                 let fRow = y * w
                 for x in stride(from: roiX0, through: roiX1, by: 2) {
@@ -957,8 +1040,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     fallbackMesher.integrate(samples: samples, pose: pose)
                 }
                 lastQuat = qNow
-                if !isRelocBusy {
-                    scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
+                if !isRelocBusy,
+                   let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                             w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                    scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                 }
                 message = "Đang quét GPU: \(model.count) điểm" + thermalNote
             } else {
@@ -991,26 +1076,28 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         } else {
                             fallbackMesher.integrate(samples: samples, pose: pose)
                         }
-                        if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 180 {
-                            scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
+                        if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 240 && storedKeyframeCount < 60,
+                           let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                     w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                            scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                         }
                     }
                     message = (gpuMesher != nil
-                        ? "Đang quét GPU: \(model.count) điểm • \(lockedMarkerCount) mốc"
-                        : "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc") + thermalNote
+                        ? "Đang quét GPU: \(model.count) điểm • \(lockedMarkerCount) mốc ảnh"
+                        : "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc ảnh") + thermalNote
                 } else {
                     lostFrames += 1
                     var recovered = false
                     if let verify = pendingVerifyPose {
                         pendingVerifyPose = nil
                         if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi),
-                           confirmed.rms < 0.0018, confirmed.inlierRatio >= 0.58, confirmed.count >= 220 {
+                           confirmed.rms < 0.0020, confirmed.inlierRatio >= 0.46, confirmed.count >= 160 {
                             pose = confirmed.pose
                             lastQuat = qNow
                             lostFrames = 0
                             pendingRelocCandidates.removeAll(keepingCapacity: true)
                             recovered = true
-                            message = "Đã tự bám lại! \(model.count) điểm • \(lockedMarkerCount) mốc" + thermalNote
+                            message = "Đã tự bám lại (Ảnh+3D)! \(model.count) điểm • \(lockedMarkerCount) mốc ảnh" + thermalNote
                         }
                     } else if !pendingRelocCandidates.isEmpty {
                         let cands = pendingRelocCandidates
@@ -1020,7 +1107,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         var bestRms: Float = .greatestFiniteMagnitude
                         for cand in cands {
                             if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi, wideCapture: true),
-                               fit.rms < 0.0017, fit.inlierRatio >= 0.60, fit.count >= 250 {
+                               fit.rms < 0.0020, fit.inlierRatio >= 0.48, fit.count >= 180 {
                                 if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
                                     bestPose = fit.pose
                                     bestRatio = fit.inlierRatio
@@ -1033,13 +1120,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         }
                     }
                     if !recovered {
-                        if pendingVerifyPose == nil && lostFrames >= 5 && !isRelocBusy && lockedMarkerCount >= 6 {
-                            scheduleRelocSearch(samples: samples, gen: scanGeneration)
+                        if pendingVerifyPose == nil && lostFrames >= 3 && !isRelocBusy && storedKeyframeCount >= 1,
+                           let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                     w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                            scheduleRelocSearch(visualFrame: vf, gen: scanGeneration)
                         }
                         message = (pendingVerifyPose != nil
                             ? "Đang xác nhận góc bám lại..."
-                            : (lockedMarkerCount >= 6 && lostFrames >= 5
-                                ? "Đang tìm lại góc... (\(lockedMarkerCount) mốc)"
+                            : (storedKeyframeCount >= 1 && lostFrames >= 3
+                                ? "Đang tìm lại góc bằng ảnh... (\(lockedMarkerCount) mốc)"
                                 : "MẤT BÁM - đưa chậm về góc cũ")) + thermalNote
                     }
                 }
@@ -1134,12 +1223,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         )
     }
 
-    private func scheduleRelocUpdate(samples: [Sample], pose: simd_float4x4, gen: Int) {
+    private func scheduleRelocUpdate(visualFrame: VisualDepthFrame, pose: simd_float4x4, gen: Int) {
         isRelocBusy = true
         relocQueue.async { [weak self] in
             guard let self else { return }
-            self.relocalizer.updateSurfaceAndAnchors(samples: samples, pose: pose)
+            self.relocalizer.updateKeyframe(frame: visualFrame, pose: pose)
             let count = self.relocalizer.lockedCount
+            let kfCount = self.relocalizer.keyframeCount
             if let pts = self.relocalizer.consumeMarkerPositionsIfChanged() {
                 let markerGeo = self.cloud(
                     pts.map { self.flip($0) },
@@ -1155,17 +1245,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.queue.async {
                 if self.scanGeneration == gen {
                     self.lockedMarkerCount = count
+                    self.storedKeyframeCount = kfCount
                 }
                 self.isRelocBusy = false
             }
         }
     }
 
-    private func scheduleRelocSearch(samples: [Sample], gen: Int) {
+    private func scheduleRelocSearch(visualFrame: VisualDepthFrame, gen: Int) {
         isRelocBusy = true
         relocQueue.async { [weak self] in
             guard let self else { return }
-            let cands = self.relocalizer.estimatePoses(from: samples)
+            let cands = self.relocalizer.estimatePoses(from: visualFrame)
             self.queue.async {
                 if self.scanGeneration == gen && self.currentPhase == .scanning {
                     self.pendingRelocCandidates = cands

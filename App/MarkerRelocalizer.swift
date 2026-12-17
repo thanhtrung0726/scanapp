@@ -1,657 +1,373 @@
 import Foundation
 import simd
 
-struct AutoAnchor {
-    var p: SIMD3<Float>
-    var n: SIMD3<Float>
-    var salience: Float
-    var hits: Int
-    var locked: Bool
-    var rotToX: simd_float3x3
+struct VisualDepthFrame {
+    let width: Int
+    let height: Int
+    let gray: [UInt8]
+    let pts3D: [SIMD3<Float>] // z == 0 khi không hợp lệ hoặc ngoài vùng Crop
 }
 
-struct RelocKeyframe {
-    var pose: simd_float4x4
-    var meanCamCenter: SIMD3<Float>
-    var worldCenter: SIMD3<Float>
+struct VisualFeature {
+    var p: SIMD3<Float>       // Tọa độ thế giới (keyframe) hoặc tọa độ camera (live frame)
+    var d0: UInt64
+    var d1: UInt64
+    var d2: UInt64
+    var d3: UInt64
 }
 
-/// Tạo marker 3D ảo tự động (ưu tiên gờ/góc/đỉnh cong + phủ đều) và định vị lại 6-DoF
-/// khi xoay vật thể góc ngẫu nhiên bằng Drost 4D PPF Hough Voting (12-bin góc) + Keyframe đa góc xoay.
+struct VisualKeyframe {
+    let pose: simd_float4x4
+    let features: [VisualFeature]
+}
+
+/// Tạo Visual-3D Marker từ ảnh xám thực tế (FAST-9 + Harris + rBRIEF xoay bất biến) và định vị lại 6-DoF
+/// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) khi mất bám.
 final class MarkerRelocalizer {
-    let maxAnchors = 200
-    let alphaBins = 24
-    let angleBins = 12              // 15°/bin cho khớp bề mặt cong chính xác hơn
-    let distStep: Float = 0.005     // 5 mm
-    let minPairDist: Float = 0.016  // 16 mm
-    let maxPairDist: Float = 0.380  // 380 mm
-    let maxKeyframes = 48
+    let maxKeyframes = 60
+    let maxFeaturesPerFrame = 120
+    let maxDisplayedMarkers = 240
 
-    private(set) var anchors: [AutoAnchor] = []
     private(set) var lockedCount = 0
+    private(set) var keyframeCount = 0
+
+    private var keyframes: [VisualKeyframe] = []
+    private var displayedMarkers: [SIMD3<Float>] = []
+    private var markerGrid = Set<SIMD3<Int32>>()
     private var lastEmittedCount = 0
 
-    private var anchorGrid: [SIMD3<Int32>: Int] = [:]
-    private var ppfTable: [Int: [UInt32]] = [:]
-    private var relocGrid: [SIMD3<Int32>: SIMD3<Float>] = [:]
-    private var keyframes: [RelocKeyframe] = []
-    private var votes: [UInt16]
+    private let pattern: [(x1: Float, y1: Float, x2: Float, y2: Float)]
 
-    private let maxRelocCells = 18000
-    private let maxBucketEntries = 128
+    // 16 điểm vòng tròn bán kính 3 cho thuật toán FAST-9
+    private static let fastCircle: [(Int, Int)] = [
+        (0, -3), (1, -3), (2, -2), (3, -1),
+        (3, 0),  (3, 1),  (2, 2),  (1, 3),
+        (0, 3),  (-1, 3), (-2, 2), (-3, 1),
+        (-3, 0), (-3, -1), (-2, -2), (-1, -3)
+    ]
 
     init() {
-        votes = [UInt16](repeating: 0, count: 200 * 24)
-        anchorGrid.reserveCapacity(512)
-        ppfTable.reserveCapacity(4096)
-        relocGrid.reserveCapacity(maxRelocCells)
+        var state: UInt64 = 0x5EED_CAFE_BABE_1234
+        @inline(__always)
+        func nextCoord() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float((state >> 33) & 0xFFFF) / 65535.0
+            return (u * 2.0 - 1.0) * 8.5
+        }
+        var pat: [(Float, Float, Float, Float)] = []
+        pat.reserveCapacity(256)
+        for _ in 0..<256 {
+            let x1 = nextCoord(), y1 = nextCoord()
+            var x2 = nextCoord(), y2 = nextCoord()
+            if abs(x1 - x2) + abs(y1 - y2) < 1.5 {
+                x2 = -x1
+                y2 = -y1
+            }
+            pat.append((x1, y1, x2, y2))
+        }
+        pattern = pat
         keyframes.reserveCapacity(maxKeyframes)
+        displayedMarkers.reserveCapacity(maxDisplayedMarkers)
+        markerGrid.reserveCapacity(maxDisplayedMarkers * 2)
     }
 
     func reset() {
-        anchors.removeAll(keepingCapacity: true)
-        anchorGrid.removeAll(keepingCapacity: true)
-        ppfTable.removeAll(keepingCapacity: true)
-        relocGrid.removeAll(keepingCapacity: true)
         keyframes.removeAll(keepingCapacity: true)
+        displayedMarkers.removeAll(keepingCapacity: true)
+        markerGrid.removeAll(keepingCapacity: true)
         lockedCount = 0
+        keyframeCount = 0
         lastEmittedCount = 0
     }
 
     func consumeMarkerPositionsIfChanged() -> [SIMD3<Float>]? {
         guard lockedCount != lastEmittedCount else { return nil }
         lastEmittedCount = lockedCount
-        var pts: [SIMD3<Float>] = []
-        pts.reserveCapacity(lockedCount)
-        for a in anchors where a.locked {
-            pts.append(a.p)
-        }
-        return pts
+        return displayedMarkers
     }
 
-    /// Ma trận xoay đưa vector pháp tuyến đơn vị `n` về trục `+X (1, 0, 0)`.
-    static func rotationToX(_ n: SIMD3<Float>) -> simd_float3x3 {
-        if n.x > 0.99999 {
-            return matrix_identity_float3x3
-        }
-        if n.x < -0.99999 {
-            return simd_float3x3(diagonal: SIMD3<Float>(-1, -1, 1))
-        }
-        let rawAxis = SIMD3<Float>(0, n.z, -n.y)
-        let len = simd_length(rawAxis)
-        guard len > 1e-6 else { return matrix_identity_float3x3 }
-        let axis = rawAxis / len
-        let angle = acos(max(Float(-1), min(Float(1), n.x)))
-        return simd_float3x3(simd_quatf(angle: angle, axis: axis))
-    }
-
-    /// Ma trận xoay quanh trục `+X` một góc `angle` (radian).
-    static func rotX(_ angle: Float) -> simd_float3x3 {
-        let c = cos(angle)
-        let s = sin(angle)
-        return simd_float3x3(columns: (
-            SIMD3<Float>(1, 0, 0),
-            SIMD3<Float>(0, c, s),
-            SIMD3<Float>(0, -s, c)
-        ))
-    }
-
-    /// Ma trận xoay quanh trục `+Z` một góc `angle` (radian).
-    static func rotZ(_ angle: Float) -> simd_float3x3 {
-        let c = cos(angle)
-        let s = sin(angle)
-        return simd_float3x3(columns: (
-            SIMD3<Float>(c, s, 0),
-            SIMD3<Float>(-s, c, 0),
-            SIMD3<Float>(0, 0, 1)
-        ))
-    }
-
-    @inline(__always)
-    private func quantizeAngle(_ dotVal: Float) -> (bin: Int, near: Int) {
-        let clamped = max(Float(-1), min(Float(1), dotVal))
-        let stepAngle = Float.pi / Float(angleBins)
-        let scaled = acos(clamped) / stepAngle
-        let bin = min(angleBins - 1, max(0, Int(scaled)))
-        let frac = scaled - Float(bin)
-        var near = bin
-        if frac < 0.25 && bin > 0 { near = bin - 1 }
-        else if frac > 0.75 && bin < angleBins - 1 { near = bin + 1 }
-        return (bin, near)
-    }
-
-    @inline(__always)
-    private func packPPF(p1: SIMD3<Float>, n1: SIMD3<Float>,
-                         p2: SIMD3<Float>, n2: SIMD3<Float>)
-        -> (dBin: Int, a1: Int, a2: Int, a3: Int, a1Near: Int, a2Near: Int, a3Near: Int)? {
-        let d = p2 - p1
-        let len = simd_length(d)
-        guard len >= minPairDist, len <= maxPairDist else { return nil }
-        let u = d / len
-        let dBin = min(79, max(0, Int((len / distStep).rounded())))
-        let (a1, a1Near) = quantizeAngle(simd_dot(n1, u))
-        let (a2, a2Near) = quantizeAngle(simd_dot(n2, u))
-        let (a3, a3Near) = quantizeAngle(simd_dot(n1, n2))
-        return (dBin, a1, a2, a3, a1Near, a2Near, a3Near)
-    }
-
-    @inline(__always)
-    private static func ppfKey(dBin: Int, a1: Int, a2: Int, a3: Int) -> Int {
-        ((dBin & 127) << 12) | ((a1 & 15) << 8) | ((a2 & 15) << 4) | (a3 & 15)
-    }
-
-    @inline(__always)
-    private func anchorCellKey(_ p: SIMD3<Float>) -> SIMD3<Int32> {
-        SIMD3<Int32>(Int32(floor(p.x * 83.3333)), Int32(floor(p.y * 83.3333)), Int32(floor(p.z * 83.3333)))
-    }
-
-    private func findNearestAnchor(to p: SIMD3<Float>, maxDist: Float) -> Int? {
-        let base = anchorCellKey(p)
-        let maxD2 = maxDist * maxDist
-        var bestIdx: Int?
-        var bestD2 = maxD2
-        for dz: Int32 in -1...1 {
-            for dy: Int32 in -1...1 {
-                for dx: Int32 in -1...1 {
-                    let k = SIMD3<Int32>(base.x + dx, base.y + dy, base.z + dz)
-                    if let idx = anchorGrid[k] {
-                        let d2 = simd_length_squared(anchors[idx].p - p)
-                        if d2 < bestD2 {
-                            bestD2 = d2
-                            bestIdx = idx
-                        }
-                    }
-                }
-            }
-        }
-        return bestIdx
-    }
-
-    private func hasAnchorWithin(_ p: SIMD3<Float>, dist: Float) -> Bool {
-        let base = anchorCellKey(p)
-        let maxD2 = dist * dist
-        for dz: Int32 in -2...2 {
-            for dy: Int32 in -2...2 {
-                for dx: Int32 in -2...2 {
-                    let k = SIMD3<Int32>(base.x + dx, base.y + dy, base.z + dz)
-                    if let idx = anchorGrid[k], simd_length_squared(anchors[idx].p - p) < maxD2 {
-                        return true
-                    }
-                }
-            }
-        }
-        return false
-    }
-
-    @inline(__always)
-    private func alphaBinFor(rotToX: simd_float3x3, delta: SIMD3<Float>) -> Int {
-        let v = rotToX * delta
-        let phi = atan2(v.z, v.y)
-        let wrapped = phi < 0 ? (phi + 2.0 * Float.pi) : phi
-        let step = (2.0 * Float.pi) / Float(alphaBins)
-        return Int((wrapped / step).rounded()) % alphaBins
-    }
-
-    private func registerLockedAnchorInPPF(_ idx: Int) {
-        let m = anchors[idx]
-        for i in 0..<anchors.count where i != idx && anchors[i].locked {
-            let mi = anchors[i]
-            if let p1 = packPPF(p1: mi.p, n1: mi.n, p2: m.p, n2: m.n) {
-                let k1 = Self.ppfKey(dBin: p1.dBin, a1: p1.a1, a2: p1.a2, a3: p1.a3)
-                var b1 = ppfTable[k1] ?? []
-                if b1.count < maxBucketEntries {
-                    let aBin1 = alphaBinFor(rotToX: mi.rotToX, delta: m.p - mi.p)
-                    b1.append(UInt32(i << 8) | UInt32(aBin1))
-                    ppfTable[k1] = b1
-                }
-            }
-            if let p2 = packPPF(p1: m.p, n1: m.n, p2: mi.p, n2: mi.n) {
-                let k2 = Self.ppfKey(dBin: p2.dBin, a1: p2.a1, a2: p2.a2, a3: p2.a3)
-                var b2 = ppfTable[k2] ?? []
-                if b2.count < maxBucketEntries {
-                    let aBin2 = alphaBinFor(rotToX: m.rotToX, delta: mi.p - m.p)
-                    b2.append(UInt32(idx << 8) | UInt32(aBin2))
-                    ppfTable[k2] = b2
-                }
-            }
-        }
-    }
-
-    private struct CellAccum {
-        var sumP = SIMD3<Float>()
-        var sumN = SIMD3<Float>()
-        var count: Int = 0
-    }
-
-    private struct CompactPoint {
-        var p: SIMD3<Float>
-        var n: SIMD3<Float>
-        var salience: Float
-    }
-
-    /// Cập nhật lưới đồng thuận bề mặt (7 mm), các auto-marker và keyframe đa góc.
-    func updateSurfaceAndAnchors(samples: [Sample], pose: simd_float4x4) {
-        guard !samples.isEmpty else { return }
-
-        var camCenter = SIMD3<Float>()
-        var centerCount = 0
-        for j in stride(from: 0, to: samples.count, by: 4) {
-            let sp = samples[j].p
-            camCenter += sp
-            centerCount += 1
-
-            let p4 = pose * SIMD4(sp, 1)
-            let n4 = pose * SIMD4(samples[j].n, 0)
-            let pw = SIMD3(p4.x, p4.y, p4.z)
-            let nw = simd_normalize(SIMD3(n4.x, n4.y, n4.z))
-            let rk = SIMD3<Int32>(Int32(floor(pw.x * 142.857)), Int32(floor(pw.y * 142.857)), Int32(floor(pw.z * 142.857)))
-            if relocGrid[rk] != nil {
-                relocGrid[rk] = nw
-            } else if relocGrid.count < maxRelocCells {
-                relocGrid[rk] = nw
-            }
-        }
-
-        if centerCount > 0 && keyframes.count < maxKeyframes {
-            let meanCam = camCenter / Float(centerCount)
-            let w4 = pose * SIMD4(meanCam, 1)
-            let wCenter = SIMD3(w4.x, w4.y, w4.z)
-            var isNovel = true
-            for kf in keyframes {
-                let ang = Self.rotationAngle(pose, kf.pose)
-                let dist = simd_distance(
-                    SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z),
-                    SIMD3(kf.pose.columns.3.x, kf.pose.columns.3.y, kf.pose.columns.3.z)
-                )
-                if ang < 0.35 && dist < 0.04 {
-                    isNovel = false
-                    break
-                }
-            }
-            if isNovel {
-                keyframes.append(RelocKeyframe(pose: pose, meanCamCenter: meanCam, worldCenter: wCenter))
-            }
-        }
-
-        guard lockedCount < 140 else { return }
-
-        // Gom cụm thành ô 10 mm trong không gian thế giới để tính độ nổi bật
-        var cells: [SIMD3<Int32>: CellAccum] = [:]
-        cells.reserveCapacity(samples.count / 12 + 32)
-        for j in stride(from: 0, to: samples.count, by: 3) {
-            let p4 = pose * SIMD4(samples[j].p, 1)
-            let n4 = pose * SIMD4(samples[j].n, 0)
-            let pw = SIMD3(p4.x, p4.y, p4.z)
-            let nw = SIMD3(n4.x, n4.y, n4.z)
-            let k = SIMD3<Int32>(Int32(floor(pw.x * 100)), Int32(floor(pw.y * 100)), Int32(floor(pw.z * 100)))
-            var acc = cells[k] ?? CellAccum()
-            acc.sumP += pw
-            acc.sumN += nw
-            acc.count += 1
-            cells[k] = acc
-        }
-
-        var meanCells: [SIMD3<Int32>: (p: SIMD3<Float>, n: SIMD3<Float>)] = [:]
-        meanCells.reserveCapacity(cells.count)
-        for (k, acc) in cells where acc.count >= 3 {
-            let lenN = simd_length(acc.sumN)
-            guard lenN > 1e-4 else { continue }
-            meanCells[k] = (acc.sumP / Float(acc.count), acc.sumN / lenN)
-        }
-
-        var salientPts: [CompactPoint] = []
-        var fillPts: [CompactPoint] = []
-        salientPts.reserveCapacity(32)
-        fillPts.reserveCapacity(32)
-
-        for (k, val) in meanCells {
-            var diffSum: Float = 0
-            var nbCount = 0
-            for dz: Int32 in -1...1 {
-                for dy: Int32 in -1...1 {
-                    for dx: Int32 in -1...1 where (dx != 0 || dy != 0 || dz != 0) {
-                        let nk = SIMD3<Int32>(k.x + dx, k.y + dy, k.z + dz)
-                        if let nb = meanCells[nk] {
-                            diffSum += max(Float(0), 1.0 - simd_dot(val.n, nb.n))
-                            nbCount += 1
-                        }
-                    }
-                }
-            }
-            guard nbCount >= 2 else { continue }
-            let sal = diffSum / Float(nbCount)
-            let cp = CompactPoint(p: val.p, n: val.n, salience: sal)
-            if sal >= 0.07 {
-                salientPts.append(cp)
-            } else {
-                fillPts.append(cp)
-            }
-        }
-
-        salientPts.sort { $0.salience > $1.salience }
-
-        // Ưu tiên nạp điểm nổi bật (cách 12 mm), sau đó phủ đều bề mặt (cách 18 mm)
-        for cp in salientPts {
-            integrateWorldAnchor(p: cp.p, n: cp.n, salience: cp.salience, minNewDist: 0.012)
-        }
-        for cp in fillPts {
-            integrateWorldAnchor(p: cp.p, n: cp.n, salience: cp.salience, minNewDist: 0.018)
-        }
-    }
-
-    private func integrateWorldAnchor(p: SIMD3<Float>, n: SIMD3<Float>, salience: Float, minNewDist: Float) {
-        if let idx = findNearestAnchor(to: p, maxDist: 0.012) {
-            var m = anchors[idx]
-            if !m.locked && simd_dot(m.n, n) > 0.72 {
-                let hOld = Float(m.hits)
-                let hNew = hOld + 1.0
-                m.p = (m.p * hOld + p) / hNew
-                let nn = m.n * hOld + n
-                let len = simd_length(nn)
-                if len > 1e-6 { m.n = nn / len }
-                m.salience = max(m.salience, salience)
-                m.hits += 1
-                if m.hits >= 2 {
-                    m.locked = true
-                    m.rotToX = Self.rotationToX(m.n)
-                    lockedCount += 1
-                }
-                anchors[idx] = m
-                if m.locked {
-                    registerLockedAnchorInPPF(idx)
-                }
-            }
-        } else if anchors.count < maxAnchors && !hasAnchorWithin(p, dist: minNewDist) {
-            let newIdx = anchors.count
-            let a = AutoAnchor(p: p, n: n, salience: salience, hits: 1, locked: false, rotToX: matrix_identity_float3x3)
-            anchors.append(a)
-            anchorGrid[anchorCellKey(p)] = newIdx
-        }
-    }
-
-    private static func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
-        let t0: Float = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
-        let t1: Float = a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
-        let t2: Float = a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
-        return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
-    }
-
-    /// Kiểm chứng nhanh tỷ lệ đồng thuận bề mặt của một pose ứng viên trên `relocGrid` (7 mm).
-    func surfaceConsensus(pose: simd_float4x4, samples: [Sample]) -> (hits: Int, total: Int, ratio: Float) {
-        guard !samples.isEmpty else { return (0, 0, 0) }
-        let step = max(1, samples.count / 120)
-        var hits = 0
-        var total = 0
-        for j in stride(from: 0, to: samples.count, by: step) {
-            total += 1
-            let p4 = pose * SIMD4(samples[j].p, 1)
-            let n4 = pose * SIMD4(samples[j].n, 0)
-            let pw = SIMD3(p4.x, p4.y, p4.z)
-            let nw = simd_normalize(SIMD3(n4.x, n4.y, n4.z))
-            let rk = SIMD3<Int32>(Int32(floor(pw.x * 142.857)), Int32(floor(pw.y * 142.857)), Int32(floor(pw.z * 142.857)))
-            var matched = false
-            outer: for dz: Int32 in -1...1 {
-                for dy: Int32 in -1...1 {
-                    for dx: Int32 in -1...1 {
-                        if let rn = relocGrid[SIMD3<Int32>(rk.x + dx, rk.y + dy, rk.z + dz)],
-                           simd_dot(nw, rn) > 0.68 {
-                            matched = true
-                            break outer
-                        }
-                    }
-                }
-            }
-            if matched { hits += 1 }
-        }
-        let ratio = total > 0 ? Float(hits) / Float(total) : 0
-        return (hits, total, ratio)
-    }
-
-    /// Định vị toàn cục 6-DoF bằng Drost 4D PPF Hough Voting (12-bin góc) + Keyframe đa góc xoay.
-    func estimatePoses(from samples: [Sample]) -> [simd_float4x4] {
-        guard samples.count >= 120 else { return [] }
-
-        var candidates: [(pose: simd_float4x4, hits: Int)] = []
-        candidates.reserveCapacity(32)
-
-        // Nhánh 1: Drost 4D PPF trên Auto-Marker nếu đã có đủ mốc khóa
-        if lockedCount >= 6 {
-            var cells: [SIMD3<Int32>: CellAccum] = [:]
-            cells.reserveCapacity(samples.count / 8 + 32)
-            for j in stride(from: 0, to: samples.count, by: 2) {
-                let s = samples[j]
-                let k = SIMD3<Int32>(Int32(floor(s.p.x * 100)), Int32(floor(s.p.y * 100)), Int32(floor(s.p.z * 100)))
-                var acc = cells[k] ?? CellAccum()
-                acc.sumP += s.p
-                acc.sumN += s.n
-                acc.count += 1
-                cells[k] = acc
-            }
-
-            var meanCells: [SIMD3<Int32>: (p: SIMD3<Float>, n: SIMD3<Float>)] = [:]
-            meanCells.reserveCapacity(cells.count)
-            for (k, acc) in cells where acc.count >= 3 {
-                let lenN = simd_length(acc.sumN)
-                guard lenN > 1e-4 else { continue }
-                meanCells[k] = (acc.sumP / Float(acc.count), acc.sumN / lenN)
-            }
-
-            var allPts: [CompactPoint] = []
-            allPts.reserveCapacity(meanCells.count)
-            for (k, val) in meanCells {
-                var diffSum: Float = 0
-                var nbCount = 0
-                for dz: Int32 in -1...1 {
-                    for dy: Int32 in -1...1 {
-                        for dx: Int32 in -1...1 where (dx != 0 || dy != 0 || dz != 0) {
-                            if let nb = meanCells[SIMD3<Int32>(k.x + dx, k.y + dy, k.z + dz)] {
-                                diffSum += max(Float(0), 1.0 - simd_dot(val.n, nb.n))
-                                nbCount += 1
-                            }
-                        }
-                    }
-                }
-                let sal = nbCount > 0 ? diffSum / Float(nbCount) : 0
-                allPts.append(CompactPoint(p: val.p, n: val.n, salience: sal))
-            }
-
-            if allPts.count >= 6 {
-                allPts.sort { $0.salience > $1.salience }
-                var scenePts: [CompactPoint] = []
-                scenePts.reserveCapacity(40)
-                for pt in allPts where scenePts.count < 22 {
-                    var tooClose = false
-                    for chosen in scenePts where simd_length_squared(chosen.p - pt.p) < 0.000100 { // 10 mm
-                        tooClose = true; break
-                    }
-                    if !tooClose { scenePts.append(pt) }
-                }
-                if scenePts.isEmpty { scenePts.append(allPts[0]) }
-
-                var minDist2 = [Float](repeating: Float.greatestFiniteMagnitude, count: allPts.count)
-                for chosen in scenePts {
-                    for i in 0..<allPts.count {
-                        let d2 = simd_length_squared(allPts[i].p - chosen.p)
-                        if d2 < minDist2[i] { minDist2[i] = d2 }
-                    }
-                }
-                while scenePts.count < 40 {
-                    var bestIdx = -1
-                    var bestD2: Float = 0.000144 // >= 12 mm
-                    for i in 0..<allPts.count where minDist2[i] > bestD2 {
-                        bestD2 = minDist2[i]
-                        bestIdx = i
-                    }
-                    guard bestIdx >= 0 else { break }
-                    let picked = allPts[bestIdx]
-                    scenePts.append(picked)
-                    for i in 0..<allPts.count {
-                        let d2 = simd_length_squared(allPts[i].p - picked.p)
-                        if d2 < minDist2[i] { minDist2[i] = d2 }
-                    }
-                }
-
-                if scenePts.count >= 6 {
-                    var refIndices: [Int] = [0]
-                    var refMinD2 = [Float](repeating: Float.greatestFiniteMagnitude, count: scenePts.count)
-                    for i in 0..<scenePts.count {
-                        refMinD2[i] = simd_length_squared(scenePts[i].p - scenePts[0].p)
-                    }
-                    while refIndices.count < min(14, scenePts.count) {
-                        var bestIdx = -1
-                        var bestD2: Float = 0.000324 // >= 18 mm
-                        for i in 0..<scenePts.count where refMinD2[i] > bestD2 {
-                            bestD2 = refMinD2[i]
-                            bestIdx = i
-                        }
-                        guard bestIdx >= 0 else { break }
-                        refIndices.append(bestIdx)
-                        let p = scenePts[bestIdx].p
-                        for i in 0..<scenePts.count {
-                            let d2 = simd_length_squared(scenePts[i].p - p)
-                            if d2 < refMinD2[i] { refMinD2[i] = d2 }
-                        }
-                    }
-
-                    let angleStep = (2.0 * Float.pi) / Float(alphaBins)
-                    let activeSlots = min(anchors.count, maxAnchors) * alphaBins
-
-                    @inline(__always)
-                    func voteKey(_ key: Int, alphaSBin: Int) {
-                        guard let bucket = ppfTable[key], !bucket.isEmpty else { return }
-                        let limit = min(bucket.count, 96)
-                        for k in 0..<limit {
-                            let entry = bucket[k]
-                            let mIdx = Int(entry >> 8)
-                            let alphaMBin = Int(entry & 0xFF)
-                            let diff = (alphaMBin - alphaSBin + alphaBins) % alphaBins
-                            let base = mIdx * alphaBins
-                            votes[base + diff] &+= 2
-                            votes[base + ((diff + 1) % alphaBins)] &+= 1
-                            votes[base + ((diff + alphaBins - 1) % alphaBins)] &+= 1
-                        }
-                    }
-
-                    for rIdx in refIndices {
-                        let sr = scenePts[rIdx]
-                        for i in 0..<activeSlots { votes[i] = 0 }
-                        let rs = Self.rotationToX(sr.n)
-
-                        for jIdx in 0..<scenePts.count where jIdx != rIdx {
-                            let sj = scenePts[jIdx]
-                            guard let ppf = packPPF(p1: sr.p, n1: sr.n, p2: sj.p, n2: sj.n) else { continue }
-                            let aSBin = alphaBinFor(rotToX: rs, delta: sj.p - sr.p)
-
-                            for dd in -1...1 {
-                                let db = ppf.dBin + dd
-                                if db >= 0 && db <= 79 {
-                                    voteKey(Self.ppfKey(dBin: db, a1: ppf.a1, a2: ppf.a2, a3: ppf.a3), alphaSBin: aSBin)
-                                }
-                            }
-                            if ppf.a1Near != ppf.a1 {
-                                voteKey(Self.ppfKey(dBin: ppf.dBin, a1: ppf.a1Near, a2: ppf.a2, a3: ppf.a3), alphaSBin: aSBin)
-                            }
-                            if ppf.a2Near != ppf.a2 {
-                                voteKey(Self.ppfKey(dBin: ppf.dBin, a1: ppf.a1, a2: ppf.a2Near, a3: ppf.a3), alphaSBin: aSBin)
-                            }
-                            if ppf.a3Near != ppf.a3 {
-                                voteKey(Self.ppfKey(dBin: ppf.dBin, a1: ppf.a1, a2: ppf.a2, a3: ppf.a3Near), alphaSBin: aSBin)
-                            }
-                        }
-
-                        var top1V: UInt16 = 4, top1M = -1, top1B = 0
-                        var top2V: UInt16 = 4, top2M = -1, top2B = 0
-
-                        for mIdx in 0..<anchors.count where anchors[mIdx].locked {
-                            let base = mIdx * alphaBins
-                            var bestM: UInt16 = 0
-                            var bestB = 0
-                            for b in 0..<alphaBins {
-                                let v = votes[base + b]
-                                if v > bestM { bestM = v; bestB = b }
-                            }
-                            if bestM > top1V {
-                                top2V = top1V; top2M = top1M; top2B = top1B
-                                top1V = bestM; top1M = mIdx; top1B = bestB
-                            } else if bestM > top2V {
-                                top2V = bestM; top2M = mIdx; top2B = bestB
-                            }
-                        }
-
-                        for (mIdx, bIdx) in [(top1M, top1B), (top2M, top2B)] where mIdx >= 0 {
-                            let m = anchors[mIdx]
-                            let alpha = Float(bIdx) * angleStep
-                            let r = m.rotToX.transpose * Self.rotX(alpha) * rs
-                            let t = m.p - r * sr.p
-                            let mat = simd_float4x4(columns: (
-                                SIMD4(r.columns.0, 0),
-                                SIMD4(r.columns.1, 0),
-                                SIMD4(r.columns.2, 0),
-                                SIMD4(t, 1)
-                            ))
-                            let cons = surfaceConsensus(pose: mat, samples: samples)
-                            if cons.ratio >= 0.35 {
-                                candidates.append((mat, cons.hits))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Nhánh 2: Keyframe đa góc xoay (hỗ trợ vật trơn / xoay trong mặt phẳng camera)
+    func updateKeyframe(frame: VisualDepthFrame, pose: simd_float4x4) {
         if !keyframes.isEmpty {
-            var curCenter = SIMD3<Float>()
-            var curCount = 0
-            for j in stride(from: 0, to: samples.count, by: 4) {
-                curCenter += samples[j].p
-                curCount += 1
-            }
-            if curCount > 0 {
-                curCenter /= Float(curCount)
-                let kfStep = max(1, keyframes.count / 12)
-                let rollAngles: [Float] = [0, Float.pi * 0.5, Float.pi, -Float.pi * 0.5]
-
-                for kIdx in stride(from: 0, to: keyframes.count, by: kfStep) {
-                    let kf = keyframes[kIdx]
-                    let rKf = simd_float3x3(
-                        SIMD3(kf.pose.columns.0.x, kf.pose.columns.0.y, kf.pose.columns.0.z),
-                        SIMD3(kf.pose.columns.1.x, kf.pose.columns.1.y, kf.pose.columns.1.z),
-                        SIMD3(kf.pose.columns.2.x, kf.pose.columns.2.y, kf.pose.columns.2.z)
-                    )
-                    for theta in rollAngles {
-                        let r = rKf * Self.rotZ(theta)
-                        let t = kf.worldCenter - r * curCenter
-                        let mat = simd_float4x4(columns: (
-                            SIMD4(r.columns.0, 0),
-                            SIMD4(r.columns.1, 0),
-                            SIMD4(r.columns.2, 0),
-                            SIMD4(t, 1)
-                        ))
-                        let cons = surfaceConsensus(pose: mat, samples: samples)
-                        if cons.ratio >= 0.38 {
-                            candidates.append((mat, cons.hits))
-                        }
-                    }
+            if keyframes.count >= maxKeyframes { return }
+            let tNow = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+            for kf in keyframes {
+                let ang = Self.rotationAngle(kf.pose, pose)
+                let dist = simd_distance(
+                    SIMD3<Float>(kf.pose.columns.3.x, kf.pose.columns.3.y, kf.pose.columns.3.z),
+                    tNow
+                )
+                if ang < 0.17 && dist < 0.04 {
+                    return
                 }
             }
         }
 
-        guard !candidates.isEmpty else { return [] }
-        candidates.sort { $0.hits > $1.hits }
+        let camFeats = extractFeatures(from: frame)
+        guard camFeats.count >= 12 else { return }
+
+        var worldFeats: [VisualFeature] = []
+        worldFeats.reserveCapacity(camFeats.count)
+        for f in camFeats {
+            let pw4 = pose * SIMD4<Float>(f.p, 1.0)
+            let pw = SIMD3<Float>(pw4.x, pw4.y, pw4.z)
+            worldFeats.append(VisualFeature(p: pw, d0: f.d0, d1: f.d1, d2: f.d2, d3: f.d3))
+
+            if displayedMarkers.count < maxDisplayedMarkers {
+                let gk = SIMD3<Int32>(Int32(floor(pw.x * 100.0)), Int32(floor(pw.y * 100.0)), Int32(floor(pw.z * 100.0)))
+                if markerGrid.insert(gk).inserted {
+                    displayedMarkers.append(pw)
+                }
+            }
+        }
+
+        keyframes.append(VisualKeyframe(pose: pose, features: worldFeats))
+        keyframeCount = keyframes.count
+        lockedCount = displayedMarkers.count
+    }
+
+    func estimatePoses(from frame: VisualDepthFrame) -> [simd_float4x4] {
+        guard !keyframes.isEmpty else { return [] }
+        let liveFeats = extractFeatures(from: frame)
+        guard liveFeats.count >= 8 else { return [] }
+
+        struct Match {
+            var cam: SIMD3<Float>
+            var world: SIMD3<Float>
+            var dist: Int
+        }
+
+        var perKF: [(idx: Int, matches: [Match])] = []
+        perKF.reserveCapacity(keyframes.count)
+
+        for (kIdx, kf) in keyframes.enumerated() {
+            let wFeats = kf.features
+            guard wFeats.count >= 4 else { continue }
+            var matches: [Match] = []
+            matches.reserveCapacity(min(liveFeats.count, wFeats.count))
+
+            for lf in liveFeats {
+                var best1 = Int.max
+                var best2 = Int.max
+                var bestWIdx = -1
+                for (wi, wf) in wFeats.enumerated() {
+                    let hd = (lf.d0 ^ wf.d0).nonzeroBitCount
+                        + (lf.d1 ^ wf.d1).nonzeroBitCount
+                        + (lf.d2 ^ wf.d2).nonzeroBitCount
+                        + (lf.d3 ^ wf.d3).nonzeroBitCount
+                    if hd < best1 {
+                        best2 = best1
+                        best1 = hd
+                        bestWIdx = wi
+                    } else if hd < best2 {
+                        best2 = hd
+                    }
+                }
+                if bestWIdx >= 0 && best1 <= 58 && (best1 * 100 < best2 * 84) {
+                    matches.append(Match(cam: lf.p, world: wFeats[bestWIdx].p, dist: best1))
+                }
+            }
+            if matches.count >= 6 {
+                matches.sort { $0.dist < $1.dist }
+                perKF.append((kIdx, matches))
+            }
+        }
+
+        guard !perKF.isEmpty else { return [] }
+        perKF.sort { $0.matches.count > $1.matches.count }
+
+        var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+        @inline(__always)
+        func nextIndex(_ bound: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1
+            return Int((rng >> 33) % UInt64(bound))
+        }
+
+        func solveRigidTriplet(c0: SIMD3<Float>, c1: SIMD3<Float>, c2: SIMD3<Float>,
+                               w0: SIMD3<Float>, w1: SIMD3<Float>, w2: SIMD3<Float>) -> simd_float4x4? {
+            let dc01 = simd_distance(c0, c1)
+            let dc12 = simd_distance(c1, c2)
+            let dc02 = simd_distance(c0, c2)
+            if dc01 < 0.015 || dc12 < 0.015 || dc02 < 0.015 { return nil }
+
+            let dw01 = simd_distance(w0, w1)
+            let dw12 = simd_distance(w1, w2)
+            let dw02 = simd_distance(w0, w2)
+            if abs(dc01 - dw01) > 0.008 || abs(dc12 - dw12) > 0.008 || abs(dc02 - dw02) > 0.008 {
+                return nil
+            }
+
+            let cvx = (c1 - c0) / dc01
+            let cvzRaw = simd_cross(cvx, c2 - c0)
+            let cvzLen = simd_length(cvzRaw)
+            guard cvzLen > 1e-4 else { return nil }
+            let cvz = cvzRaw / cvzLen
+            let cvy = simd_cross(cvz, cvx)
+
+            let wvx = (w1 - w0) / dw01
+            let wvzRaw = simd_cross(wvx, w2 - w0)
+            let wvzLen = simd_length(wvzRaw)
+            guard wvzLen > 1e-4 else { return nil }
+            let wvz = wvzRaw / wvzLen
+            let wvy = simd_cross(wvz, wvx)
+
+            let rc = simd_float3x3(columns: (cvx, cvy, cvz))
+            let rw = simd_float3x3(columns: (wvx, wvy, wvz))
+            let r = rw * rc.transpose
+            let cMean = (c0 + c1 + c2) / 3.0
+            let wMean = (w0 + w1 + w2) / 3.0
+            let t = wMean - r * cMean
+            return simd_float4x4(columns: (
+                SIMD4<Float>(r.columns.0, 0),
+                SIMD4<Float>(r.columns.1, 0),
+                SIMD4<Float>(r.columns.2, 0),
+                SIMD4<Float>(t, 1)
+            ))
+        }
+
+        func refineSE3(initPose: simd_float4x4, inliers: [Match]) -> (pose: simd_float4x4, inliers: Int, meanErr: Float)? {
+            var t = initPose
+            var A = [Double](repeating: 0, count: 42)
+            for _ in 0..<4 {
+                for i in 0..<42 { A[i] = 0 }
+                for m in inliers {
+                    let q4 = t * SIMD4<Float>(m.cam, 1.0)
+                    let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                    let err = q - m.world
+
+                    // 3 phương trình (x, y, z): q + dRot x q + dTrans = m.world
+                    let rows: [(SIMD3<Double>, SIMD3<Double>, Double)] = [
+                        (SIMD3(0.0, Double(q.z), Double(-q.y)), SIMD3(1.0, 0.0, 0.0), Double(err.x)),
+                        (SIMD3(Double(-q.z), 0.0, Double(q.x)), SIMD3(0.0, 1.0, 0.0), Double(err.y)),
+                        (SIMD3(Double(q.y), Double(-q.x), 0.0), SIMD3(0.0, 0.0, 1.0), Double(err.z))
+                    ]
+                    for (jRot, jTr, r) in rows {
+                        let J = [jRot.x, jRot.y, jRot.z, jTr.x, jTr.y, jTr.z]
+                        for a in 0..<6 {
+                            let Ja = J[a]
+                            let rowA = a * 7
+                            for b in a..<6 { A[rowA + b] += Ja * J[b] }
+                            A[rowA + 6] -= Ja * r
+                        }
+                    }
+                }
+                for a in 0..<6 {
+                    for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
+                }
+                for i in 0..<6 {
+                    A[i * 7 + i] += 1e-6
+                    let pivot = A[i * 7 + i]
+                    for r in 0..<6 where r != i {
+                        let f = A[r * 7 + i] / pivot
+                        for c in i..<7 { A[r * 7 + c] -= f * A[i * 7 + c] }
+                    }
+                }
+                let rx = Float(A[6] / A[0]), ry = Float(A[13] / A[8]), rz = Float(A[20] / A[16])
+                let tx = Float(A[27] / A[24]), ty = Float(A[34] / A[32]), tz = Float(A[41] / A[40])
+                let rot = SIMD3<Float>(rx, ry, rz)
+                let ang = simd_length(rot)
+                if ang > 0.6 || simd_length(SIMD3(tx, ty, tz)) > 0.25 { break }
+                let dq = ang > 1e-7 ? simd_quatf(angle: ang, axis: rot / ang) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                var dMat = simd_float4x4(dq)
+                dMat.columns.3 = SIMD4<Float>(tx, ty, tz, 1)
+                t = dMat * t
+            }
+
+            var errSum: Float = 0
+            var finalHits = 0
+            for m in inliers {
+                let q4 = t * SIMD4<Float>(m.cam, 1.0)
+                let dist = simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world)
+                if dist < 0.008 {
+                    finalHits += 1
+                    errSum += dist
+                }
+            }
+            guard finalHits >= 5 else { return nil }
+            return (t, finalHits, errSum / Float(finalHits))
+        }
+
+        func runRansac(on matches: [Match]) -> (pose: simd_float4x4, inliers: Int, meanErr: Float)? {
+            let n = matches.count
+            guard n >= 6 else { return nil }
+
+            var bestCount = 0
+            var bestPose: simd_float4x4?
+            let thresh: Float = 0.010 // 10 mm
+
+            for _ in 0..<220 {
+                let i0 = nextIndex(n)
+                var i1 = nextIndex(n)
+                var i2 = nextIndex(n)
+                if i1 == i0 { i1 = (i0 + 1) % n }
+                if i2 == i0 || i2 == i1 { i2 = (i1 + 1) % n }
+                if i0 == i2 { continue }
+
+                let m0 = matches[i0], m1 = matches[i1], m2 = matches[i2]
+                guard let hyp = solveRigidTriplet(c0: m0.cam, c1: m1.cam, c2: m2.cam,
+                                                  w0: m0.world, w1: m1.world, w2: m2.world) else { continue }
+
+                var hits = 0
+                for m in matches {
+                    let q4 = hyp * SIMD4<Float>(m.cam, 1.0)
+                    if simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world) < thresh {
+                        hits += 1
+                    }
+                }
+                if hits > bestCount {
+                    bestCount = hits
+                    bestPose = hyp
+                }
+            }
+
+            guard bestCount >= 6, let winPose = bestPose else { return nil }
+            var inliers: [Match] = []
+            inliers.reserveCapacity(bestCount)
+            for m in matches {
+                let q4 = winPose * SIMD4<Float>(m.cam, 1.0)
+                if simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world) < thresh {
+                    inliers.append(m)
+                }
+            }
+            guard inliers.count >= 6 else { return nil }
+            return refineSE3(initPose: winPose, inliers: inliers)
+        }
+
+        var results: [(pose: simd_float4x4, inliers: Int, meanErr: Float)] = []
+        let topLimit = min(4, perKF.count)
+        for idx in 0..<topLimit {
+            if let r = runRansac(on: perKF[idx].matches) {
+                results.append(r)
+            }
+        }
+
+        if perKF.count >= 2 {
+            var pooled: [Match] = []
+            for idx in 0..<min(3, perKF.count) {
+                pooled.append(contentsOf: perKF[idx].matches.prefix(40))
+            }
+            if pooled.count >= 8, let r = runRansac(on: pooled) {
+                results.append(r)
+            }
+        }
+
+        guard !results.isEmpty else { return [] }
+        results.sort {
+            if $0.inliers != $1.inliers { return $0.inliers > $1.inliers }
+            return $0.meanErr < $1.meanErr
+        }
 
         var unique: [simd_float4x4] = []
         unique.reserveCapacity(3)
-        for cand in candidates {
+        for cand in results {
             let p = cand.pose
             var isDup = false
             for u in unique {
                 let ang = Self.rotationAngle(p, u)
                 let dist = simd_distance(
-                    SIMD3(p.columns.3.x, p.columns.3.y, p.columns.3.z),
-                    SIMD3(u.columns.3.x, u.columns.3.y, u.columns.3.z)
+                    SIMD3<Float>(p.columns.3.x, p.columns.3.y, p.columns.3.z),
+                    SIMD3<Float>(u.columns.3.x, u.columns.3.y, u.columns.3.z)
                 )
-                if ang < 0.18 && dist < 0.025 {
+                if ang < 0.15 && dist < 0.02 {
                     isDup = true; break
                 }
             }
@@ -661,5 +377,185 @@ final class MarkerRelocalizer {
             }
         }
         return unique
+    }
+
+    private func extractFeatures(from frame: VisualDepthFrame) -> [VisualFeature] {
+        let w = frame.width, h = frame.height
+        guard w >= 32, h >= 32, frame.gray.count == w * h, frame.pts3D.count == w * h else { return [] }
+
+        // Làm mượt nhẹ 3×3 trước khi trích rBRIEF để ổn định với nhiễu cảm biến
+        var smooth = [UInt8](repeating: 0, count: w * h)
+        for y in 1..<(h - 1) {
+            let rPrev = (y - 1) * w, rCur = y * w, rNext = (y + 1) * w
+            for x in 1..<(w - 1) {
+                let s = Int(frame.gray[rPrev + x - 1]) + Int(frame.gray[rPrev + x]) + Int(frame.gray[rPrev + x + 1])
+                    + Int(frame.gray[rCur + x - 1]) + Int(frame.gray[rCur + x]) + Int(frame.gray[rCur + x + 1])
+                    + Int(frame.gray[rNext + x - 1]) + Int(frame.gray[rNext + x]) + Int(frame.gray[rNext + x + 1])
+                smooth[rCur + x] = UInt8(s / 9)
+            }
+        }
+
+        struct Candidate {
+            var x: Int
+            var y: Int
+            var p: SIMD3<Float>
+            var score: Float
+        }
+
+        var cands: [Candidate] = []
+        cands.reserveCapacity(512)
+        let fastThresh = 14
+
+        for y in 12..<(h - 12) {
+            let r = y * w
+            for x in 12..<(w - 12) {
+                let idx = r + x
+                let pt = frame.pts3D[idx]
+                let z = pt.z
+                guard z > 0.14 else { continue }
+
+                // Đảm bảo nằm hẳn trên bề mặt vật thể, không dính biên nền
+                let za = frame.pts3D[idx - 2].z
+                let zb = frame.pts3D[idx + 2].z
+                let zc = frame.pts3D[(y - 2) * w + x].z
+                let zd = frame.pts3D[(y + 2) * w + x].z
+                guard za > 0.14, zb > 0.14, zc > 0.14, zd > 0.14,
+                      abs(za - z) < 0.006, abs(zb - z) < 0.006,
+                      abs(zc - z) < 0.006, abs(zd - z) < 0.006 else { continue }
+
+                let center = Int(frame.gray[idx])
+                let hi = center + fastThresh
+                let lo = center - fastThresh
+
+                // Kiểm nhanh 4 hướng chính
+                let t = Int(frame.gray[(y - 3) * w + x])
+                let b = Int(frame.gray[(y + 3) * w + x])
+                let l = Int(frame.gray[r + x - 3])
+                let rt = Int(frame.gray[r + x + 3])
+
+                var brightCompass = 0
+                if t > hi { brightCompass += 1 }
+                if b > hi { brightCompass += 1 }
+                if l > hi { brightCompass += 1 }
+                if rt > hi { brightCompass += 1 }
+
+                var darkCompass = 0
+                if t < lo { darkCompass += 1 }
+                if b < lo { darkCompass += 1 }
+                if l < lo { darkCompass += 1 }
+                if rt < lo { darkCompass += 1 }
+
+                guard brightCompass >= 3 || darkCompass >= 3 else { continue }
+
+                // Kiểm vòng tròn FAST-9 (16 điểm, cần >= 9 điểm liên tiếp)
+                var maxBrightRun = 0, curBright = 0
+                var maxDarkRun = 0, curDark = 0
+                for step in 0..<24 {
+                    let off = Self.fastCircle[step & 15]
+                    let v = Int(frame.gray[(y + off.1) * w + (x + off.0)])
+                    if v > hi {
+                        curBright += 1
+                        if curBright > maxBrightRun { maxBrightRun = curBright }
+                    } else {
+                        curBright = 0
+                    }
+                    if v < lo {
+                        curDark += 1
+                        if curDark > maxDarkRun { maxDarkRun = curDark }
+                    } else {
+                        curDark = 0
+                    }
+                    if maxBrightRun >= 9 || maxDarkRun >= 9 { break }
+                }
+                guard maxBrightRun >= 9 || maxDarkRun >= 9 else { continue }
+
+                // Điểm góc Harris 3×3
+                var sxx: Float = 0, syy: Float = 0, sxy: Float = 0
+                for dy in -1...1 {
+                    let rr = (y + dy) * w
+                    for dx in -1...1 {
+                        let gx = Float(Int(smooth[rr + x + dx + 1]) - Int(smooth[rr + x + dx - 1]))
+                        let gy = Float(Int(smooth[(y + dy + 1) * w + x + dx]) - Int(smooth[(y + dy - 1) * w + x + dx]))
+                        sxx += gx * gx
+                        syy += gy * gy
+                        sxy += gx * gy
+                    }
+                }
+                let det = sxx * syy - sxy * sxy
+                let trace = sxx + syy
+                let response = det / (trace + 1.0)
+                if response > 80.0 {
+                    cands.append(Candidate(x: x, y: y, p: pt, score: response))
+                }
+            }
+        }
+
+        guard !cands.isEmpty else { return [] }
+        cands.sort { $0.score > $1.score }
+
+        var selected: [Candidate] = []
+        selected.reserveCapacity(maxFeaturesPerFrame)
+        for c in cands {
+            var tooClose = false
+            for s in selected {
+                let dx = c.x - s.x
+                let dy = c.y - s.y
+                if dx * dx + dy * dy < 49 { // >= 7 px
+                    tooClose = true; break
+                }
+            }
+            if !tooClose {
+                selected.append(c)
+                if selected.count >= maxFeaturesPerFrame { break }
+            }
+        }
+
+        var features: [VisualFeature] = []
+        features.reserveCapacity(selected.count)
+        for s in selected {
+            var m10: Float = 0
+            var m01: Float = 0
+            for dy in -6...6 {
+                let row = (s.y + dy) * w
+                let fy = Float(dy)
+                for dx in -6...6 where dx * dx + dy * dy <= 36 {
+                    let val = Float(smooth[row + s.x + dx])
+                    m10 += Float(dx) * val
+                    m01 += fy * val
+                }
+            }
+            let theta = atan2(m01, m10)
+            let cosT = cos(theta)
+            let sinT = sin(theta)
+
+            var d0: UInt64 = 0, d1: UInt64 = 0, d2: UInt64 = 0, d3: UInt64 = 0
+            for k in 0..<256 {
+                let pat = pattern[k]
+                let rx1 = s.x + Int(round(pat.x1 * cosT - pat.y1 * sinT))
+                let ry1 = s.y + Int(round(pat.x1 * sinT + pat.y1 * cosT))
+                let rx2 = s.x + Int(round(pat.x2 * cosT - pat.y2 * sinT))
+                let ry2 = s.y + Int(round(pat.x2 * sinT + pat.y2 * cosT))
+                let g1 = smooth[ry1 * w + rx1]
+                let g2 = smooth[ry2 * w + rx2]
+                if g1 < g2 {
+                    let bit = UInt64(1) << (k & 63)
+                    switch k >> 6 {
+                    case 0: d0 |= bit
+                    case 1: d1 |= bit
+                    case 2: d2 |= bit
+                    default: d3 |= bit
+                    }
+                }
+            }
+            features.append(VisualFeature(p: s.p, d0: d0, d1: d1, d2: d2, d3: d3))
+        }
+        return features
+    }
+
+    private static func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
+        let t0: Float = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
+        let t1: Float = a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
+        let t2: Float = a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
+        return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
     }
 }
