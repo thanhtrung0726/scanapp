@@ -13,24 +13,36 @@ struct TSDFSnapshot {
     let voxelSize: Float
     let origin: SIMD3<Float>
     let sx: Int, sy: Int, sz: Int
+    let qx0: Int, qx1: Int
+    let qy0: Int, qy1: Int
+    let qz0: Int, qz1: Int
     let sdf: [Float]
     let weight: [UInt8]
 }
 
 final class TSDFMesher {
-    let n = 256
-    let voxelSize: Float = 0.001 // 1.0 mm -> 25.6 cm cube
-    let truncFront: Float = 0.005 // 5 mm free-space carving in front
-    let truncBack: Float = 0.0035 // 3.5 mm behind surface (covers stride-3 live mesh)
+    static let chunkSize = 32
+    static let chunksPerAxis = 6
+    static let totalChunks = chunksPerAxis * chunksPerAxis * chunksPerAxis // 216
+
+    let n = 192
+    let voxelSize: Float = 0.0015 // 1.5 mm -> 28.8 cm cube
+    let truncFront: Float = 0.006 // 6 mm free-space carving in front
+    let truncBack: Float = 0.003  // 3 mm behind surface to keep sharp crevices
 
     private var sdf: [Float]
     private var weight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 256)
+    private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
 
-    private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.90)
+    private var dirtyChunks = [Bool](repeating: false, count: totalChunks)
+    private var dirtyCount = 0
+    private var chunkCursor = 0
+    var hasDirtyChunks: Bool { dirtyCount > 0 }
+
+    private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.92)
     private static let finalMaterial: SCNMaterial = makeMaterial(alpha: 1.0)
 
     private static func makeMaterial(alpha: CGFloat) -> SCNMaterial {
@@ -80,9 +92,12 @@ final class TSDFMesher {
         initialized = false
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
+        for i in 0..<Self.totalChunks { dirtyChunks[i] = false }
+        dirtyCount = 0
+        chunkCursor = 0
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4, maxRays: Int = 6000, offset: Int = 0) {
+    func integrate(samples: [Sample], pose: simd_float4x4, maxRays: Int = 8000, offset: Int = 0) {
         guard !samples.isEmpty else { return }
 
         if !initialized {
@@ -99,9 +114,10 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0009
+        let step: Float = 0.0012
         let sampleStep = max(1, samples.count / max(1, maxRays))
         let startIdx = abs(offset) % sampleStep
+        let cpa = Self.chunksPerAxis
 
         for j in stride(from: startIdx, to: samples.count, by: sampleStep) {
             let s = samples[j]
@@ -123,43 +139,48 @@ final class TSDFMesher {
                 let gz = Int(floor((pt.z - origin.z) * invVoxel))
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
                     let oldW = Float(weight[idx])
-                    let newW = min(240.0, oldW + wAdd)
-                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
-                    weight[idx] = UInt8(newW)
+                    if oldW < 240.0 {
+                        let tsdf = max(-1.0, min(1.0, -d / truncFront))
+                        let newW = min(240.0, oldW + wAdd)
+                        sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
+                        weight[idx] = UInt8(newW)
 
-                    if gx < minB.x { minB.x = gx }
-                    if gy < minB.y { minB.y = gy }
-                    if gz < minB.z { minB.z = gz }
-                    if gx > maxB.x { maxB.x = gx }
-                    if gy > maxB.y { maxB.y = gy }
-                    if gz > maxB.z { maxB.z = gz }
+                        if gx < minB.x { minB.x = gx }
+                        if gy < minB.y { minB.y = gy }
+                        if gz < minB.z { minB.z = gz }
+                        if gx > maxB.x { maxB.x = gx }
+                        if gy > maxB.y { maxB.y = gy }
+                        if gz > maxB.z { maxB.z = gz }
+
+                        let cx0 = max(0, (gx - 1) >> 5), cx1 = min(cpa - 1, (gx + 2) >> 5)
+                        let cy0 = max(0, (gy - 1) >> 5), cy1 = min(cpa - 1, (gy + 2) >> 5)
+                        let cz0 = max(0, (gz - 1) >> 5), cz1 = min(cpa - 1, (gz + 2) >> 5)
+                        for cz in cz0...cz1 {
+                            let czBase = cz * cpa
+                            for cy in cy0...cy1 {
+                                let cBase = (czBase + cy) * cpa
+                                for cx in cx0...cx1 {
+                                    let cid = cBase + cx
+                                    if !dirtyChunks[cid] {
+                                        dirtyChunks[cid] = true
+                                        dirtyCount += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 d += step
             }
         }
     }
 
-    func makeSnapshot(stride: Int = 1) -> TSDFSnapshot? {
-        guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
-            return nil
-        }
-        let st = max(1, stride)
-        let x0 = max(0, ((minB.x - st) / st) * st)
-        let y0 = max(0, ((minB.y - st) / st) * st)
-        let z0 = max(0, ((minB.z - st) / st) * st)
-        let x1 = min(n, maxB.x + st * 2)
-        let y1 = min(n, maxB.y + st * 2)
-        let z1 = min(n, maxB.z + st * 2)
-        guard x1 > x0, y1 > y0, z1 > z0 else { return nil }
-
-        let sx = (x1 - 1 - x0) / st + 1
-        let sy = (y1 - 1 - y0) / st + 1
-        let sz = (z1 - 1 - z0) / st + 1
+    private func copySubVolume(x0: Int, x1: Int, y0: Int, y1: Int, z0: Int, z1: Int,
+                               qx0: Int, qx1: Int, qy0: Int, qy1: Int, qz0: Int, qz1: Int) -> TSDFSnapshot? {
+        let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
         guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
-
         let count = sx * sy * sz
         var subSdf = [Float](repeating: 1.0, count: count)
         var subWeight = [UInt8](repeating: 0, count: count)
@@ -172,30 +193,14 @@ final class TSDFMesher {
                               let dS = dstSdf.baseAddress,
                               let sW = srcWeight.baseAddress,
                               let dW = dstWeight.baseAddress else { return }
-                        if st == 1 {
-                            for z in z0..<z1 {
-                                let dzBase = (z - z0) * sy
-                                let szBase = z * n
-                                for y in y0..<y1 {
-                                    let dBase = (dzBase + (y - y0)) * sx
-                                    let sBase = (szBase + y) * n + x0
-                                    dS.advanced(by: dBase).update(from: sS.advanced(by: sBase), count: sx)
-                                    dW.advanced(by: dBase).update(from: sW.advanced(by: sBase), count: sx)
-                                }
-                            }
-                        } else {
-                            for dz in 0..<sz {
-                                let szBase = (z0 + dz * st) * n
-                                let dzBase = dz * sy
-                                for dy in 0..<sy {
-                                    let dBase = (dzBase + dy) * sx
-                                    let sBase = (szBase + y0 + dy * st) * n + x0
-                                    for dx in 0..<sx {
-                                        let sIdx = sBase + dx * st
-                                        dS[dBase + dx] = sS[sIdx]
-                                        dW[dBase + dx] = sW[sIdx]
-                                    }
-                                }
+                        for z in z0..<z1 {
+                            let dzBase = (z - z0) * sy
+                            let szBase = z * n
+                            for y in y0..<y1 {
+                                let dBase = (dzBase + (y - y0)) * sx
+                                let sBase = (szBase + y) * n + x0
+                                dS.advanced(by: dBase).update(from: sS.advanced(by: sBase), count: sx)
+                                dW.advanced(by: dBase).update(from: sW.advanced(by: sBase), count: sx)
                             }
                         }
                     }
@@ -204,16 +209,67 @@ final class TSDFMesher {
         }
 
         return TSDFSnapshot(
-            voxelSize: voxelSize * Float(st),
+            voxelSize: voxelSize,
             origin: origin + SIMD3<Float>(Float(x0), Float(y0), Float(z0)) * voxelSize,
             sx: sx, sy: sy, sz: sz,
+            qx0: qx0, qx1: qx1,
+            qy0: qy0, qy1: qy1,
+            qz0: qz0, qz1: qz1,
             sdf: subSdf,
             weight: subWeight
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 10, smoothPasses: Int = 2) -> MeshData {
-        guard let snap = makeSnapshot(stride: 1) else { return MeshData() }
+    func popDirtyChunkSnapshots(maxCount: Int = 6) -> [(id: Int, snap: TSDFSnapshot)] {
+        guard initialized, dirtyCount > 0 else { return [] }
+        var result: [(id: Int, snap: TSDFSnapshot)] = []
+        result.reserveCapacity(maxCount)
+        let cpa = Self.chunksPerAxis
+        let cs = Self.chunkSize
+
+        for _ in 0..<Self.totalChunks {
+            let cid = chunkCursor
+            chunkCursor = (chunkCursor + 1) % Self.totalChunks
+            guard dirtyChunks[cid] else { continue }
+            dirtyChunks[cid] = false
+            dirtyCount -= 1
+
+            let cx = cid % cpa
+            let cy = (cid / cpa) % cpa
+            let cz = cid / (cpa * cpa)
+
+            let x0 = max(0, cx * cs - 2), x1 = min(n, (cx + 1) * cs + 1)
+            let y0 = max(0, cy * cs - 2), y1 = min(n, (cy + 1) * cs + 1)
+            let z0 = max(0, cz * cs - 2), z1 = min(n, (cz + 1) * cs + 1)
+            let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
+            let qx0 = max(1, cx * cs - x0), qx1 = min(sx - 1, (cx + 1) * cs - x0)
+            let qy0 = max(1, cy * cs - y0), qy1 = min(sy - 1, (cy + 1) * cs - y0)
+            let qz0 = max(1, cz * cs - z0), qz1 = min(sz - 1, (cz + 1) * cs - z0)
+
+            if qx0 < qx1, qy0 < qy1, qz0 < qz1,
+               let snap = copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
+                                        qx0: qx0, qx1: qx1, qy0: qy0, qy1: qy1, qz0: qz0, qz1: qz1) {
+                result.append((cid, snap))
+                if result.count >= maxCount { break }
+            }
+        }
+        return result
+    }
+
+    func makeSnapshot() -> TSDFSnapshot? {
+        guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
+            return nil
+        }
+        let x0 = max(0, minB.x - 1), x1 = min(n, maxB.x + 2)
+        let y0 = max(0, minB.y - 1), y1 = min(n, maxB.y + 2)
+        let z0 = max(0, minB.z - 1), z1 = min(n, maxB.z + 2)
+        let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
+        return copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
+                             qx0: 1, qx1: sx - 1, qy0: 1, qy1: sy - 1, qz0: 1, qz1: sz - 1)
+    }
+
+    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 3) -> MeshData {
+        guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses)
     }
 
@@ -245,10 +301,15 @@ final class TSDFMesher {
         }
 
         var cornerSdf = [Float](repeating: 0, count: 8)
-        for z in 1..<(sz - 1) {
-            for y in 1..<(sy - 1) {
+        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
+        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
+        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
+        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
+
+        for z in qz0..<qz1 {
+            for y in qy0..<qy1 {
                 let rowBase = (z * sy + y) * sx
-                for x in 1..<(sx - 1) {
+                for x in qx0..<qx1 {
                     var valid = true
                     var negCount = 0
                     for c in 0..<8 {
@@ -308,10 +369,15 @@ final class TSDFMesher {
             }
         }
 
-        for z in 1..<(sz - 1) {
-            for y in 1..<(sy - 1) {
+        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
+        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
+        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
+        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
+
+        for z in qz0..<qz1 {
+            for y in qy0..<qy1 {
                 let rowBase = (z * sy + y) * sx
-                for x in 1..<(sx - 1) {
+                for x in qx0..<qx1 {
                     let idx = rowBase + x
                     let s0 = snap.sdf[idx]
 
@@ -388,8 +454,8 @@ final class TSDFMesher {
         var cnt = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: 0.42, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.44, sum: &sum, cnt: &cnt)
         }
 
         var nSum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)

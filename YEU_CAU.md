@@ -1,12 +1,11 @@
 # Yêu Cầu & Lộ Trình Scan3D (TrueDepth iOS)
 
-## Trạng thái hiện tại: Live cực mượt 30fps (`3.0 mm`) + File gốc siêu nét `1.0 mm` (`256³`)
+## Trạng thái hiện tại: Live Dirty-Chunk `32³` (`10 Hz`, quét đến đâu xanh đến đó) + File gốc mịn sáp `1.5 mm` (`Taubin × 3`)
 
-Bản cập nhật tối ưu toàn diện luồng quét trực tiếp để đạt độ mượt như bản mượt nhất `efd34a0`, không lag hay đứng hình khi đưa vật vào sát camera, đồng thời giữ nguyên chất lượng file xuất `1.0 mm`:
+Bản cập nhật giải quyết triệt để hai vấn đề: **live mượt tức thì đúng nơi đang quét** và **file xuất hết sần sùi, mịn như sáp**:
 
-| Thành phần | Thiết lập đang dùng |
+| Thành phần | Thiết lập & kiến trúc đang dùng |
 |---|---|
-| **Lưới live `3.0 mm` mượt tức thì** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift), [App.swift](file:///T:/Scan%203d/App/App.swift)) | Dùng `makeSnapshot(stride: 3)` (`3.0 mm`, `minWeight = 6`, Taubin `1` pass, `truncBack = 3.5 mm`) chỉ mất ~10–15 ms, cập nhật tới ~6 lần/giây (`0.16s` / `0.35s` / `0.75s` tùy `thermalState`) trên `meshQueue` `.userInitiated`, dùng chung material `.blinn` và `SCNTransaction` chống nháy. |
-| **Lưới gốc `1.0 mm` siêu nét** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift), [App.swift](file:///T:/Scan%203d/App/App.swift)) | Vẫn tích hợp trực tiếp ở 30 fps vào lưới TSDF gốc `256³ × 1.0 mm` (`truncFront = 5 mm`, `truncBack = 3.5 mm`, `step = 0.9 mm`) bằng cơ chế **bắn tia xen kẽ tối đa 6.000 tia/frame** (`offset` xoay vòng phủ kín 100% bề mặt). Khi bấm **Dừng**, trích **1 lần duy nhất** ở `stride: 1` (`1.0 mm`, `minWeight = 10`, Taubin `2` pass) cho xem 3D và xuất STL/OBJ. |
-| **Ổn định 30 fps ở mọi cự ly (< 20 cm)** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | Tự điều chỉnh bước lấy mẫu ICP (`~1.200` điểm/vòng lặp), `fuse` (`~4.000` điểm/frame xen kẽ), `maxICPPoints = 20000`, tắt MSAA và giới hạn `contentScaleFactor <= 2.0`. |
-| **Chế độ `Model tĩnh → No-Marker` & Auto-Marker 3D** ([MarkerRelocalizer.swift](file:///T:/Scan%203d/App/MarkerRelocalizer.swift)) | Chạy trên `relocQueue` `.utility`, dừng gom cụm khi đạt `140` mốc khóa vàng nổi bật, giữ Drost 4D PPF 12-bin góc + Keyframe đa góc xoay. |
+| **Live Dirty-Chunk `32³` (10 Hz)** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift), [App.swift](file:///T:/Scan%203d/App/App.swift)) | Lưới `192³ × 1.5 mm` chia thành `6 × 6 × 6 = 216` khối `32³`. Chỉ khối vừa tích hợp (`oldW < 240`) mới được đánh dấu bẩn; mỗi `0.10 s` (`0.22 s` / `0.45 s` nếu nóng) chỉ trích tối đa `6` khối bẩn (`minWeight = 8`, `smoothPasses = 0` dùng gradient TSDF) rồi cập nhật riêng từng `SCNNode` trong `chunkContainer` bằng `SCNTransaction`. Khối đã quét đủ (`weight == 240`) tự khóa cứng và đứng yên 0% CPU. |
+| **File gốc mịn sáp hết sần** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift), [App.swift](file:///T:/Scan%203d/App/App.swift)) | Trở về chuẩn quang học TrueDepth `192³ × 1.5 mm` (không bắt nhiễu hạt IR gây sần như `1.0 mm`, tiết kiệm 2.4× RAM), tích hợp 30 fps xen kẽ tối đa `8.000` tia/frame. Khi bấm **Dừng**, xóa các khối rời và trích **1 lưới liền khối duy nhất** với `minWeight = 12` và **`3` pass Taubin không co ngót (`0.42 / -0.44`)**. |
+| **Chế độ `Model tĩnh → No-Marker` & Auto-Marker** ([MarkerRelocalizer.swift](file:///T:/Scan%203d/App/MarkerRelocalizer.swift)) | Hỗ trợ quét sát dưới `20 cm` (`lo = 0.06 m`, `120–800 mm`), Drost 4D PPF 12-bin góc + Keyframe đa góc xoay trên `relocQueue` `.utility` (tối đa `140` mốc vàng). |

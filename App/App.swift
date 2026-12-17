@@ -304,6 +304,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     let session = AVCaptureSession()
 
     private let liveNode = SCNNode()
+    private let chunkContainer = SCNNode()
     private let modelNode = SCNNode()
     private let markerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
@@ -316,9 +317,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let relocalizer = MarkerRelocalizer()
     private var lastMesh = MeshData()
     private var meshCellMap: [Int32] = []
+    private var chunkNodes: [Int: SCNNode] = [:]
+    private var chunkTriCounts = [Int](repeating: 0, count: TSDFMesher.totalChunks)
+    private var liveTriCount = 0
     private var isMeshing = false
     private var lastMeshFinishTime: CFTimeInterval = 0
-    private var hasNewTSDFData = false
     private var goodFrameCount = 0
     private var scanGeneration = 0
 
@@ -382,8 +385,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         scene.rootNode.addChildNode(inspectEye)
 
         scene.rootNode.addChildNode(liveNode)
+        scene.rootNode.addChildNode(chunkContainer)
         scene.rootNode.addChildNode(modelNode)
         scene.rootNode.addChildNode(markerNode)
+    }
+
+    private func clearLiveChunks() {
+        for node in chunkNodes.values {
+            node.removeFromParentNode()
+        }
+        chunkNodes.removeAll(keepingCapacity: true)
     }
 
     func start() {
@@ -464,7 +475,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.lastMeshFinishTime = 0
-            self.hasNewTSDFData = false
+            for i in 0..<self.chunkTriCounts.count { self.chunkTriCounts[i] = 0 }
+            self.liveTriCount = 0
             self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
@@ -475,6 +487,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
+                self.clearLiveChunks()
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
@@ -490,7 +503,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         queue.async {
             self.currentPhase = .finished
-            let snap = self.mesher.makeSnapshot(stride: 1)
+            let snap = self.mesher.makeSnapshot()
             let gen = self.scanGeneration
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
@@ -501,7 +514,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.meshQueue.async {
                 var finalCellMap: [Int32] = []
                 let finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 10, smoothPasses: 2, cellMap: &finalCellMap)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 3, cellMap: &finalCellMap)
                 } ?? MeshData()
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -515,6 +528,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     guard self.phase == .finished else { return }
                     SCNTransaction.begin()
                     SCNTransaction.animationDuration = 0
+                    self.clearLiveChunks()
                     if let geo { self.modelNode.geometry = geo }
                     SCNTransaction.commit()
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
@@ -548,7 +562,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.lastMeshFinishTime = 0
-            self.hasNewTSDFData = false
+            for i in 0..<self.chunkTriCounts.count { self.chunkTriCounts[i] = 0 }
+            self.liveTriCount = 0
             self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
@@ -558,6 +573,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
+                self.clearLiveChunks()
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
@@ -618,7 +634,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         let thermal = ProcessInfo.processInfo.thermalState
-        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.75 : ((thermal == .serious) ? 0.35 : 0.16)
+        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.45 : ((thermal == .serious) ? 0.22 : 0.10)
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
 
         var message = currentPhase == .scanning
@@ -630,8 +646,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             if model.isEmpty {
                 goodFrameCount = 1
                 fuse(samples, offset: 0)
-                mesher.integrate(samples: samples, pose: pose, maxRays: 6000, offset: 0)
-                hasNewTSDFData = true
+                mesher.integrate(samples: samples, pose: pose, maxRays: 8000, offset: 0)
                 lastQuat = qNow
                 if !isRelocBusy {
                     scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
@@ -654,13 +669,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     if res.rms < 0.0025 { fuse(samples, offset: frame) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
-                        mesher.integrate(samples: samples, pose: pose, maxRays: 6000, offset: goodFrameCount)
-                        hasNewTSDFData = true
+                        mesher.integrate(samples: samples, pose: pose, maxRays: 8000, offset: goodFrameCount)
                         if goodFrameCount % 10 == 1 && !isRelocBusy {
                             scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
                     }
-                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc" + thermalNote
+                    message = "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc" + thermalNote
                 } else {
                     lostFrames += 1
                     var relocalized = false
@@ -674,7 +688,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 lastQuat = qNow
                                 lostFrames = 0
                                 relocalized = true
-                                message = "Đã tự bám lại! \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc" + thermalNote
+                                message = "Đã tự bám lại! \(liveTriCount) mặt • \(lockedMarkerCount) mốc" + thermalNote
                                 break
                             }
                         }
@@ -704,28 +718,52 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         let now = CACurrentMediaTime()
-        if currentPhase == .scanning && !isMeshing && hasNewTSDFData && (now - lastMeshFinishTime >= liveInterval),
-           let snap = mesher.makeSnapshot(stride: 3) {
-            isMeshing = true
-            hasNewTSDFData = false
-            let gen = scanGeneration
-            meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, smoothPasses: 1, cellMap: &self.meshCellMap)
-                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
-                DispatchQueue.main.async {
-                    guard self.phase == .scanning else { return }
-                    SCNTransaction.begin()
-                    SCNTransaction.animationDuration = 0
-                    self.liveNode.geometry = nil
-                    if let geo { self.modelNode.geometry = geo }
-                    SCNTransaction.commit()
-                }
-                self.queue.async {
-                    if self.scanGeneration == gen {
-                        self.lastMesh = mesh
+        if currentPhase == .scanning && !isMeshing && mesher.hasDirtyChunks && (now - lastMeshFinishTime >= liveInterval) {
+            let dirtyBatch = mesher.popDirtyChunkSnapshots(maxCount: 6)
+            if !dirtyBatch.isEmpty {
+                isMeshing = true
+                let gen = scanGeneration
+                meshQueue.async {
+                    var built: [(id: Int, geo: SCNGeometry?, triCount: Int)] = []
+                    built.reserveCapacity(dirtyBatch.count)
+                    for item in dirtyBatch {
+                        let mesh = TSDFMesher.extractMesh(from: item.snap, minWeight: 8, smoothPasses: 0, cellMap: &self.meshCellMap)
+                        let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.92)
+                        built.append((item.id, geo, mesh.indices.count / 3))
                     }
-                    self.lastMeshFinishTime = CACurrentMediaTime()
-                    self.isMeshing = false
+                    DispatchQueue.main.async {
+                        guard self.phase == .scanning else { return }
+                        SCNTransaction.begin()
+                        SCNTransaction.animationDuration = 0
+                        self.liveNode.geometry = nil
+                        for entry in built {
+                            if let geo = entry.geo {
+                                let node: SCNNode
+                                if let existing = self.chunkNodes[entry.id] {
+                                    node = existing
+                                } else {
+                                    let n = SCNNode()
+                                    self.chunkContainer.addChildNode(n)
+                                    self.chunkNodes[entry.id] = n
+                                    node = n
+                                }
+                                node.geometry = geo
+                            } else if let existing = self.chunkNodes[entry.id] {
+                                existing.geometry = nil
+                            }
+                        }
+                        SCNTransaction.commit()
+                    }
+                    self.queue.async {
+                        if self.scanGeneration == gen {
+                            for entry in built {
+                                self.liveTriCount += entry.triCount - self.chunkTriCounts[entry.id]
+                                self.chunkTriCounts[entry.id] = entry.triCount
+                            }
+                        }
+                        self.lastMeshFinishTime = CACurrentMediaTime()
+                        self.isMeshing = false
+                    }
                 }
             }
         }
@@ -959,7 +997,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = mesher.extractMesh(minWeight: 10, smoothPasses: 2)
+                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 3)
             }
             guard !lastMesh.indices.isEmpty else {
                 if !silent {
