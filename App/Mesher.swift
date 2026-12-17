@@ -13,10 +13,6 @@ struct TSDFSnapshot {
     let voxelSize: Float
     let origin: SIMD3<Float>
     let sx: Int, sy: Int, sz: Int
-    let qx0: Int, qx1: Int
-    let qy0: Int, qy1: Int
-    let qz0: Int, qz1: Int
-    let isChunk: Bool
     let sdf: [Float]
     let weight: [UInt8]
 }
@@ -33,16 +29,16 @@ final class TSDFMesher {
 
     private var sdf: [Float]
     private var weight: [UInt8]
-    private var stable: [UInt8]
+    private var firstSeenTick: [UInt16]
     private var origin = SIMD3<Float>()
     private var initialized = false
+    private var scanStartTime: CFTimeInterval = 0
+    private var hasStartTime = false
+    private(set) var hasPendingMeshUpdate = false
+    private let lockDurationTicks: UInt16 = 30 // 3.0 giây ở 0.1s/tick
+    private let lockedSentinel: UInt16 = 65535
     private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
-
-    private var dirtyChunks = [Bool](repeating: false, count: totalChunks)
-    private var dirtyCount = 0
-    private var chunkCursor = 0
-    var hasDirtyChunks: Bool { dirtyCount > 0 }
 
     private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.90)
     private static let finalMaterial: SCNMaterial = makeMaterial(alpha: 1.0)
@@ -72,7 +68,7 @@ final class TSDFMesher {
         let total = n * n * n
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
-        stable = [UInt8](repeating: 0, count: total)
+        firstSeenTick = [UInt16](repeating: 0, count: total)
     }
 
     func reset() {
@@ -87,22 +83,28 @@ final class TSDFMesher {
                     for x in x0...x1 {
                         sdf[base + x] = 1.0
                         weight[base + x] = 0
-                        stable[base + x] = 0
+                        firstSeenTick[base + x] = 0
                     }
                 }
             }
         }
         origin = SIMD3<Float>()
         initialized = false
+        hasStartTime = false
+        scanStartTime = 0
+        hasPendingMeshUpdate = false
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
-        for i in 0..<Self.totalChunks { dirtyChunks[i] = false }
-        dirtyCount = 0
-        chunkCursor = 0
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4) {
+    func integrate(samples: [Sample], pose: simd_float4x4, now: CFTimeInterval) {
         guard !samples.isEmpty else { return }
+
+        if !hasStartTime {
+            scanStartTime = now
+            hasStartTime = true
+        }
+        let curTick = UInt16(min(65534, max(1, Int((now - scanStartTime) * 10.0) + 1)))
 
         if !initialized {
             var sum = SIMD3<Float>()
@@ -119,7 +121,6 @@ final class TSDFMesher {
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
         let step: Float = 0.0012
-        let cpa = Self.chunksPerAxis
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -141,28 +142,26 @@ final class TSDFMesher {
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
                     let idx = (gz * n + gy) * n + gx
-                    let stCount = stable[idx]
-                    if stCount >= 250 {
+                    let seen = firstSeenTick[idx]
+                    if seen == lockedSentinel {
                         d += step
                         continue
                     }
                     let oldW = Float(weight[idx])
-                    let oldSdf = sdf[idx]
+                    if seen > 0 && oldW >= 36.0 && curTick >= seen && (curTick - seen) >= lockDurationTicks {
+                        firstSeenTick[idx] = lockedSentinel
+                        d += step
+                        continue
+                    }
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let totalW = oldW + wAdd
-                    let newSdf = (oldSdf * oldW + tsdf * wAdd) / totalW
-                    let newW = min(180.0, totalW)
+                    let newSdf = (sdf[idx] * oldW + tsdf * wAdd) / totalW
+                    let newW = min(240.0, totalW)
                     sdf[idx] = newSdf
                     weight[idx] = UInt8(newW)
-
-                    if oldW >= 40.0 {
-                        let diff = abs(tsdf - oldSdf)
-                        if cosTheta > 0.60 && diff < 0.08 {
-                            let nextSt = Int(stCount) + 1
-                            stable[idx] = nextSt >= 18 ? 250 : UInt8(nextSt)
-                        } else if diff > 0.16 {
-                            stable[idx] = stCount > 3 ? (stCount - 3) : 0
-                        }
+                    hasPendingMeshUpdate = true
+                    if seen == 0 && newW >= 12.0 && abs(newSdf) < 0.85 {
+                        firstSeenTick[idx] = curTick
                     }
 
                     if gx < minB.x { minB.x = gx }
@@ -171,34 +170,13 @@ final class TSDFMesher {
                     if gx > maxB.x { maxB.x = gx }
                     if gy > maxB.y { maxB.y = gy }
                     if gz > maxB.z { maxB.z = gz }
-
-                    if (oldW < 12.0 && newW >= 12.0) || abs(newSdf - oldSdf) > 0.02 {
-                        let cx0 = max(0, (gx - 3) >> 5), cx1 = min(cpa - 1, (gx + 4) >> 5)
-                        let cy0 = max(0, (gy - 3) >> 5), cy1 = min(cpa - 1, (gy + 4) >> 5)
-                        let cz0 = max(0, (gz - 3) >> 5), cz1 = min(cpa - 1, (gz + 4) >> 5)
-                        for cz in cz0...cz1 {
-                            let czBase = cz * cpa
-                            for cy in cy0...cy1 {
-                                let cBase = (czBase + cy) * cpa
-                                for cx in cx0...cx1 {
-                                    let cid = cBase + cx
-                                    if !dirtyChunks[cid] {
-                                        dirtyChunks[cid] = true
-                                        dirtyCount += 1
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
                 d += step
             }
         }
     }
 
-    private func copySubVolume(x0: Int, x1: Int, y0: Int, y1: Int, z0: Int, z1: Int,
-                               qx0: Int, qx1: Int, qy0: Int, qy1: Int, qz0: Int, qz1: Int,
-                               isChunk: Bool) -> TSDFSnapshot? {
+    private func copySubVolume(x0: Int, x1: Int, y0: Int, y1: Int, z0: Int, z1: Int) -> TSDFSnapshot? {
         let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
         guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
         let count = sx * sy * sz
@@ -232,63 +210,20 @@ final class TSDFMesher {
             voxelSize: voxelSize,
             origin: origin + SIMD3<Float>(Float(x0), Float(y0), Float(z0)) * voxelSize,
             sx: sx, sy: sy, sz: sz,
-            qx0: qx0, qx1: qx1,
-            qy0: qy0, qy1: qy1,
-            qz0: qz0, qz1: qz1,
-            isChunk: isChunk,
             sdf: subSdf,
             weight: subWeight
         )
-    }
-
-    func popDirtyChunkSnapshots(maxCount: Int = 10) -> [(id: Int, snap: TSDFSnapshot)] {
-        guard initialized, dirtyCount > 0 else { return [] }
-        var result: [(id: Int, snap: TSDFSnapshot)] = []
-        result.reserveCapacity(maxCount)
-        let cpa = Self.chunksPerAxis
-        let cs = Self.chunkSize
-
-        for _ in 0..<Self.totalChunks {
-            let cid = chunkCursor
-            chunkCursor = (chunkCursor + 1) % Self.totalChunks
-            guard dirtyChunks[cid] else { continue }
-            dirtyChunks[cid] = false
-            dirtyCount -= 1
-
-            let cx = cid % cpa
-            let cy = (cid / cpa) % cpa
-            let cz = cid / (cpa * cpa)
-
-            let x0 = max(0, cx * cs - 4), x1 = min(n, (cx + 1) * cs + 3)
-            let y0 = max(0, cy * cs - 4), y1 = min(n, (cy + 1) * cs + 3)
-            let z0 = max(0, cz * cs - 4), z1 = min(n, (cz + 1) * cs + 3)
-            let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
-            let qx0 = max(1, cx * cs - x0), qx1 = min(sx - 1, (cx + 1) * cs - x0)
-            let qy0 = max(1, cy * cs - y0), qy1 = min(sy - 1, (cy + 1) * cs - y0)
-            let qz0 = max(1, cz * cs - z0), qz1 = min(sz - 1, (cz + 1) * cs - z0)
-
-            if qx0 < qx1, qy0 < qy1, qz0 < qz1,
-               let snap = copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
-                                        qx0: qx0, qx1: qx1, qy0: qy0, qy1: qy1, qz0: qz0, qz1: qz1,
-                                        isChunk: true) {
-                result.append((cid, snap))
-                if result.count >= maxCount { break }
-            }
-        }
-        return result
     }
 
     func makeSnapshot() -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
             return nil
         }
+        hasPendingMeshUpdate = false
         let x0 = max(0, minB.x - 1), x1 = min(n, maxB.x + 2)
         let y0 = max(0, minB.y - 1), y1 = min(n, maxB.y + 2)
         let z0 = max(0, minB.z - 1), z1 = min(n, maxB.z + 2)
-        let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
-        return copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
-                             qx0: 1, qx1: sx - 1, qy0: 1, qy1: sy - 1, qz0: 1, qz1: sz - 1,
-                             isChunk: false)
+        return copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1)
     }
 
     func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 2) -> MeshData {
@@ -323,10 +258,7 @@ final class TSDFMesher {
             }
         }
 
-        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
-        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
-        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
-        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
+        guard sx >= 3, sy >= 3, sz >= 3 else { return MeshData() }
 
         var cornerSdf = [Float](repeating: 0, count: 8)
         for z in 1..<(sz - 1) {
@@ -378,45 +310,25 @@ final class TSDFMesher {
 
         if vertices.isEmpty { return MeshData() }
 
-        var allIndices: [Int32] = []
-        allIndices.reserveCapacity(vertices.count * 6)
-        var ownedIndices: [Int32] = []
-        if snap.isChunk { ownedIndices.reserveCapacity(vertices.count * 4) }
+        var indices: [Int32] = []
+        indices.reserveCapacity(vertices.count * 6)
 
         @inline(__always)
-        func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool, owned: Bool) {
+        func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool) {
             guard a >= 0, b >= 0, c >= 0, d >= 0 else { return }
             if flipOrder {
-                allIndices.append(a); allIndices.append(c); allIndices.append(b)
-                allIndices.append(a); allIndices.append(d); allIndices.append(c)
-                if owned {
-                    ownedIndices.append(a); ownedIndices.append(c); ownedIndices.append(b)
-                    ownedIndices.append(a); ownedIndices.append(d); ownedIndices.append(c)
-                }
+                indices.append(a); indices.append(c); indices.append(b)
+                indices.append(a); indices.append(d); indices.append(c)
             } else {
-                allIndices.append(a); allIndices.append(b); allIndices.append(c)
-                allIndices.append(a); allIndices.append(c); allIndices.append(d)
-                if owned {
-                    ownedIndices.append(a); ownedIndices.append(b); ownedIndices.append(c)
-                    ownedIndices.append(a); ownedIndices.append(c); ownedIndices.append(d)
-                }
+                indices.append(a); indices.append(b); indices.append(c)
+                indices.append(a); indices.append(c); indices.append(d)
             }
         }
 
-        let zStart = snap.isChunk ? 1 : qz0
-        let zEnd = snap.isChunk ? (sz - 1) : qz1
-        let yStart = snap.isChunk ? 1 : qy0
-        let yEnd = snap.isChunk ? (sy - 1) : qy1
-        let xStart = snap.isChunk ? 1 : qx0
-        let xEnd = snap.isChunk ? (sx - 1) : qx1
-
-        for z in zStart..<zEnd {
-            let inZ = !snap.isChunk || (z >= qz0 && z < qz1)
-            for y in yStart..<yEnd {
-                let inYZ = inZ && (!snap.isChunk || (y >= qy0 && y < qy1))
+        for z in 1..<(sz - 1) {
+            for y in 1..<(sy - 1) {
                 let rowBase = (z * sy + y) * sx
-                for x in xStart..<xEnd {
-                    let owned = snap.isChunk && inYZ && (x >= qx0 && x < qx1)
+                for x in 1..<(sx - 1) {
                     let idx = rowBase + x
                     let s0 = snap.sdf[idx]
 
@@ -428,8 +340,7 @@ final class TSDFMesher {
                             cellMap[((z - 1) * sy + y) * sx + x],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[(z * sy + (y - 1)) * sx + x],
-                            flipOrder: s0 >= 0,
-                            owned: owned
+                            flipOrder: s0 >= 0
                         )
                     }
 
@@ -441,8 +352,7 @@ final class TSDFMesher {
                             cellMap[(z * sy + y) * sx + (x - 1)],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[((z - 1) * sy + y) * sx + x],
-                            flipOrder: s0 >= 0,
-                            owned: owned
+                            flipOrder: s0 >= 0
                         )
                     }
 
@@ -454,25 +364,20 @@ final class TSDFMesher {
                             cellMap[(z * sy + (y - 1)) * sx + x],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[(z * sy + y) * sx + (x - 1)],
-                            flipOrder: s0 >= 0,
-                            owned: owned
+                            flipOrder: s0 >= 0
                         )
                     }
                 }
             }
         }
 
-        if allIndices.isEmpty { return MeshData() }
-        if snap.isChunk && ownedIndices.isEmpty { return MeshData() }
+        if indices.isEmpty { return MeshData() }
 
-        var mesh = MeshData(vertices: vertices, normals: normals, indices: allIndices)
+        var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
         if smoothPasses > 0 {
             smooth(&mesh, passes: smoothPasses)
         } else {
             recomputeNormals(&mesh)
-        }
-        if snap.isChunk {
-            mesh.indices = ownedIndices
         }
         return mesh
     }

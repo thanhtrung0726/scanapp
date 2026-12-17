@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-15-intel
@@ -23,3 +25,14 @@ jobs:
         with:
           name: Scan3D-ipa
           path: Scan3D.ipa
+      - name: Publish latest IPA release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest Scan3D.ipa --clobber
+            gh release edit latest --notes "Commit: $GITHUB_SHA"
+          else
+            gh release create latest Scan3D.ipa --title "Latest Scan3D IPA" --notes "Commit: $GITHUB_SHA"
+          fi
