@@ -40,6 +40,12 @@ struct ContentView: View {
                 } else {
                     CameraPreviewView(session: s.session) { s.volumePressed() }
                         .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                    if s.phase == .scanning, let liveImg = s.liveOverlayImage {
+                        Image(uiImage: liveImg)
+                            .resizable()
+                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                            .allowsHitTesting(false)
+                    }
                     AROverlayView(scene: s.scene, pointOfView: s.arEye)
                         .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 }
@@ -295,6 +301,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     @Published var markerMode: ScanMarkerMode = .noMarker
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
+    @Published var liveOverlayImage: UIImage?
 
     var isCurrentModeReady: Bool { objectMode == .staticModel && markerMode == .noMarker }
 
@@ -312,7 +319,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let relocQueue = DispatchQueue(label: "reloc", qos: .utility)
     private let motion = CMMotionManager()
 
-    private let mesher = TSDFMesher()
+    private let gpuMesher = MetalTSDFEngine()
+    private let fallbackMesher = TSDFMesher()
     private let relocalizer = MarkerRelocalizer()
     private var lastMesh = MeshData()
     private var meshCellMap: [Int32] = []
@@ -472,7 +480,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentDepthLimit = chosenDepth
             self.currentPhase = .scanning
             self.resetTrackingBuffers()
-            self.mesher.reset()
+            self.gpuMesher?.reset()
+            self.fallbackMesher.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
@@ -491,6 +500,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.liveOverlayImage = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.status = "Đang khởi tạo quét..."
             }
@@ -504,11 +514,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         queue.async {
             self.currentPhase = .finished
-            let snap = self.mesher.makeSnapshot()
+            let snap = self.gpuMesher?.makeFinalSnapshot() ?? self.fallbackMesher.makeSnapshot()
             let gen = self.scanGeneration
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.liveOverlayImage = nil
                 self.status = "Đang hoàn thiện mesh..."
             }
 
@@ -552,7 +563,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.scanGeneration += 1
             self.currentPhase = .idle
             self.resetTrackingBuffers()
-            self.mesher.reset()
+            self.gpuMesher?.reset()
+            self.fallbackMesher.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
@@ -570,6 +582,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.liveOverlayImage = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.inspectEye.position = SCNVector3(0, 0, 0.35)
                 self.status = "Sẵn sàng quét"
@@ -641,6 +654,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
         rayLUTW = w
         rayLUTH = h
+        gpuMesher?.uploadRayLUT(x: rayLUTX, y: rayLUTY, w: w, h: h)
     }
 
     func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
@@ -675,69 +689,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             return SIMD3(rayLUTX[idx] * z, rayLUTY[idx] * z, z)
         }
 
-        let hw = w / 2, hh = h / 2
-        if filtW != hw || filtH != hh || filtDepth.count != hw * hh {
-            filtDepth = [Float](repeating: 0, count: hw * hh)
-            filtW = hw
-            filtH = hh
-        }
-        if hw > 2 && hh > 2 {
-            for hx in 0..<hw {
-                filtDepth[hx] = 0
-                filtDepth[(hh - 1) * hw + hx] = 0
-            }
-            for hy in 0..<hh {
-                filtDepth[hy * hw] = 0
-                filtDepth[hy * hw + (hw - 1)] = 0
-            }
-            for hy in 1..<(hh - 1) {
-                let y = hy * 2
-                let fRow = hy * hw
-                for hx in 1..<(hw - 1) {
-                    let x = hx * 2
-                    let zc = depthAt(x, y)
-                    guard zc > lo, zc < hi else {
-                        filtDepth[fRow + hx] = 0
-                        continue
-                    }
-                    var sumZ: Float = 0
-                    var sumW: Float = 0
-                    for dy in -1...1 {
-                        let wy: Float = (dy == 0) ? 2.0 : 1.0
-                        let yy = y + dy
-                        for dx in -1...1 {
-                            let wx: Float = (dx == 0) ? 2.0 : 1.0
-                            let zn = depthAt(x + dx, yy)
-                            guard zn > lo, zn < hi else { continue }
-                            let dz = zn - zc
-                            if abs(dz) < 0.003 {
-                                let wgt = wx * wy / (1.0 + dz * dz * 250000.0)
-                                sumZ += zn * wgt
-                                sumW += wgt
-                            }
-                        }
-                    }
-                    filtDepth[fRow + hx] = sumW > 0 ? (sumZ / sumW) : zc
-                }
-            }
-        }
-
         var samples: [Sample] = []
         samples.reserveCapacity(20000)
-        if hw > 2 && hh > 2 {
-            for hy in 1..<(hh - 1) {
-                let y = hy * 2
-                let fRow = hy * hw
-                for hx in 1..<(hw - 1) {
-                    let x = hx * 2
-                    let z = filtDepth[fRow + hx]
+
+        if let gpu = gpuMesher,
+           let filtPtr = gpu.filterDepth(base: base, w: w, h: h, bytesPerRow: row, lo: lo, hi: hi) {
+            for y in stride(from: 2, to: h - 2, by: 2) {
+                let fRow = y * w
+                for x in stride(from: 2, to: w - 2, by: 2) {
+                    let z = filtPtr[fRow + x]
                     guard z > lo, z < hi else { continue }
                     let p = point(x, y, z)
                     guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
-                    let a = filtDepth[fRow + hx - 1]
-                    let b = filtDepth[fRow + hx + 1]
-                    let c = filtDepth[fRow - hw + hx]
-                    let d = filtDepth[fRow + hw + hx]
+                    let a = filtPtr[fRow + x - 2]
+                    let b = filtPtr[fRow + x + 2]
+                    let c = filtPtr[(y - 2) * w + x]
+                    let d = filtPtr[(y + 2) * w + x]
                     guard a > lo, b > lo, c > lo, d > lo,
                           abs(a - z) < 0.005, abs(b - z) < 0.005,
                           abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
@@ -745,6 +712,75 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                                       point(x, y + 2, d) - point(x, y - 2, c)))
                     if simd_dot(n, p) > 0 { n = -n }
                     if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+                }
+            }
+        } else {
+            let hw = w / 2, hh = h / 2
+            if filtW != hw || filtH != hh || filtDepth.count != hw * hh {
+                filtDepth = [Float](repeating: 0, count: hw * hh)
+                filtW = hw
+                filtH = hh
+            }
+            if hw > 2 && hh > 2 {
+                for hx in 0..<hw {
+                    filtDepth[hx] = 0
+                    filtDepth[(hh - 1) * hw + hx] = 0
+                }
+                for hy in 0..<hh {
+                    filtDepth[hy * hw] = 0
+                    filtDepth[hy * hw + (hw - 1)] = 0
+                }
+                for hy in 1..<(hh - 1) {
+                    let y = hy * 2
+                    let fRow = hy * hw
+                    for hx in 1..<(hw - 1) {
+                        let x = hx * 2
+                        let zc = depthAt(x, y)
+                        guard zc > lo, zc < hi else {
+                            filtDepth[fRow + hx] = 0
+                            continue
+                        }
+                        var sumZ: Float = 0
+                        var sumW: Float = 0
+                        for dy in -1...1 {
+                            let wy: Float = (dy == 0) ? 2.0 : 1.0
+                            let yy = y + dy
+                            for dx in -1...1 {
+                                let wx: Float = (dx == 0) ? 2.0 : 1.0
+                                let zn = depthAt(x + dx, yy)
+                                guard zn > lo, zn < hi else { continue }
+                                let dz = zn - zc
+                                if abs(dz) < 0.003 {
+                                    let wgt = wx * wy / (1.0 + dz * dz * 250000.0)
+                                    sumZ += zn * wgt
+                                    sumW += wgt
+                                }
+                            }
+                        }
+                        filtDepth[fRow + hx] = sumW > 0 ? (sumZ / sumW) : zc
+                    }
+                }
+                for hy in 1..<(hh - 1) {
+                    let y = hy * 2
+                    let fRow = hy * hw
+                    for hx in 1..<(hw - 1) {
+                        let x = hx * 2
+                        let z = filtDepth[fRow + hx]
+                        guard z > lo, z < hi else { continue }
+                        let p = point(x, y, z)
+                        guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
+                        let a = filtDepth[fRow + hx - 1]
+                        let b = filtDepth[fRow + hx + 1]
+                        let c = filtDepth[fRow - hw + hx]
+                        let d = filtDepth[fRow + hw + hx]
+                        guard a > lo, b > lo, c > lo, d > lo,
+                              abs(a - z) < 0.005, abs(b - z) < 0.005,
+                              abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                        var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
+                                                          point(x, y + 2, d) - point(x, y - 2, c)))
+                        if simd_dot(n, p) > 0 { n = -n }
+                        if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+                    }
                 }
             }
         }
@@ -765,12 +801,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             if icpCloud.isEmpty {
                 goodFrameCount = 1
                 fuse(samples, updateModel: true)
-                mesher.integrate(samples: samples, pose: pose)
+                if let gpu = gpuMesher {
+                    gpu.integrate(samples: samples, pose: pose, w: w, h: h, cal: cal, lo: lo, hi: hi)
+                } else {
+                    fallbackMesher.integrate(samples: samples, pose: pose)
+                }
                 lastQuat = qNow
                 if !isRelocBusy {
                     scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                 }
-                message = "Đang quét: \(model.count) điểm" + thermalNote
+                message = "Đang quét GPU: \(model.count) điểm" + thermalNote
             } else {
                 let pred = predictedPose(qNow: qNow)
                 let rotDiff = simd_length(SIMD3(
@@ -789,12 +829,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     if res.rms < 0.0025 { fuse(samples, updateModel: frame % 3 == 0) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
-                        mesher.integrate(samples: samples, pose: pose)
+                        if let gpu = gpuMesher {
+                            gpu.integrate(samples: samples, pose: pose, w: w, h: h, cal: cal, lo: lo, hi: hi)
+                        } else {
+                            fallbackMesher.integrate(samples: samples, pose: pose)
+                        }
                         if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 180 {
                             scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
                     }
-                    message = "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc" + thermalNote
+                    message = (gpuMesher != nil
+                        ? "Đang quét GPU: \(model.count) điểm • \(lockedMarkerCount) mốc"
+                        : "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc") + thermalNote
                 } else {
                     lostFrames += 1
                     var recovered = false
@@ -807,7 +853,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                             lostFrames = 0
                             pendingRelocCandidates.removeAll(keepingCapacity: true)
                             recovered = true
-                            message = "Đã tự bám lại! \(liveTriCount) mặt • \(lockedMarkerCount) mốc" + thermalNote
+                            message = "Đã tự bám lại! \(model.count) điểm • \(lockedMarkerCount) mốc" + thermalNote
                         }
                     } else if !pendingRelocCandidates.isEmpty {
                         let cands = pendingRelocCandidates
@@ -855,29 +901,39 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        if currentPhase == .scanning && !isMeshing && mesher.hasPendingMeshUpdate && (now - lastMeshFinishTime >= liveInterval),
-           let snap = mesher.makeSnapshot() {
-            isMeshing = true
-            let gen = scanGeneration
-            meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1, cellMap: &self.meshCellMap)
-                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
-                let triCount = mesh.indices.count / 3
-                DispatchQueue.main.async {
-                    guard self.phase == .scanning else { return }
-                    SCNTransaction.begin()
-                    SCNTransaction.animationDuration = 0
-                    self.liveNode.geometry = nil
-                    if let geo { self.modelNode.geometry = geo }
-                    SCNTransaction.commit()
-                }
-                self.queue.async {
-                    if self.scanGeneration == gen {
-                        self.lastMesh = mesh
-                        self.liveTriCount = triCount
+        var gpuLiveImg: UIImage?
+        if currentPhase == .scanning {
+            if let gpu = gpuMesher {
+                gpuLiveImg = gpu.renderLiveWaxImage(
+                    camPose: pose,
+                    fx: fx, fy: fy, cx: cx, cy: cy,
+                    w: w, h: h,
+                    minDepth: 0.08, maxDepth: hi + 0.08
+                )
+            } else if !isMeshing && fallbackMesher.hasPendingMeshUpdate && (now - lastMeshFinishTime >= liveInterval),
+                      let snap = fallbackMesher.makeSnapshot() {
+                isMeshing = true
+                let gen = scanGeneration
+                meshQueue.async {
+                    let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1, cellMap: &self.meshCellMap)
+                    let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
+                    let triCount = mesh.indices.count / 3
+                    DispatchQueue.main.async {
+                        guard self.phase == .scanning else { return }
+                        SCNTransaction.begin()
+                        SCNTransaction.animationDuration = 0
+                        self.liveNode.geometry = nil
+                        if let geo { self.modelNode.geometry = geo }
+                        SCNTransaction.commit()
                     }
-                    self.lastMeshFinishTime = CACurrentMediaTime()
-                    self.isMeshing = false
+                    self.queue.async {
+                        if self.scanGeneration == gen {
+                            self.lastMesh = mesh
+                            self.liveTriCount = triCount
+                        }
+                        self.lastMeshFinishTime = CACurrentMediaTime()
+                        self.isMeshing = false
+                    }
                 }
             }
         }
@@ -886,6 +942,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         DispatchQueue.main.async {
             self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
+            if self.phase == .scanning, let gpuLiveImg {
+                self.liveNode.geometry = nil
+                self.liveOverlayImage = gpuLiveImg
+            }
             if updateLive {
                 self.liveNode.geometry = liveGeo
                 if self.status != message { self.status = message }
@@ -968,9 +1028,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         func projectRef(using camPose: simd_float4x4) {
             if !wideCapture {
-                let hits = mesher.raycast(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
-                                          gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
-                                          outRef: &ref)
+                let hits: Int
+                if let gpu = gpuMesher {
+                    hits = gpu.raycastForICP(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
+                                             gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
+                                             outRef: &ref)
+                } else {
+                    hits = fallbackMesher.raycast(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
+                                                  gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
+                                                  outRef: &ref)
+                }
                 if hits >= 150 { return }
             }
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
@@ -1129,7 +1196,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = TSDFMesher.removeSmallIslands(mesher.extractMesh(minWeight: 12, smoothPasses: 2))
+                let snap = gpuMesher?.makeFinalSnapshot() ?? fallbackMesher.makeSnapshot()
+                if let snap {
+                    lastMesh = TSDFMesher.removeSmallIslands(TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 2))
+                }
             }
             guard !lastMesh.indices.isEmpty else {
                 if !silent {
