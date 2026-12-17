@@ -630,6 +630,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let gen = self.scanGeneration
             self.currentPhase = .scanningFine
             self.isMeshing = false
+            self.mesher.commitFineLayerForResume()
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             self.lostFrames = 0

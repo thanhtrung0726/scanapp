@@ -251,6 +251,7 @@ final class TSDFMesher {
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
         let step: Float = isFineMode ? (0.78 * voxelSize) : 0.0012
+        let lockWeight: UInt8 = 160
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -274,17 +275,27 @@ final class TSDFMesher {
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
                     if isFineMode {
+                        // Khóa cứng bề mặt đã hội tụ ở Lần 2 để không bị nhòe khi quét sang góc khác
+                        if fineWeight[idx] >= lockWeight {
+                            d += step
+                            continue
+                        }
                         let oldFW = Float(fineWeight[idx])
                         let totalFW = oldFW + wAdd
                         let oldFSdf = Float(fineSdf[idx]) * Self.invFineScale
                         let mergedF = max(-1.0, min(1.0, (oldFSdf * oldFW + tsdf * wAdd) / totalFW))
                         fineSdf[idx] = Int16(mergedF * Self.fineScale)
-                        fineWeight[idx] = UInt8(min(240.0, totalFW))
+                        fineWeight[idx] = UInt8(min(Float(lockWeight), totalFW))
                     } else {
+                        // Khóa cứng voxel đã hội tụ ở Lần 1 (~0.5s trực diện): nhắm mắt hay xoay góc sau không làm biến dạng mặt đã quét
+                        if weight[idx] >= lockWeight {
+                            d += step
+                            continue
+                        }
                         let oldW = Float(weight[idx])
                         let totalW = oldW + wAdd
                         sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                        weight[idx] = UInt8(min(240.0, totalW))
+                        weight[idx] = UInt8(min(Float(lockWeight), totalW))
                     }
 
                     if gx < minB.x { minB.x = gx }
@@ -295,6 +306,54 @@ final class TSDFMesher {
                     if gz > maxB.z { maxB.z = gz }
                 }
                 d += step
+            }
+        }
+    }
+
+    @inline(__always)
+    private func mergedFineVoxel(at sIdx: Int) -> (Float, UInt8) {
+        let cw = weight[sIdx]
+        let cs = sdf[sIdx]
+        let fw = fineWeight[sIdx]
+        guard fw >= 20 else { return (cs, cw) }
+
+        let fs = Float(fineSdf[sIdx]) * Self.invFineScale
+        guard cw > 0 else { return (fs, fw) }
+
+        let diff = abs(fs - cs) * truncFront
+        let outSdf: Float
+        if diff >= 0.0005 {
+            // Lệch >= 0.5 mm: sửa đè trực tiếp bằng dữ liệu Lần 2
+            outSdf = fs
+        } else if diff >= 0.00025 {
+            let t = (diff - 0.00025) / 0.00025
+            outSdf = cs * (1.0 - t) + fs * t
+        } else {
+            outSdf = (cs * Float(cw) + fs * Float(fw)) / Float(Int(cw) + Int(fw))
+        }
+        return (outSdf, max(cw, fw))
+    }
+
+    // Dồn lớp mịn đã quét xong vào nền và mở khóa lớp Lần 2 mới khi người dùng bấm "Quét Bồi Mịn"
+    func commitFineLayerForResume() {
+        guard isFineMode, initialized, minB.x <= maxB.x, minB.y <= maxB.y, minB.z <= maxB.z else { return }
+        let x0 = max(0, minB.x), x1 = min(n - 1, maxB.x)
+        let y0 = max(0, minB.y), y1 = min(n - 1, maxB.y)
+        let z0 = max(0, minB.z), z1 = min(n - 1, maxB.z)
+        for z in z0...z1 {
+            let zBase = z * n
+            for y in y0...y1 {
+                let base = (zBase + y) * n
+                for x in x0...x1 {
+                    let i = base + x
+                    let (mSdf, mWeight) = mergedFineVoxel(at: i)
+                    if mWeight > 0 {
+                        sdf[i] = mSdf
+                        weight[i] = max(weight[i], min(mWeight, 18))
+                    }
+                    fineSdf[i] = 32767
+                    fineWeight[i] = 0
+                }
             }
         }
     }
@@ -327,33 +386,9 @@ final class TSDFMesher {
                     }
                 } else {
                     for dx in 0..<sx {
-                        let sIdx = sBase + dx
-                        let dIdx = dBase + dx
-                        let cw = weight[sIdx]
-                        let cs = sdf[sIdx]
-                        let fw = fineWeight[sIdx]
-                        if fw >= 20 {
-                            let fs = Float(fineSdf[sIdx]) * Self.invFineScale
-                            if cw == 0 {
-                                subSdf[dIdx] = fs
-                                subWeight[dIdx] = fw
-                            } else {
-                                let diff = abs(fs - cs) * truncFront
-                                if diff >= 0.0005 {
-                                    // Lệch >= 0.5 mm: sửa đè trực tiếp bằng dữ liệu Lần 2
-                                    subSdf[dIdx] = fs
-                                } else if diff >= 0.00025 {
-                                    let t = (diff - 0.00025) / 0.00025
-                                    subSdf[dIdx] = cs * (1.0 - t) + fs * t
-                                } else {
-                                    subSdf[dIdx] = (cs * Float(cw) + fs * Float(fw)) / Float(Int(cw) + Int(fw))
-                                }
-                                subWeight[dIdx] = max(cw, fw)
-                            }
-                        } else {
-                            subSdf[dIdx] = cs
-                            subWeight[dIdx] = cw
-                        }
+                        let (mSdf, mWeight) = mergedFineVoxel(at: sBase + dx)
+                        subSdf[dBase + dx] = mSdf
+                        subWeight[dBase + dx] = mWeight
                     }
                 }
             }
