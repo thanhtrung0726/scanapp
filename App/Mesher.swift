@@ -17,6 +17,15 @@ struct TSDFSnapshot {
     let weight: [UInt8]
 }
 
+struct SparseTSDFSnapshot {
+    let voxelSize: Float
+    let blockCount: Int
+    let hashTable: [SIMD4<Int32>]
+    let blockCoords: [SIMD4<Int32>]
+    let sdfPool: [Int16]
+    let weightPool: [UInt8]
+}
+
 final class TSDFMesher {
     let n = 192
     let voxelSize: Float = 0.0015 // 1.5 mm -> 28.8 cm cube
@@ -528,6 +537,205 @@ final class TSDFMesher {
 
         if indices.isEmpty { return MeshData() }
 
+        var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
+        if smoothPasses > 0 {
+            smooth(&mesh, passes: smoothPasses)
+        } else {
+            recomputeNormals(&mesh)
+        }
+        return mesh
+    }
+
+    static func extractSparseMesh(from snap: SparseTSDFSnapshot,
+                                  minWeight: UInt8 = 12,
+                                  smoothPasses: Int = 2) -> MeshData {
+        let blockCount = snap.blockCount
+        guard blockCount > 0, snap.hashTable.count == 65536 else { return MeshData() }
+
+        let voxelCount = blockCount * 512
+        var cellMap = [Int32](repeating: -1, count: voxelCount)
+        var vertices: [SIMD3<Float>] = []
+        vertices.reserveCapacity(max(8192, blockCount * 24))
+        var normals: [SIMD3<Float>] = []
+        normals.reserveCapacity(max(8192, blockCount * 24))
+        var indices: [Int32] = []
+
+        let invInt16: Float = 1.0 / 32767.0
+        var cornerSdf = [Float](repeating: 0, count: 8)
+
+        snap.hashTable.withUnsafeBufferPointer { hBuf in
+            snap.blockCoords.withUnsafeBufferPointer { cBuf in
+                snap.sdfPool.withUnsafeBufferPointer { sBuf in
+                    snap.weightPool.withUnsafeBufferPointer { wBuf in
+                        cellMap.withUnsafeMutableBufferPointer { cmBuf in
+                            guard let hPtr = hBuf.baseAddress,
+                                  let cPtr = cBuf.baseAddress,
+                                  let sPtr = sBuf.baseAddress,
+                                  let wPtr = wBuf.baseAddress,
+                                  let cmPtr = cmBuf.baseAddress else { return }
+
+                            @inline(__always)
+                            func lookupBlock(_ bx: Int32, _ by: Int32, _ bz: Int32) -> Int {
+                                var slot = Int(((UInt32(bitPattern: bx) &* 73856093)
+                                    ^ (UInt32(bitPattern: by) &* 19349663)
+                                    ^ (UInt32(bitPattern: bz) &* 83492791)) & 65535)
+                                for _ in 0..<64 {
+                                    let entry = hPtr[slot]
+                                    if entry.w < 0 { return -1 }
+                                    if entry.x == bx && entry.y == by && entry.z == bz {
+                                        return Int(entry.w)
+                                    }
+                                    slot = (slot + 1) & 65535
+                                }
+                                return -1
+                            }
+
+                            @inline(__always)
+                            func voxelIndex(_ gx: Int32, _ gy: Int32, _ gz: Int32) -> Int {
+                                let ptr = lookupBlock(gx >> 3, gy >> 3, gz >> 3)
+                                if ptr < 0 { return -1 }
+                                let lx = Int(gx & 7)
+                                let ly = Int(gy & 7)
+                                let lz = Int(gz & 7)
+                                return ptr * 512 + ((lz << 6) | (ly << 3) | lx)
+                            }
+
+                            @inline(__always)
+                            func cellAt(_ gx: Int32, _ gy: Int32, _ gz: Int32) -> Int32 {
+                                let vi = voxelIndex(gx, gy, gz)
+                                return vi >= 0 ? cmPtr[vi] : -1
+                            }
+
+                            // Pass 1: Sinh đỉnh Surface Nets trong tất cả các ô có giao bề mặt
+                            for b in 0..<blockCount {
+                                let bc = cPtr[b]
+                                let bx8 = bc.x * 8
+                                let by8 = bc.y * 8
+                                let bz8 = bc.z * 8
+                                let bBase = b * 512
+
+                                for lz in 0..<8 {
+                                    let gz = bz8 + Int32(lz)
+                                    for ly in 0..<8 {
+                                        let gy = by8 + Int32(ly)
+                                        for lx in 0..<8 {
+                                            let gx = bx8 + Int32(lx)
+                                            let localIdx = (lz << 6) | (ly << 3) | lx
+                                            let insideBlock = (lx < 7 && ly < 7 && lz < 7)
+
+                                            var valid = true
+                                            var negCount = 0
+                                            for c in 0..<8 {
+                                                let o = cornerOffsets[c]
+                                                let ci: Int
+                                                if insideBlock {
+                                                    ci = bBase + (((lz + o.z) << 6) | ((ly + o.y) << 3) | (lx + o.x))
+                                                } else {
+                                                    ci = voxelIndex(gx + Int32(o.x), gy + Int32(o.y), gz + Int32(o.z))
+                                                    if ci < 0 { valid = false; break }
+                                                }
+                                                if wPtr[ci] < minWeight { valid = false; break }
+                                                let val = Float(sPtr[ci]) * invInt16
+                                                cornerSdf[c] = val
+                                                if val < 0 { negCount += 1 }
+                                            }
+                                            if !valid || negCount == 0 || negCount == 8 { continue }
+
+                                            var avg = SIMD3<Float>()
+                                            var hits: Float = 0
+                                            for (eA, eB) in cubeEdges {
+                                                let sa = cornerSdf[eA], sb = cornerSdf[eB]
+                                                if (sa < 0) != (sb < 0) {
+                                                    let t = sa / (sa - sb)
+                                                    let oa = cornerOffsets[eA], ob = cornerOffsets[eB]
+                                                    let pa = SIMD3<Float>(Float(oa.x), Float(oa.y), Float(oa.z))
+                                                    let pb = SIMD3<Float>(Float(ob.x), Float(ob.y), Float(ob.z))
+                                                    avg += pa + (pb - pa) * t
+                                                    hits += 1
+                                                }
+                                            }
+                                            guard hits > 0 else { continue }
+                                            let localPos = avg / hits
+                                            let worldPos = (SIMD3<Float>(Float(gx) + 0.5, Float(gy) + 0.5, Float(gz) + 0.5) + localPos) * snap.voxelSize
+
+                                            cmPtr[bBase + localIdx] = Int32(vertices.count)
+                                            vertices.append(worldPos)
+                                            normals.append(SIMD3<Float>(0, 0, -1))
+                                        }
+                                    }
+                                }
+                            }
+
+                            if vertices.isEmpty { return }
+                            indices.reserveCapacity(vertices.count * 6)
+
+                            @inline(__always)
+                            func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool) {
+                                guard a >= 0, b >= 0, c >= 0, d >= 0 else { return }
+                                if flipOrder {
+                                    indices.append(a); indices.append(c); indices.append(b)
+                                    indices.append(a); indices.append(d); indices.append(c)
+                                } else {
+                                    indices.append(a); indices.append(b); indices.append(c)
+                                    indices.append(a); indices.append(c); indices.append(d)
+                                }
+                            }
+
+                            // Pass 2: Nối mặt quad qua các cạnh đổi dấu (+X, +Y, +Z)
+                            for b in 0..<blockCount {
+                                let bc = cPtr[b]
+                                let bx8 = bc.x * 8
+                                let by8 = bc.y * 8
+                                let bz8 = bc.z * 8
+                                let bBase = b * 512
+
+                                for lz in 0..<8 {
+                                    let gz = bz8 + Int32(lz)
+                                    for ly in 0..<8 {
+                                        let gy = by8 + Int32(ly)
+                                        for lx in 0..<8 {
+                                            let idx0 = bBase + ((lz << 6) | (ly << 3) | lx)
+                                            if wPtr[idx0] < minWeight { continue }
+                                            let gx = bx8 + Int32(lx)
+                                            let s0 = sPtr[idx0]
+
+                                            let idxX = (lx < 7) ? (idx0 + 1) : voxelIndex(gx + 1, gy, gz)
+                                            if idxX >= 0 && wPtr[idxX] >= minWeight && ((s0 < 0) != (sPtr[idxX] < 0)) {
+                                                let a = cellAt(gx, gy - 1, gz - 1)
+                                                let b0 = cellAt(gx, gy, gz - 1)
+                                                let c0 = cmPtr[idx0]
+                                                let d = cellAt(gx, gy - 1, gz)
+                                                emitQuad(a, b0, c0, d, flipOrder: s0 >= 0)
+                                            }
+
+                                            let idxY = (ly < 7) ? (idx0 + 8) : voxelIndex(gx, gy + 1, gz)
+                                            if idxY >= 0 && wPtr[idxY] >= minWeight && ((s0 < 0) != (sPtr[idxY] < 0)) {
+                                                let a = cellAt(gx - 1, gy, gz - 1)
+                                                let b0 = cellAt(gx - 1, gy, gz)
+                                                let c0 = cmPtr[idx0]
+                                                let d = cellAt(gx, gy, gz - 1)
+                                                emitQuad(a, b0, c0, d, flipOrder: s0 >= 0)
+                                            }
+
+                                            let idxZ = (lz < 7) ? (idx0 + 64) : voxelIndex(gx, gy, gz + 1)
+                                            if idxZ >= 0 && wPtr[idxZ] >= minWeight && ((s0 < 0) != (sPtr[idxZ] < 0)) {
+                                                let a = cellAt(gx - 1, gy - 1, gz)
+                                                let b0 = cellAt(gx, gy - 1, gz)
+                                                let c0 = cmPtr[idx0]
+                                                let d = cellAt(gx - 1, gy, gz)
+                                                emitQuad(a, b0, c0, d, flipOrder: s0 >= 0)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if indices.isEmpty { return MeshData() }
         var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
         if smoothPasses > 0 {
             smooth(&mesh, passes: smoothPasses)

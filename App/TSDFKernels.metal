@@ -1,6 +1,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+constant uint HASH_MASK = 65535u;
+constant float INV_INT16_MAX = 1.0f / 32767.0f;
+
 struct BilateralParams {
     int width;
     int height;
@@ -12,39 +15,28 @@ struct BilateralParams {
     int roiY1;
 };
 
-struct IntegrateParams {
+struct IntegrateSparseParams {
     float4x4 toCam;
-    float4 originAndVoxel;     // origin.xyz, voxelSize
     float4 intrinsics;         // fxRef, fyRef, cxRef, cyRef
     float4 refAndDistCenter;   // refW, refH, distCenter.x, distCenter.y
     float4 limits;             // lo, hi, truncFront, truncBack
-    float4 scaleAndRadius;     // sx, sy, maxRadius, 0
-    int n;
+    float4 scaleAndRadius;     // sx, sy, maxRadius, voxelSize
     int width;
     int height;
     int lutCount;
-    int minX;
-    int maxX;
-    int minY;
-    int maxY;
-    int minZ;
-    int maxZ;
+    int visibleCount;
     int roiX0;
     int roiX1;
     int roiY0;
     int roiY1;
-    int pad0;
-    int pad1;
 };
 
-struct RaycastParams {
+struct RaycastSparseParams {
     float4x4 camPose;
-    float4 originAndVoxel;     // origin.xyz, voxelSize
-    float4 boxMinAndTrunc;     // boxMin.xyz, truncFront
-    float4 boxMaxAndMinW;      // boxMax.xyz, minDepth
+    float4 boxMinAndVoxel;     // worldBoxMin.xyz, voxelSize
+    float4 boxMaxAndTrunc;     // worldBoxMax.xyz, truncFront
     float4 intrinsics;         // fx, fy, cx, cy
-    float4 depthAndScale;      // maxDepth, stepFine, stepEmpty, 0
-    int n;
+    float4 depthAndStep;       // minDepth, maxDepth, stepFine, stepEmpty
     int outW;
     int outH;
     int useRayLUT;
@@ -52,6 +44,11 @@ struct RaycastParams {
     int lutH;
     int minWeight;
     int stepScale;
+    int pad0;
+    int roiOutX0;
+    int roiOutX1;
+    int roiOutY0;
+    int roiOutY1;
 };
 
 struct GPUSample {
@@ -59,15 +56,80 @@ struct GPUSample {
     float4 nAndPad;            // n.xyz, 0.0
 };
 
-kernel void clearTSDF(
-    device float* sdf [[buffer(0)]],
-    device uchar* weight [[buffer(1)]],
-    constant int& total [[buffer(2)]],
+inline uint hashBlock(int3 b) {
+    uint h = (uint(b.x) * 73856093u) ^ (uint(b.y) * 19349663u) ^ (uint(b.z) * 83492791u);
+    return h & HASH_MASK;
+}
+
+inline int lookupBlock(device const int4* hashTable, int3 b) {
+    uint h = hashBlock(b);
+    for (int probe = 0; probe < 64; ++probe) {
+        int4 entry = hashTable[h];
+        if (entry.w < 0) return -1;
+        if (entry.x == b.x && entry.y == b.y && entry.z == b.z) return entry.w;
+        h = (h + 1u) & HASH_MASK;
+    }
+    return -1;
+}
+
+inline bool sampleSparseVoxel(
+    device const int4* hashTable,
+    device const short* sdfPool,
+    device const uchar* weightPool,
+    int3 g,
+    int minW,
+    thread float& outSdf
+) {
+    int3 b = g >> 3;
+    int ptr = lookupBlock(hashTable, b);
+    if (ptr < 0) return false;
+    int3 l = g & 7;
+    uint idx = uint(ptr) * 512u + uint((l.z << 6) | (l.y << 3) | l.x);
+    if (int(weightPool[idx]) < minW) return false;
+    outSdf = float(sdfPool[idx]) * INV_INT16_MAX;
+    return true;
+}
+
+inline bool sampleSparseTrilinear(
+    device const int4* hashTable,
+    device const short* sdfPool,
+    device const uchar* weightPool,
+    float3 fp,
+    int minW,
+    thread float& outVal
+) {
+    int3 i0 = int3(floor(fp));
+    float3 f = fp - float3(i0);
+
+    float s000, s100, s010, s110, s001, s101, s011, s111;
+    if (!sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 0, 0), minW, s000) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 0, 0), minW, s100) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 1, 0), minW, s010) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 1, 0), minW, s110) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 0, 1), minW, s001) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 0, 1), minW, s101) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 1, 1), minW, s011) ||
+        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 1, 1), minW, s111)) {
+        return false;
+    }
+
+    float c00 = s000 * (1.0f - f.x) + s100 * f.x;
+    float c10 = s010 * (1.0f - f.x) + s110 * f.x;
+    float c01 = s001 * (1.0f - f.x) + s101 * f.x;
+    float c11 = s011 * (1.0f - f.x) + s111 * f.x;
+    float c0 = c00 * (1.0f - f.y) + c10 * f.y;
+    float c1 = c01 * (1.0f - f.y) + c11 * f.y;
+    outVal = c0 * (1.0f - f.z) + c1 * f.z;
+    return true;
+}
+
+kernel void clearHashTable(
+    device int4* hashTable [[buffer(0)]],
+    constant int& count [[buffer(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (int(gid) >= total) return;
-    sdf[gid] = 1.0f;
-    weight[gid] = 0;
+    if (int(gid) >= count) return;
+    hashTable[gid] = int4(0, 0, 0, -1);
 }
 
 kernel void bilateralFilterDepth(
@@ -108,8 +170,8 @@ kernel void bilateralFilterDepth(
             float dz = zn - zc;
             if (fabs(dz) < 0.003f) {
                 float dx = float(xx - x);
-                float ws = exp(-(dx * dx + dy2) * 0.1953125f);        // 2 * sigma_d^2 = 5.12 (sigma_d=1.6)
-                float wr = exp(-(dz * dz) * 154320.98765f);          // 2 * sigma_r^2 = 6.48e-6 (sigma_r=0.0018m)
+                float ws = exp(-(dx * dx + dy2) * 0.1953125f);
+                float wr = exp(-(dz * dz) * 154320.98765f);
                 float wgt = ws * wr;
                 sumZ += zn * wgt;
                 sumW += wgt;
@@ -119,188 +181,145 @@ kernel void bilateralFilterDepth(
     outDepth[idx] = (sumW > 0.0f) ? (sumZ / sumW) : zc;
 }
 
-kernel void integrateTSDF(
-    device float* sdf [[buffer(0)]],
-    device uchar* weight [[buffer(1)]],
-    device const float* filtDepth [[buffer(2)]],
-    device const float* rayLUTX [[buffer(3)]],
-    device const float* rayLUTY [[buffer(4)]],
-    device const float* fwdLut [[buffer(5)]],
-    constant IntegrateParams& p [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]
+kernel void integrateSparseTSDF(
+    device short* sdfPool [[buffer(0)]],
+    device uchar* weightPool [[buffer(1)]],
+    device const int4* blockCoords [[buffer(2)]],
+    device const int* visibleBlocks [[buffer(3)]],
+    device const float* filtDepth [[buffer(4)]],
+    device const float* rayLUTX [[buffer(5)]],
+    device const float* rayLUTY [[buffer(6)]],
+    device const float* fwdLut [[buffer(7)]],
+    constant IntegrateSparseParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
 ) {
-    int gx = p.minX + int(gid.x);
-    int gy = p.minY + int(gid.y);
-    int n = p.n;
-    if (gx < 1 || gx >= n - 1 || gy < 1 || gy >= n - 1 || gx > p.maxX || gy > p.maxY) return;
+    int blockSlot = int(gid >> 9);
+    if (blockSlot >= p.visibleCount) return;
 
-    float3 origin = p.originAndVoxel.xyz;
-    float voxelSize = p.originAndVoxel.w;
+    int blockPtr = visibleBlocks[blockSlot];
+    if (blockPtr < 0) return;
+
+    uint localIdx = gid & 511u;
+    uint voxelIdx = uint(blockPtr) * 512u + localIdx;
+    uchar rawW = weightPool[voxelIdx];
+    if (rawW == 255) return;
+
+    int lx = int(localIdx & 7u);
+    int ly = int((localIdx >> 3) & 7u);
+    int lz = int((localIdx >> 6) & 7u);
+    int3 bCoord = blockCoords[blockPtr].xyz;
+    int3 gCoord = bCoord * 8 + int3(lx, ly, lz);
+
+    float voxelSize = p.scaleAndRadius.w;
+    float3 pWorld = (float3(gCoord) + 0.5f) * voxelSize;
+    float3 pCam = (p.toCam * float4(pWorld, 1.0f)).xyz;
+
+    float lo = p.limits.x;
+    float hi = p.limits.y;
+    if (!(pCam.z > lo && pCam.z < hi)) return;
+
     float fxRef = p.intrinsics.x;
     float fyRef = p.intrinsics.y;
     float cxRef = p.intrinsics.z;
     float cyRef = p.intrinsics.w;
     float2 distCenter = p.refAndDistCenter.zw;
-    float lo = p.limits.x;
-    float hi = p.limits.y;
-    float truncFront = p.limits.z;
-    float truncBack = p.limits.w;
     float sx = p.scaleAndRadius.x;
     float sy = p.scaleAndRadius.y;
     float maxRadius = p.scaleAndRadius.z;
 
-    bool hasFwd = (p.lutCount > 1 && maxRadius > 1e-3f);
-    float countMinus1 = float(p.lutCount - 1);
-    uint un = uint(n);
-    uint strideZ = un * un;
-    uint xyOffset = uint(gy) * un + uint(gx);
-    int z0 = max(1, p.minZ);
-    int z1 = min(n - 2, p.maxZ);
+    float uRect = pCam.x * fxRef / pCam.z + cxRef;
+    float vRect = pCam.y * fyRef / pCam.z + cyRef;
 
-    for (int gz = z0; gz <= z1; ++gz) {
-        uint idx = uint(gz) * strideZ + xyOffset;
-        uchar rawW = weight[idx];
-        if (rawW == 255) continue;
-
-        float3 pWorld = origin + (float3(float(gx), float(gy), float(gz)) + 0.5f) * voxelSize;
-        float3 pCam = (p.toCam * float4(pWorld, 1.0f)).xyz;
-        if (!(pCam.z > lo && pCam.z < hi && fabs(pCam.x) < 0.145f && fabs(pCam.y) < 0.145f)) continue;
-
-        float uRect = pCam.x * fxRef / pCam.z + cxRef;
-        float vRect = pCam.y * fyRef / pCam.z + cyRef;
-
-        float uDistRef = uRect;
-        float vDistRef = vRect;
-        if (hasFwd) {
-            float vx = uRect - distCenter.x;
-            float vy = vRect - distCenter.y;
-            float r = sqrt(vx * vx + vy * vy);
-            float mag = 0.0f;
-            if (r < maxRadius) {
-                float scaled = r * countMinus1 / maxRadius;
-                int li = clamp(int(floor(scaled)), 0, p.lutCount - 2);
-                float frac = scaled - float(li);
-                mag = (1.0f - frac) * fwdLut[li] + frac * fwdLut[li + 1];
-            } else {
-                mag = fwdLut[p.lutCount - 1];
-            }
-            float safeMag = (fabs(mag) < 0.35f) ? mag : 0.0f;
-            uDistRef = distCenter.x + vx * (1.0f + safeMag);
-            vDistRef = distCenter.y + vy * (1.0f + safeMag);
+    float uDistRef = uRect;
+    float vDistRef = vRect;
+    if (p.lutCount > 1 && maxRadius > 1e-3f) {
+        float vx = uRect - distCenter.x;
+        float vy = vRect - distCenter.y;
+        float r = sqrt(vx * vx + vy * vy);
+        float countMinus1 = float(p.lutCount - 1);
+        float mag = 0.0f;
+        if (r < maxRadius) {
+            float scaled = r * countMinus1 / maxRadius;
+            int li = clamp(int(floor(scaled)), 0, p.lutCount - 2);
+            float frac = scaled - float(li);
+            mag = (1.0f - frac) * fwdLut[li] + frac * fwdLut[li + 1];
+        } else {
+            mag = fwdLut[p.lutCount - 1];
         }
-
-        int u = int(floor(uDistRef * sx));
-        int v = int(floor(vDistRef * sy));
-        if (u < p.roiX0 || u > p.roiX1 || v < p.roiY0 || v > p.roiY1) continue;
-
-        int row = v * p.width;
-        float z = filtDepth[row + u];
-        if (!(z > lo && z < hi)) continue;
-
-        float diff = z - pCam.z;
-        if (diff < -truncBack || diff > truncFront) continue;
-
-        float a = filtDepth[row + u - 2];
-        float b = filtDepth[row + u + 2];
-        float c = filtDepth[(v - 2) * p.width + u];
-        float d = filtDepth[(v + 2) * p.width + u];
-        if (!(a > lo && a < hi && b > lo && b < hi && c > lo && c < hi && d > lo && d < hi)) continue;
-        if (fabs(a - z) >= 0.005f || fabs(b - z) >= 0.005f ||
-            fabs(c - z) >= 0.005f || fabs(d - z) >= 0.005f) continue;
-
-        int iCenter = row + u;
-        int iA = row + u - 2;
-        int iB = row + u + 2;
-        int iC = (v - 2) * p.width + u;
-        int iD = (v + 2) * p.width + u;
-
-        float3 pSurf = float3(rayLUTX[iCenter] * z, rayLUTY[iCenter] * z, z);
-        float3 pA = float3(rayLUTX[iA] * a, rayLUTY[iA] * a, a);
-        float3 pB = float3(rayLUTX[iB] * b, rayLUTY[iB] * b, b);
-        float3 pC = float3(rayLUTX[iC] * c, rayLUTY[iC] * c, c);
-        float3 pD = float3(rayLUTX[iD] * d, rayLUTY[iD] * d, d);
-
-        float3 rawN = cross(pB - pA, pD - pC);
-        float nLen = length(rawN);
-        if (nLen <= 1e-6f) continue;
-        float3 nrm = rawN / nLen;
-        if (dot(nrm, pSurf) > 0.0f) nrm = -nrm;
-
-        float cosTheta = max(0.0f, -dot(nrm, normalize(pSurf)));
-        if (cosTheta <= 0.34f) continue;
-
-        float tsdf = clamp(diff / truncFront, -1.0f, 1.0f);
-        float wAdd = max(1.5f, 8.0f * cosTheta * cosTheta);
-        float oldW = float(rawW);
-        float totalW = oldW + wAdd;
-        float newSdf = (sdf[idx] * oldW + tsdf * wAdd) / totalW;
-        sdf[idx] = newSdf;
-        weight[idx] = (totalW >= 250.0f && fabs(newSdf) < 0.70f)
-            ? 255
-            : uchar(min(249.0f, totalW));
-    }
-}
-
-inline bool sampleTrilinear(
-    device const float* sdf,
-    device const uchar* weight,
-    int n,
-    int n2,
-    uint strideZ,
-    float fxv,
-    float fyv,
-    float fzv,
-    int minW,
-    thread float& outVal
-) {
-    int ix = int(floor(fxv));
-    int iy = int(floor(fyv));
-    int iz = int(floor(fzv));
-    if (ix < 1 || ix >= n2 || iy < 1 || iy >= n2 || iz < 1 || iz >= n2) return false;
-
-    float tx = fxv - float(ix);
-    float ty = fyv - float(iy);
-    float tz = fzv - float(iz);
-    uint un = uint(n);
-    uint i000 = uint(iz) * strideZ + uint(iy) * un + uint(ix);
-    uint i100 = i000 + 1;
-    uint i010 = i000 + un;
-    uint i110 = i010 + 1;
-    uint i001 = i000 + strideZ;
-    uint i101 = i001 + 1;
-    uint i011 = i010 + strideZ;
-    uint i111 = i011 + 1;
-
-    if (int(weight[i000]) < minW || int(weight[i100]) < minW ||
-        int(weight[i010]) < minW || int(weight[i110]) < minW ||
-        int(weight[i001]) < minW || int(weight[i101]) < minW ||
-        int(weight[i011]) < minW || int(weight[i111]) < minW) {
-        return false;
+        float safeMag = (fabs(mag) < 0.35f) ? mag : 0.0f;
+        uDistRef = distCenter.x + vx * (1.0f + safeMag);
+        vDistRef = distCenter.y + vy * (1.0f + safeMag);
     }
 
-    float c00 = sdf[i000] * (1.0f - tx) + sdf[i100] * tx;
-    float c10 = sdf[i010] * (1.0f - tx) + sdf[i110] * tx;
-    float c01 = sdf[i001] * (1.0f - tx) + sdf[i101] * tx;
-    float c11 = sdf[i011] * (1.0f - tx) + sdf[i111] * tx;
-    float c0 = c00 * (1.0f - ty) + c10 * ty;
-    float c1 = c01 * (1.0f - ty) + c11 * ty;
-    outVal = c0 * (1.0f - tz) + c1 * tz;
-    return true;
+    int u = int(floor(uDistRef * sx));
+    int v = int(floor(vDistRef * sy));
+    if (u < p.roiX0 || u > p.roiX1 || v < p.roiY0 || v > p.roiY1) return;
+
+    int row = v * p.width;
+    float z = filtDepth[row + u];
+    if (!(z > lo && z < hi)) return;
+
+    float truncFront = p.limits.z;
+    float truncBack = p.limits.w;
+    float diff = z - pCam.z;
+    if (diff < -truncBack || diff > truncFront) return;
+
+    float a = filtDepth[row + u - 2];
+    float b = filtDepth[row + u + 2];
+    float c = filtDepth[(v - 2) * p.width + u];
+    float d = filtDepth[(v + 2) * p.width + u];
+    if (!(a > lo && a < hi && b > lo && b < hi && c > lo && c < hi && d > lo && d < hi)) return;
+    if (fabs(a - z) >= 0.005f || fabs(b - z) >= 0.005f ||
+        fabs(c - z) >= 0.005f || fabs(d - z) >= 0.005f) return;
+
+    int iCenter = row + u;
+    int iA = row + u - 2;
+    int iB = row + u + 2;
+    int iC = (v - 2) * p.width + u;
+    int iD = (v + 2) * p.width + u;
+
+    float3 pSurf = float3(rayLUTX[iCenter] * z, rayLUTY[iCenter] * z, z);
+    float3 pA = float3(rayLUTX[iA] * a, rayLUTY[iA] * a, a);
+    float3 pB = float3(rayLUTX[iB] * b, rayLUTY[iB] * b, b);
+    float3 pC = float3(rayLUTX[iC] * c, rayLUTY[iC] * c, c);
+    float3 pD = float3(rayLUTX[iD] * d, rayLUTY[iD] * d, d);
+
+    float3 rawN = cross(pB - pA, pD - pC);
+    float nLen = length(rawN);
+    if (nLen <= 1e-6f) return;
+    float3 nrm = rawN / nLen;
+    if (dot(nrm, pSurf) > 0.0f) nrm = -nrm;
+
+    float cosTheta = max(0.0f, -dot(nrm, normalize(pSurf)));
+    if (cosTheta <= 0.34f) return;
+
+    float tsdf = clamp(diff / truncFront, -1.0f, 1.0f);
+    float wAdd = max(1.5f, 8.0f * cosTheta * cosTheta);
+    float oldW = float(rawW);
+    float oldSdf = float(sdfPool[voxelIdx]) * INV_INT16_MAX;
+    float totalW = oldW + wAdd;
+    float newSdf = clamp((oldSdf * oldW + tsdf * wAdd) / totalW, -1.0f, 1.0f);
+
+    sdfPool[voxelIdx] = short(clamp(round(newSdf * 32767.0f), -32767.0f, 32767.0f));
+    weightPool[voxelIdx] = (totalW >= 250.0f && fabs(newSdf) < 0.70f)
+        ? 255
+        : uchar(min(249.0f, totalW));
 }
 
-inline bool marchTSDF(
-    device const float* sdf,
-    device const uchar* weight,
-    constant RaycastParams& p,
+inline bool marchSparseTSDF(
+    device const int4* hashTable,
+    device const short* sdfPool,
+    device const uchar* weightPool,
+    constant RaycastSparseParams& p,
     float3 camPos,
     float3 dWorld,
     thread float3& outHit,
     thread float3& outNrm
 ) {
-    float3 boxMin = p.boxMinAndTrunc.xyz;
-    float3 boxMax = p.boxMaxAndMinW.xyz;
-    float tEnter = p.boxMaxAndMinW.w;
-    float tExit = p.depthAndScale.x;
+    float3 boxMin = p.boxMinAndVoxel.xyz;
+    float3 boxMax = p.boxMaxAndTrunc.xyz;
+    float tEnter = p.depthAndStep.x;
+    float tExit = p.depthAndStep.y;
 
     for (int axis = 0; axis < 3; ++axis) {
         float dirC = dWorld[axis];
@@ -316,16 +335,11 @@ inline bool marchTSDF(
     }
     if (!(tEnter < tExit)) return false;
 
-    int n = p.n;
-    int n1 = n - 1;
-    int n2 = n - 2;
-    uint un = uint(n);
-    uint strideZ = un * un;
-    float3 origin = p.originAndVoxel.xyz;
-    float invVoxel = 1.0f / p.originAndVoxel.w;
-    float truncFront = p.boxMinAndTrunc.w;
-    float stepFine = p.depthAndScale.y;
-    float stepEmpty = p.depthAndScale.z;
+    float voxelSize = p.boxMinAndVoxel.w;
+    float invVoxel = 1.0f / voxelSize;
+    float truncFront = p.boxMaxAndTrunc.w;
+    float stepFine = p.depthAndStep.z;
+    float stepEmpty = p.depthAndStep.w;
 
     float t = tEnter;
     bool prevValid = false;
@@ -334,49 +348,49 @@ inline bool marchTSDF(
 
     while (t < tExit) {
         float3 pt = camPos + dWorld * t;
-        int gx = int(floor((pt.x - origin.x) * invVoxel));
-        int gy = int(floor((pt.y - origin.y) * invVoxel));
-        int gz = int(floor((pt.z - origin.z) * invVoxel));
+        int3 g = int3(floor(pt * invVoxel));
+        int3 b = g >> 3;
+        int ptr = lookupBlock(hashTable, b);
 
-        if (gx < 1 || gx >= n1 || gy < 1 || gy >= n1 || gz < 1 || gz >= n1) {
+        if (ptr < 0) {
             prevValid = false;
             t += stepEmpty;
             continue;
         }
 
-        uint idx = uint(gz) * strideZ + uint(gy) * un + uint(gx);
-        if (int(weight[idx]) < p.minWeight) {
+        int3 l = g & 7;
+        uint idx = uint(ptr) * 512u + uint((l.z << 6) | (l.y << 3) | l.x);
+        if (int(weightPool[idx]) < p.minWeight) {
             prevValid = false;
-            t += stepEmpty;
+            t += voxelSize * 1.2f;
             continue;
         }
 
-        float s = sdf[idx];
+        float s = float(sdfPool[idx]) * INV_INT16_MAX;
         if (s <= 0.0f) {
             if (prevValid && prevS > 0.0f) {
                 float tHit = prevT + (prevS / (prevS - s)) * (t - prevT);
                 float3 pHit = camPos + dWorld * tHit;
-                float hx = (pHit.x - origin.x) * invVoxel;
-                float hy = (pHit.y - origin.y) * invVoxel;
-                float hz = (pHit.z - origin.z) * invVoxel;
+                float3 fp = pHit * invVoxel - 0.5f;
 
                 float sxP, sxM, syP, syM, szP, szM;
                 float3 grad = float3(0.0f);
                 bool hasGrad = false;
-                if (sampleTrilinear(sdf, weight, n, n2, strideZ, hx + 1.0f, hy, hz, p.minWeight, sxP) &&
-                    sampleTrilinear(sdf, weight, n, n2, strideZ, hx - 1.0f, hy, hz, p.minWeight, sxM) &&
-                    sampleTrilinear(sdf, weight, n, n2, strideZ, hx, hy + 1.0f, hz, p.minWeight, syP) &&
-                    sampleTrilinear(sdf, weight, n, n2, strideZ, hx, hy - 1.0f, hz, p.minWeight, syM) &&
-                    sampleTrilinear(sdf, weight, n, n2, strideZ, hx, hy, hz + 1.0f, p.minWeight, szP) &&
-                    sampleTrilinear(sdf, weight, n, n2, strideZ, hx, hy, hz - 1.0f, p.minWeight, szM)) {
+                if (sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(1.0f, 0.0f, 0.0f), p.minWeight, sxP) &&
+                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(1.0f, 0.0f, 0.0f), p.minWeight, sxM) &&
+                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(0.0f, 1.0f, 0.0f), p.minWeight, syP) &&
+                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(0.0f, 1.0f, 0.0f), p.minWeight, syM) &&
+                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(0.0f, 0.0f, 1.0f), p.minWeight, szP) &&
+                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(0.0f, 0.0f, 1.0f), p.minWeight, szM)) {
                     grad = float3(sxP - sxM, syP - syM, szP - szM);
                     hasGrad = true;
-                } else {
-                    grad = float3(
-                        sdf[idx + 1] - sdf[idx - 1],
-                        sdf[idx + un] - sdf[idx - un],
-                        sdf[idx + strideZ] - sdf[idx - strideZ]
-                    );
+                } else if (sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(1, 0, 0), 1, sxP) &&
+                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(1, 0, 0), 1, sxM) &&
+                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(0, 1, 0), 1, syP) &&
+                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(0, 1, 0), 1, syM) &&
+                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(0, 0, 1), 1, szP) &&
+                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(0, 0, 1), 1, szM)) {
+                    grad = float3(sxP - sxM, syP - syM, szP - szM);
                     hasGrad = true;
                 }
 
@@ -402,11 +416,12 @@ inline bool marchTSDF(
     return false;
 }
 
-kernel void raycastICP(
-    device const float* sdf [[buffer(0)]],
-    device const uchar* weight [[buffer(1)]],
-    device GPUSample* outSamples [[buffer(2)]],
-    constant RaycastParams& p [[buffer(3)]],
+kernel void raycastSparseICP(
+    device const int4* hashTable [[buffer(0)]],
+    device const short* sdfPool [[buffer(1)]],
+    device const uchar* weightPool [[buffer(2)]],
+    device GPUSample* outSamples [[buffer(3)]],
+    constant RaycastSparseParams& p [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int u = int(gid.x);
@@ -414,6 +429,12 @@ kernel void raycastICP(
     if (u >= p.outW || v >= p.outH) return;
 
     int outIdx = v * p.outW + u;
+    if (u < p.roiOutX0 || u > p.roiOutX1 || v < p.roiOutY0 || v > p.roiOutY1) {
+        outSamples[outIdx].pAndValid = float4(0.0f);
+        outSamples[outIdx].nAndPad = float4(0.0f);
+        return;
+    }
+
     float px = float(u) * float(p.stepScale) + 0.5f * float(p.stepScale);
     float py = float(v) * float(p.stepScale) + 0.5f * float(p.stepScale);
     float3 dCam = normalize(float3((px - p.intrinsics.z) / p.intrinsics.x,
@@ -425,7 +446,7 @@ kernel void raycastICP(
     float3 camPos = p.camPose.columns[3].xyz;
 
     float3 pHit, nrm;
-    if (marchTSDF(sdf, weight, p, camPos, dWorld, pHit, nrm)) {
+    if (marchSparseTSDF(hashTable, sdfPool, weightPool, p, camPos, dWorld, pHit, nrm)) {
         outSamples[outIdx].pAndValid = float4(pHit, 1.0f);
         outSamples[outIdx].nAndPad = float4(nrm, 0.0f);
     } else {
@@ -434,13 +455,14 @@ kernel void raycastICP(
     }
 }
 
-kernel void raycastLive(
-    device const float* sdf [[buffer(0)]],
-    device const uchar* weight [[buffer(1)]],
-    device const float* rayLUTX [[buffer(2)]],
-    device const float* rayLUTY [[buffer(3)]],
-    device uchar4* outBGRA [[buffer(4)]],
-    constant RaycastParams& p [[buffer(5)]],
+kernel void raycastSparseLive(
+    device const int4* hashTable [[buffer(0)]],
+    device const short* sdfPool [[buffer(1)]],
+    device const uchar* weightPool [[buffer(2)]],
+    device const float* rayLUTX [[buffer(3)]],
+    device const float* rayLUTY [[buffer(4)]],
+    device uchar4* outBGRA [[buffer(5)]],
+    constant RaycastSparseParams& p [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int u = int(gid.x);
@@ -448,6 +470,11 @@ kernel void raycastLive(
     if (u >= p.outW || v >= p.outH) return;
 
     int outIdx = v * p.outW + u;
+    if (u < p.roiOutX0 || u > p.roiOutX1 || v < p.roiOutY0 || v > p.roiOutY1) {
+        outBGRA[outIdx] = uchar4(0, 0, 0, 0);
+        return;
+    }
+
     float3 dCam;
     if (p.useRayLUT != 0) {
         int xFull = clamp(u * p.stepScale, 0, p.lutW - 1);
@@ -468,7 +495,7 @@ kernel void raycastLive(
     float3 camPos = p.camPose.columns[3].xyz;
 
     float3 pHit, nrm;
-    if (!marchTSDF(sdf, weight, p, camPos, dWorld, pHit, nrm)) {
+    if (!marchSparseTSDF(hashTable, sdfPool, weightPool, p, camPos, dWorld, pHit, nrm)) {
         outBGRA[outIdx] = uchar4(0, 0, 0, 0);
         return;
     }
