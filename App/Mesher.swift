@@ -7,6 +7,7 @@ struct MeshData {
     var vertices: [SIMD3<Float>] = []
     var normals: [SIMD3<Float>] = []
     var indices: [Int32] = []
+    var vertLocked: [Bool] = []
 }
 
 struct TSDFSnapshot {
@@ -17,28 +18,31 @@ struct TSDFSnapshot {
     let z0: Int, z1: Int
     let sdf: [Float]
     let weight: [UInt8]
+    let state: [UInt8]
 }
 
+// TSDF 1.5 mm (đúng độ phân giải thật của TrueDepth) + khóa voxel theo ĐỒNG THUẬN thống kê
 final class TSDFMesher {
-    // Bộ đệm tái sử dụng tối đa 232^3 (~100 MB RAM): chứa Lần 1 (192^3) và Lần 2 (232^3 tách riêng để so lệch >= 0.5 mm)
-    let maxN = 232
-    private(set) var isFineMode = false
-    private(set) var n = 192
-    private(set) var voxelSize: Float = 0.0015
-    private(set) var truncFront: Float = 0.006
-    private(set) var truncBack: Float = 0.003
+    let n = 208                       // 208^3 x 1.5 mm = 31.2 cm
+    let voxelSize: Float = 0.0015
+    let truncFront: Float = 0.006
+    let truncBack: Float = 0.003
 
-    private static let fineScale: Float = 32767.0
-    private static let invFineScale: Float = 1.0 / 32767.0
+    static let lockBit: UInt8 = 0x80
+    static let countMask: UInt8 = 0x7F
 
     private var sdf: [Float]
+    private var m2: [Float]           // tổng bình phương lệch (Welford có trọng số) -> đo độ đồng thuận
     private var weight: [UInt8]
-    private var fineSdf: [Int16]
-    private var fineWeight: [UInt8]
+    private var state: [UInt8]        // bit7 = đã khóa, bit0-6 = số khung hình độc lập đã quan sát
+    private var stamp: [UInt8]
+    private var stampCounter: UInt8 = 0
+
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 192)
+    private var minB = SIMD3<Int>(repeating: 208)
     private var maxB = SIMD3<Int>(repeating: 0)
+    private(set) var lockedVoxels = 0
 
     private static let cubeEdges: [(Int, Int)] = [
         (0, 1), (1, 3), (3, 2), (2, 0),
@@ -52,11 +56,12 @@ final class TSDFMesher {
     ]
 
     init() {
-        let total = maxN * maxN * maxN
+        let total = n * n * n
         sdf = [Float](repeating: 1.0, count: total)
+        m2 = [Float](repeating: 0, count: total)
         weight = [UInt8](repeating: 0, count: total)
-        fineSdf = [Int16](repeating: 32767, count: total)
-        fineWeight = [UInt8](repeating: 0, count: total)
+        state = [UInt8](repeating: 0, count: total)
+        stamp = [UInt8](repeating: 0, count: total)
     }
 
     func reset() {
@@ -71,170 +76,27 @@ final class TSDFMesher {
                     for x in x0...x1 {
                         let i = base + x
                         sdf[i] = 1.0
+                        m2[i] = 0
                         weight[i] = 0
-                        if isFineMode {
-                            fineSdf[i] = 32767
-                            fineWeight[i] = 0
-                        }
+                        state[i] = 0
+                        stamp[i] = 0
                     }
                 }
             }
         }
         origin = SIMD3<Float>()
         initialized = false
+        stampCounter = 0
+        lockedVoxels = 0
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
-    }
-
-    // Lần 1 dùng đúng cấu hình chuẩn bản mượt nhất efd34a0 (192^3 x 1.5 mm = 28.8 cm)
-    func configureCoarse() {
-        reset()
-        isFineMode = false
-        n = 192
-        voxelSize = 0.0015
-        truncFront = 0.006
-        truncBack = 0.003
-        minB = SIMD3<Int>(repeating: n)
-        maxB = SIMD3<Int>(repeating: 0)
-    }
-
-    // Chuẩn bị Lần 2: giữ nguyên bản thô làm nền (weight=18), dọn sạch bộ tích lũy Lần 2 để đè vùng lệch >= 0.5 mm
-    func prepareFineFromCoarse() -> Bool {
-        guard let coarseSnap = makeSnapshot() else { return false }
-        let oldTruncFront = truncFront
-        let csx = coarseSnap.x1 - coarseSnap.x0
-        let csy = coarseSnap.y1 - coarseSnap.y0
-        let csz = coarseSnap.z1 - coarseSnap.z0
-
-        var wMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-        var wMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-        var foundCount = 0
-
-        for z in 0..<csz {
-            let zOff = z * csy
-            for y in 0..<csy {
-                let rowOff = (zOff + y) * csx
-                for x in 0..<csx {
-                    let ci = rowOff + x
-                    if coarseSnap.weight[ci] >= 12 && abs(coarseSnap.sdf[ci]) < 0.85 {
-                        let wp = coarseSnap.origin + SIMD3<Float>(
-                            Float(coarseSnap.x0 + x),
-                            Float(coarseSnap.y0 + y),
-                            Float(coarseSnap.z0 + z)
-                        ) * coarseSnap.voxelSize
-                        wMin = simd_min(wMin, wp)
-                        wMax = simd_max(wMax, wp)
-                        foundCount += 1
-                    }
-                }
-            }
-        }
-        guard foundCount > 50 else { return false }
-
-        let boxCenter = (wMin + wMax) * 0.5
-        let maxSpan = max(wMax.x - wMin.x, max(wMax.y - wMin.y, wMax.z - wMin.z)) + 0.050
-
-        reset()
-        let total = maxN * maxN * maxN
-        for i in 0..<total {
-            fineSdf[i] = 32767
-            fineWeight[i] = 0
-        }
-
-        isFineMode = true
-        n = maxN
-        voxelSize = max(0.00095, min(0.00125, maxSpan / Float(maxN)))
-        truncFront = 4.0 * voxelSize
-        truncBack = 2.0 * voxelSize
-        origin = boxCenter - SIMD3<Float>(repeating: Float(maxN) * voxelSize * 0.5)
-        initialized = true
-        minB = SIMD3<Int>(repeating: maxN)
-        maxB = SIMD3<Int>(repeating: 0)
-
-        let coarseMinW = coarseSnap.origin + SIMD3<Float>(
-            Float(coarseSnap.x0), Float(coarseSnap.y0), Float(coarseSnap.z0)
-        ) * coarseSnap.voxelSize
-        let coarseMaxW = coarseSnap.origin + SIMD3<Float>(
-            Float(coarseSnap.x1 - 1), Float(coarseSnap.y1 - 1), Float(coarseSnap.z1 - 1)
-        ) * coarseSnap.voxelSize
-
-        let invVoxel = 1.0 / voxelSize
-        let fx0 = max(1, Int(floor((coarseMinW.x - origin.x) * invVoxel)))
-        let fx1 = min(n - 2, Int(ceil((coarseMaxW.x - origin.x) * invVoxel)))
-        let fy0 = max(1, Int(floor((coarseMinW.y - origin.y) * invVoxel)))
-        let fy1 = min(n - 2, Int(ceil((coarseMaxW.y - origin.y) * invVoxel)))
-        let fz0 = max(1, Int(floor((coarseMinW.z - origin.z) * invVoxel)))
-        let fz1 = min(n - 2, Int(ceil((coarseMaxW.z - origin.z) * invVoxel)))
-        guard fx0 <= fx1 && fy0 <= fy1 && fz0 <= fz1 else { return false }
-
-        let sdfScale = oldTruncFront / truncFront
-        let invCoarse = 1.0 / coarseSnap.voxelSize
-        let cOff = SIMD3<Float>(Float(coarseSnap.x0), Float(coarseSnap.y0), Float(coarseSnap.z0))
-
-        for fz in fz0...fz1 {
-            let zWorld = origin.z + Float(fz) * voxelSize
-            let czf = (zWorld - coarseSnap.origin.z) * invCoarse - cOff.z
-            let iz = Int(floor(czf))
-            guard iz >= 0 && iz + 1 < csz else { continue }
-            let tz = czf - Float(iz)
-
-            for fy in fy0...fy1 {
-                let yWorld = origin.y + Float(fy) * voxelSize
-                let cyf = (yWorld - coarseSnap.origin.y) * invCoarse - cOff.y
-                let iy = Int(floor(cyf))
-                guard iy >= 0 && iy + 1 < csy else { continue }
-                let ty = cyf - Float(iy)
-
-                let rowBase = (fz * n + fy) * n
-                let c00Base = (iz * csy + iy) * csx
-                let c01Base = (iz * csy + iy + 1) * csx
-                let c10Base = ((iz + 1) * csy + iy) * csx
-                let c11Base = ((iz + 1) * csy + iy + 1) * csx
-
-                for fx in fx0...fx1 {
-                    let xWorld = origin.x + Float(fx) * voxelSize
-                    let cxf = (xWorld - coarseSnap.origin.x) * invCoarse - cOff.x
-                    let ix = Int(floor(cxf))
-                    guard ix >= 0 && ix + 1 < csx else { continue }
-                    let tx = cxf - Float(ix)
-
-                    let i000 = c00Base + ix, i100 = i000 + 1
-                    let i010 = c01Base + ix, i110 = i010 + 1
-                    let i001 = c10Base + ix, i101 = i001 + 1
-                    let i011 = c11Base + ix, i111 = i011 + 1
-
-                    guard coarseSnap.weight[i000] >= 12 && coarseSnap.weight[i100] >= 12 &&
-                          coarseSnap.weight[i010] >= 12 && coarseSnap.weight[i110] >= 12 &&
-                          coarseSnap.weight[i001] >= 12 && coarseSnap.weight[i101] >= 12 &&
-                          coarseSnap.weight[i011] >= 12 && coarseSnap.weight[i111] >= 12 else { continue }
-
-                    let s00 = coarseSnap.sdf[i000] * (1 - tx) + coarseSnap.sdf[i100] * tx
-                    let s10 = coarseSnap.sdf[i010] * (1 - tx) + coarseSnap.sdf[i110] * tx
-                    let s01 = coarseSnap.sdf[i001] * (1 - tx) + coarseSnap.sdf[i101] * tx
-                    let s11 = coarseSnap.sdf[i011] * (1 - tx) + coarseSnap.sdf[i111] * tx
-                    let s0 = s00 * (1 - ty) + s10 * ty
-                    let s1 = s01 * (1 - ty) + s11 * ty
-                    let interp = (s0 * (1 - tz) + s1 * tz) * sdfScale
-
-                    let fIdx = rowBase + fx
-                    sdf[fIdx] = max(-1.0, min(1.0, interp))
-                    weight[fIdx] = 18
-
-                    if fx < minB.x { minB.x = fx }
-                    if fy < minB.y { minB.y = fy }
-                    if fz < minB.z { minB.z = fz }
-                    if fx > maxB.x { maxB.x = fx }
-                    if fy > maxB.y { maxB.y = fy }
-                    if fz > maxB.z { maxB.z = fz }
-                }
-            }
-        }
-
-        return minB.x < maxB.x
     }
 
     func integrate(samples: [Sample], pose: simd_float4x4) {
         guard !samples.isEmpty else { return }
+
+        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+        let camFwd = SIMD3<Float>(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
 
         if !initialized {
             var sum = SIMD3<Float>()
@@ -242,123 +104,103 @@ final class TSDFMesher {
                 let p4 = pose * SIMD4(s.p, 1)
                 sum += SIMD3(p4.x, p4.y, p4.z)
             }
-            let center = sum / Float(samples.count)
+            // Dịch tâm khối ra sau mặt trước 6 cm để ôm trọn chiều sâu vật thể
+            let center = sum / Float(samples.count) + camFwd * 0.06
             origin = center - SIMD3<Float>(repeating: Float(n) * voxelSize * 0.5)
             initialized = true
         }
 
-        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+        stampCounter = (stampCounter == 255) ? 1 : (stampCounter + 1)
+        let curStamp = stampCounter
         let invVoxel = 1.0 / voxelSize
+        let invTrunc = 1.0 / truncFront
         let n1 = n - 1
-        let step: Float = isFineMode ? (0.78 * voxelSize) : 0.0012
-        let lockWeight: UInt8 = 160
+        let step: Float = 0.8 * voxelSize
+        let stepCount = Int((truncFront + truncBack) / step) + 1
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
-            let pWorld = SIMD3(p4.x, p4.y, p4.z)
+            let n4 = pose * SIMD4(s.n, 0)
+            let pWorld = SIMD3<Float>(p4.x, p4.y, p4.z)
+            let nWorld = SIMD3<Float>(n4.x, n4.y, n4.z)
             let delta = pWorld - camPos
             let len = simd_length(delta)
             guard len > 0.05 else { continue }
             let dir = delta / len
 
-            let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
-            let wAdd = max(Float(1.5), 10.0 * cosTheta * cosTheta)
+            let cosTheta = max(Float(0), -simd_dot(s.n, simd_normalize(s.p)))
+            // Nhiễu TrueDepth tăng theo khoảng cách -> tia càng gần càng có trọng số cao
+            let zc = max(s.p.z, Float(0.1))
+            let zr = Float(0.30) / zc
+            let distW = max(Float(0.5), min(Float(2.0), zr * zr))
+            let wAdd = max(Float(1.5), 10.0 * cosTheta * cosTheta) * distW
+            let goodAngle = cosTheta >= 0.5
 
-            var d = -truncFront
-            while d <= truncBack {
+            var lastIdx = -1
+            for si in 0..<stepCount {
+                let d = -truncFront + Float(si) * step
                 let pt = pWorld + dir * d
-                let gx = Int(floor((pt.x - origin.x) * invVoxel))
-                let gy = Int(floor((pt.y - origin.y) * invVoxel))
-                let gz = Int(floor((pt.z - origin.z) * invVoxel))
+                let gx = Int(((pt.x - origin.x) * invVoxel).rounded())
+                let gy = Int(((pt.y - origin.y) * invVoxel).rounded())
+                let gz = Int(((pt.z - origin.z) * invVoxel).rounded())
+                guard gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 else { continue }
 
-                if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
-                    let idx = (gz * n + gy) * n + gx
-                    if isFineMode {
-                        // Khóa cứng bề mặt đã hội tụ ở Lần 2 để không bị nhòe khi quét sang góc khác
-                        if fineWeight[idx] >= lockWeight {
-                            d += step
-                            continue
-                        }
-                        let oldFW = Float(fineWeight[idx])
-                        let totalFW = oldFW + wAdd
-                        let oldFSdf = Float(fineSdf[idx]) * Self.invFineScale
-                        let mergedF = max(-1.0, min(1.0, (oldFSdf * oldFW + tsdf * wAdd) / totalFW))
-                        fineSdf[idx] = Int16(mergedF * Self.fineScale)
-                        fineWeight[idx] = UInt8(min(Float(lockWeight), totalFW))
-                    } else {
-                        // Khóa cứng voxel đã hội tụ ở Lần 1 (~0.5s trực diện): nhắm mắt hay xoay góc sau không làm biến dạng mặt đã quét
-                        if weight[idx] >= lockWeight {
-                            d += step
-                            continue
-                        }
-                        let oldW = Float(weight[idx])
-                        let totalW = oldW + wAdd
-                        sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                        weight[idx] = UInt8(min(Float(lockWeight), totalW))
-                    }
+                let idx = (gz * n + gy) * n + gx
+                if idx == lastIdx { continue }
+                lastIdx = idx
 
-                    if gx < minB.x { minB.x = gx }
-                    if gy < minB.y { minB.y = gy }
-                    if gz < minB.z { minB.z = gz }
-                    if gx > maxB.x { maxB.x = gx }
-                    if gy > maxB.y { maxB.y = gy }
-                    if gz > maxB.z { maxB.z = gz }
+                let st = state[idx]
+                // Voxel đã khóa: tuyệt đối không bị sửa nữa (không nhòe, không lệch khi xoay/nhắm mắt)
+                if st & TSDFMesher.lockBit != 0 { continue }
+
+                // Khoảng cách có dấu CHÍNH XÁC từ điểm lưới tới mặt phẳng tiếp tuyến (không còn nhiễu do vị trí lấy mẫu)
+                let lattice = SIMD3<Float>(Float(gx), Float(gy), Float(gz)) * voxelSize + origin
+                let sdfm = simd_dot(lattice - pWorld, nWorld)
+                guard sdfm >= -truncBack && sdfm <= truncFront else { continue }
+                let tsdf = max(Float(-1), min(Float(1), sdfm * invTrunc))
+
+                let oldW = Float(weight[idx])
+                let totalW = oldW + wAdd
+                let mean = sdf[idx]
+                let dv = tsdf - mean
+                let newMean: Float
+                if oldW > 0 {
+                    newMean = mean + dv * (wAdd / totalW)
+                    m2[idx] += wAdd * dv * (tsdf - newMean)
+                } else {
+                    newMean = tsdf
                 }
-                d += step
+                sdf[idx] = newMean
+                weight[idx] = UInt8(min(Float(240), totalW))
+
+                if stamp[idx] != curStamp {
+                    stamp[idx] = curStamp
+                    var k = st & TSDFMesher.countMask
+                    if k < 127 { k += 1 }
+                    state[idx] = k
+
+                    // KHÓA THEO ĐỒNG THUẬN: nhiều khung hình độc lập cùng cho một giá trị -> chốt bề mặt
+                    if goodAngle && k >= 4 && abs(newMean) <= 0.5 {
+                        let wv = max(Float(1), min(Float(240), totalW))
+                        let variance = max(Float(0), m2[idx]) / wv
+                        let sdMm = variance.squareRoot() * truncFront * 1000.0
+                        if (k >= 4 && sdMm <= 0.55) || (k >= 8 && sdMm <= 0.90) || k >= 14 {
+                            state[idx] = k | TSDFMesher.lockBit
+                            lockedVoxels += 1
+                        }
+                    }
+                }
+
+                if gx < minB.x { minB.x = gx }
+                if gy < minB.y { minB.y = gy }
+                if gz < minB.z { minB.z = gz }
+                if gx > maxB.x { maxB.x = gx }
+                if gy > maxB.y { maxB.y = gy }
+                if gz > maxB.z { maxB.z = gz }
             }
         }
     }
 
-    @inline(__always)
-    private func mergedFineVoxel(at sIdx: Int) -> (Float, UInt8) {
-        let cw = weight[sIdx]
-        let cs = sdf[sIdx]
-        let fw = fineWeight[sIdx]
-        guard fw >= 20 else { return (cs, cw) }
-
-        let fs = Float(fineSdf[sIdx]) * Self.invFineScale
-        guard cw > 0 else { return (fs, fw) }
-
-        let diff = abs(fs - cs) * truncFront
-        let outSdf: Float
-        if diff >= 0.0005 {
-            // Lệch >= 0.5 mm: sửa đè trực tiếp bằng dữ liệu Lần 2
-            outSdf = fs
-        } else if diff >= 0.00025 {
-            let t = (diff - 0.00025) / 0.00025
-            outSdf = cs * (1.0 - t) + fs * t
-        } else {
-            outSdf = (cs * Float(cw) + fs * Float(fw)) / Float(Int(cw) + Int(fw))
-        }
-        return (outSdf, max(cw, fw))
-    }
-
-    // Dồn lớp mịn đã quét xong vào nền và mở khóa lớp Lần 2 mới khi người dùng bấm "Quét Bồi Mịn"
-    func commitFineLayerForResume() {
-        guard isFineMode, initialized, minB.x <= maxB.x, minB.y <= maxB.y, minB.z <= maxB.z else { return }
-        let x0 = max(0, minB.x), x1 = min(n - 1, maxB.x)
-        let y0 = max(0, minB.y), y1 = min(n - 1, maxB.y)
-        let z0 = max(0, minB.z), z1 = min(n - 1, maxB.z)
-        for z in z0...z1 {
-            let zBase = z * n
-            for y in y0...y1 {
-                let base = (zBase + y) * n
-                for x in x0...x1 {
-                    let i = base + x
-                    let (mSdf, mWeight) = mergedFineVoxel(at: i)
-                    if mWeight > 0 {
-                        sdf[i] = mSdf
-                        weight[i] = max(weight[i], min(mWeight, 18))
-                    }
-                    fineSdf[i] = 32767
-                    fineWeight[i] = 0
-                }
-            }
-        }
-    }
-
-    // Tự động ghép Lần 1 + Lần 2: nơi nào Lần 2 đo lệch >= 0.5 mm (0.0005 m) sẽ SỬA ĐÈ hoàn toàn mesh cũ
     func makeSnapshot() -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
             return nil
@@ -372,6 +214,7 @@ final class TSDFMesher {
         let count = sx * sy * sz
         var subSdf = [Float](repeating: 1.0, count: count)
         var subWeight = [UInt8](repeating: 0, count: count)
+        var subState = [UInt8](repeating: 0, count: count)
 
         for z in z0..<z1 {
             let dzBase = (z - z0) * sy
@@ -379,17 +222,10 @@ final class TSDFMesher {
             for y in y0..<y1 {
                 let dBase = (dzBase + (y - y0)) * sx
                 let sBase = (szBase + y) * n + x0
-                if !isFineMode {
-                    for dx in 0..<sx {
-                        subSdf[dBase + dx] = sdf[sBase + dx]
-                        subWeight[dBase + dx] = weight[sBase + dx]
-                    }
-                } else {
-                    for dx in 0..<sx {
-                        let (mSdf, mWeight) = mergedFineVoxel(at: sBase + dx)
-                        subSdf[dBase + dx] = mSdf
-                        subWeight[dBase + dx] = mWeight
-                    }
+                for dx in 0..<sx {
+                    subSdf[dBase + dx] = sdf[sBase + dx]
+                    subWeight[dBase + dx] = weight[sBase + dx]
+                    subState[dBase + dx] = state[sBase + dx]
                 }
             }
         }
@@ -401,16 +237,18 @@ final class TSDFMesher {
             y0: y0, y1: y1,
             z0: z0, z1: z1,
             sdf: subSdf,
-            weight: subWeight
+            weight: subWeight,
+            state: subState
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 12, minObs: UInt8 = 2, smoothPasses: Int = 3, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
-        return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, filterDust: filterDust)
+        return Self.extractMesh(from: snap, minWeight: minWeight, minObs: minObs,
+                                smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12,
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, minObs: UInt8 = 2,
                             smoothPasses: Int = 1, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
@@ -419,6 +257,7 @@ final class TSDFMesher {
 
         var vertices: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
+        var vertLocked: [Bool] = []
         var cellMap: [Int: Int32] = [:]
 
         var cornerSdf = [Float](repeating: 0, count: 8)
@@ -427,11 +266,17 @@ final class TSDFMesher {
                 let rowBase = (z * sy + y) * sx
                 for x in 1..<(sx - 1) {
                     var valid = true
+                    var allLocked = true
                     var negCount = 0
                     for c in 0..<8 {
                         let o = cornerOffsets[c]
                         let ci = ((z + o.z) * sy + (y + o.y)) * sx + (x + o.x)
-                        if snap.weight[ci] < minWeight { valid = false; break }
+                        let st = snap.state[ci]
+                        if snap.weight[ci] < minWeight || (st & TSDFMesher.countMask) < minObs {
+                            valid = false
+                            break
+                        }
+                        if st & TSDFMesher.lockBit == 0 { allLocked = false }
                         let val = snap.sdf[ci]
                         cornerSdf[c] = val
                         if val < 0 { negCount += 1 }
@@ -468,6 +313,7 @@ final class TSDFMesher {
                     cellMap[idx] = Int32(vertices.count)
                     vertices.append(worldPos)
                     normals.append(nrm)
+                    vertLocked.append(allLocked)
                 }
             }
         }
@@ -530,7 +376,7 @@ final class TSDFMesher {
 
         if indices.isEmpty { return MeshData() }
 
-        var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
+        var mesh = MeshData(vertices: vertices, normals: normals, indices: indices, vertLocked: vertLocked)
         if filterDust {
             removeFloatingDust(&mesh)
             if mesh.indices.isEmpty { return MeshData() }
@@ -579,14 +425,18 @@ final class TSDFMesher {
         var remap = [Int32](repeating: -1, count: vCount)
         var keptVerts: [SIMD3<Float>] = []
         var keptNorms: [SIMD3<Float>] = []
+        var keptLocked: [Bool] = []
         keptVerts.reserveCapacity(vCount)
         keptNorms.reserveCapacity(vCount)
+        keptLocked.reserveCapacity(vCount)
+        let hasLock = mesh.vertLocked.count == vCount
 
         for i in 0..<vCount {
             if compSize[find(i)] >= minKeep {
                 remap[i] = Int32(keptVerts.count)
                 keptVerts.append(mesh.vertices[i])
                 keptNorms.append(mesh.normals[i])
+                keptLocked.append(hasLock ? mesh.vertLocked[i] : false)
             }
         }
 
@@ -603,6 +453,7 @@ final class TSDFMesher {
 
         mesh.vertices = keptVerts
         mesh.normals = keptNorms
+        mesh.vertLocked = keptLocked
         mesh.indices = keptIndices
     }
 
@@ -626,6 +477,7 @@ final class TSDFMesher {
         }
     }
 
+    // Taubin không co ngót: mịn như sáp EM3D
     private static func taubinStep(_ mesh: inout MeshData, factor: Float,
                                    sum: inout [SIMD3<Float>], cnt: inout [Float]) {
         let vCount = mesh.vertices.count
@@ -658,25 +510,65 @@ final class TSDFMesher {
         recomputeNormals(&mesh)
     }
 
-    static func makeSceneGeometry(_ mesh: MeshData,
-                                  flip: (SIMD3<Float>) -> SIMD3<Float>,
-                                  offset: SIMD3<Float> = SIMD3<Float>(),
-                                  alpha: CGFloat = 1.0) -> SCNGeometry? {
-        guard !mesh.indices.isEmpty else { return nil }
-        let verts = mesh.vertices.map { let p = flip($0) + offset; return SCNVector3(p.x, p.y, p.z) }
-        let norms = mesh.normals.map { let n = flip($0); return SCNVector3(n.x, n.y, n.z) }
-        let vSrc = SCNGeometrySource(vertices: verts)
-        let nSrc = SCNGeometrySource(normals: norms)
-        let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
-
-        let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
+    private static func waxMaterial(_ color: UIColor) -> SCNMaterial {
         let mat = SCNMaterial()
         mat.lightingModel = .physicallyBased
-        mat.diffuse.contents = UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: alpha)
+        mat.diffuse.contents = color
         mat.roughness.contents = 0.40
         mat.metalness.contents = 0.0
         mat.isDoubleSided = true
-        geom.materials = [mat]
+        return mat
+    }
+
+    // showLock = true: vùng ĐÃ KHÓA xanh đậm, vùng còn đang gom dữ liệu xanh nhạt để biết chỗ nào cần quét thêm
+    static func makeSceneGeometry(_ mesh: MeshData,
+                                  flip: (SIMD3<Float>) -> SIMD3<Float>,
+                                  offset: SIMD3<Float> = SIMD3<Float>(),
+                                  alpha: CGFloat = 1.0,
+                                  showLock: Bool = false) -> SCNGeometry? {
+        guard !mesh.indices.isEmpty else { return nil }
+        let verts = mesh.vertices.map { v -> SCNVector3 in
+            let p = flip(v) + offset
+            return SCNVector3(p.x, p.y, p.z)
+        }
+        let norms = mesh.normals.map { v -> SCNVector3 in
+            let nn = flip(v)
+            return SCNVector3(nn.x, nn.y, nn.z)
+        }
+        let vSrc = SCNGeometrySource(vertices: verts)
+        let nSrc = SCNGeometrySource(normals: norms)
+
+        let lockedColor = UIColor(red: 0.18, green: 0.74, blue: 0.40, alpha: alpha)
+        if showLock && mesh.vertLocked.count == mesh.vertices.count {
+            let freeColor = UIColor(red: 0.62, green: 0.90, blue: 0.74, alpha: alpha)
+            var lockedIdx: [Int32] = []
+            var freeIdx: [Int32] = []
+            for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+                let a = mesh.indices[k], b = mesh.indices[k + 1], c = mesh.indices[k + 2]
+                if mesh.vertLocked[Int(a)] && mesh.vertLocked[Int(b)] && mesh.vertLocked[Int(c)] {
+                    lockedIdx.append(contentsOf: [a, b, c])
+                } else {
+                    freeIdx.append(contentsOf: [a, b, c])
+                }
+            }
+            var elements: [SCNGeometryElement] = []
+            var mats: [SCNMaterial] = []
+            if !lockedIdx.isEmpty {
+                elements.append(SCNGeometryElement(indices: lockedIdx, primitiveType: .triangles))
+                mats.append(waxMaterial(lockedColor))
+            }
+            if !freeIdx.isEmpty {
+                elements.append(SCNGeometryElement(indices: freeIdx, primitiveType: .triangles))
+                mats.append(waxMaterial(freeColor))
+            }
+            let geom = SCNGeometry(sources: [vSrc, nSrc], elements: elements)
+            geom.materials = mats
+            return geom
+        }
+
+        let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
+        let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
+        geom.materials = [waxMaterial(lockedColor)]
         return geom
     }
 

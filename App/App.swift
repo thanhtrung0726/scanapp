@@ -13,9 +13,7 @@ struct Scan3DApp: App {
 
 enum ScanPhase {
     case idle
-    case scanningCoarse
-    case coarseReady
-    case scanningFine
+    case scanning
     case finished
 }
 
@@ -23,18 +21,29 @@ enum ScanAlert: Equatable {
     case none
     case tooFar(Int)
     case rebalanced
-    case waitingRelock
+    case tooFast
 }
 
 struct ContentView: View {
     @StateObject private var s = Scanner()
     @State private var confirmDelete = false
 
+    private func banner(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(color.opacity(0.92))
+            .cornerRadius(10)
+            .padding(.top, 12)
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             ZStack(alignment: .top) {
                 Color.black
-                if s.phase == .coarseReady || s.phase == .finished {
+                if s.phase == .finished {
                     SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
                 } else {
                     CameraPreviewView(session: s.session) { s.volumePressed() }
@@ -43,35 +52,14 @@ struct ContentView: View {
                         .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 }
 
-                if s.phase == .scanningCoarse || s.phase == .scanningFine {
+                if s.phase == .scanning {
                     switch s.alert {
                     case .tooFar(let limitMm):
-                        Text("Quá xa (> \(limitMm) mm) — đưa máy lại gần (đang giữ bám)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.orange.opacity(0.92))
-                            .cornerRadius(10)
-                            .padding(.top, 12)
+                        banner("Quá xa (> \(limitMm) mm) — đưa máy lại gần (đang giữ bám)", .orange)
                     case .rebalanced:
-                        Text("Mất bám — xoay vùng có chấm vàng vào khung để tự khớp lại")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.teal.opacity(0.92))
-                            .cornerRadius(10)
-                            .padding(.top, 12)
-                    case .waitingRelock:
-                        Text("Xoay vùng có chấm vàng vào khung (≤ 400 mm) để tự khớp Lần 2")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.green.opacity(0.88))
-                            .cornerRadius(10)
-                            .padding(.top, 12)
+                        banner("Mất bám — đã reset về 0, xoay vùng có chấm vàng vào khung để tự khớp lại", .teal)
+                    case .tooFast:
+                        banner("Di chuyển chậm lại để bề mặt kịp khóa", .purple)
                     case .none:
                         EmptyView()
                     }
@@ -91,50 +79,23 @@ struct ContentView: View {
                         .font(.caption)
                         .monospacedDigit()
                         .frame(width: 112, alignment: .leading)
-                    Slider(value: $s.depth, in: 200...800, step: 10)
+                    Slider(value: $s.depth, in: 200...500, step: 10)
                 }
                 .padding(.horizontal)
 
-                Button("Quét Lần 1 (Quét Thô)") { s.startCoarseScan() }
+                Button("Quét") { s.startScan() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
 
-            case .scanningCoarse:
-                Button("Xong Lần 1") { s.finishCoarseScan() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.large)
-
-            case .coarseReady:
-                Button("Quét Lần 2 (Quét Mịn & Sửa Đè)") { s.startFineScan() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .controlSize(.large)
-
-                HStack(spacing: 20) {
-                    Menu("Xuất bản thô") {
-                        ForEach(Format.allCases, id: \.self) { f in
-                            Button(f.rawValue) { s.export(f) }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Xóa", role: .destructive) { confirmDelete = true }
-                        .buttonStyle(.bordered)
-                }
-                if let url = s.file {
-                    ShareLink("Gửi \(url.lastPathComponent)", item: url)
-                }
-
-            case .scanningFine:
-                Button("Hoàn Tất & Ghép") { s.finishFineScan() }
+            case .scanning:
+                Button("Dừng") { s.stopScan() }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.large)
 
             case .finished:
                 HStack(spacing: 12) {
-                    Button("Quét Bồi Mịn") { s.resumeFineScan() }
+                    Button("Quét tiếp") { s.resumeScan() }
                         .buttonStyle(.bordered)
 
                     Menu("Xuất file") {
@@ -332,7 +293,7 @@ struct Sample {
 }
 
 final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
-    @Published var depth: Float = 450
+    @Published var depth: Float = 400
     @Published var phase: ScanPhase = .idle
     @Published var status = "Đang mở camera..."
     @Published var alert: ScanAlert = .none
@@ -356,23 +317,27 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var lastMesh = MeshData()
     private var isMeshing = false
     private var scanGeneration = 0
+    private var lockPercent = 0
 
-    // Mốc ICP 3 mm phẳng liên tiếp (tối đa 90,000 điểm bất biến như efd34a0)
+    // Mốc ICP 3 mm bất biến (tối đa 90,000 điểm)
     private let maxICPPoints = 90000
     private var icpCloud: [Sample] = []
     private var icpKeys = Set<SIMD3<Int32>>()
     private var icpSum = SIMD3<Float>()
 
     private var pose = matrix_identity_float4x4
+    private var prevFramePose = matrix_identity_float4x4
     private var lastQuat: simd_quatf?
     private var homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
     private var anchorQuat: simd_quatf?
     private var lastGoodPose = matrix_identity_float4x4
     private var lastGoodQuat: simd_quatf?
+    private var lastAlignRatio: Float = 0
     private var lostFrames = 0
+    private var skipStreak = 0
     private var isRelocking = false
     private var relockWarmup = 0
-    private var currentDepthLimit: Float = 450
+    private var currentDepthLimit: Float = 400
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
 
@@ -431,7 +396,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     func setDepth(_ v: Float) {
-        let clamped = min(800, max(200, v))
+        let clamped = min(500, max(200, v))
         queue.async { self.currentDepthLimit = clamped }
     }
 
@@ -476,42 +441,49 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     func volumePressed() {
         switch phase {
-        case .idle: startCoarseScan()
-        case .scanningCoarse: finishCoarseScan()
-        case .scanningFine: finishFineScan()
-        case .coarseReady, .finished: break
+        case .idle: startScan()
+        case .scanning: stopScan()
+        case .finished: break
         }
     }
 
-    func startCoarseScan() {
+    private func resetTrackingState() {
+        icpCloud = []
+        icpCloud.reserveCapacity(maxICPPoints)
+        icpKeys = []
+        icpKeys.reserveCapacity(90000)
+        icpSum = SIMD3<Float>()
+        pose = matrix_identity_float4x4
+        prevFramePose = matrix_identity_float4x4
+        lastQuat = currentQuat()
+        homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
+        anchorQuat = nil
+        lastGoodPose = matrix_identity_float4x4
+        lastGoodQuat = lastQuat
+        lastAlignRatio = 0
+        lostFrames = 0
+        skipStreak = 0
+        isRelocking = false
+        relockWarmup = 0
+        lockPercent = 0
+    }
+
+    func startScan() {
         guard phase == .idle else { return }
-        let chosenDepth = min(800, max(200, depth))
-        phase = .scanningCoarse
+        let chosenDepth = min(500, max(200, depth))
+        phase = .scanning
         alert = .none
         file = nil
 
         queue.async {
             self.scanGeneration += 1
             self.currentDepthLimit = chosenDepth
-            self.currentPhase = .scanningCoarse
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
-            self.icpKeys = []
-            self.icpKeys.reserveCapacity(90000)
-            self.icpSum = SIMD3<Float>()
-            self.mesher.configureCoarse()
+            self.currentPhase = .scanning
+            self.resetTrackingState()
+            self.mesher.reset()
             self.markerTracker.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
-            self.pose = matrix_identity_float4x4
-            self.lastQuat = self.currentQuat()
-            self.homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
-            self.anchorQuat = nil
-            self.lastGoodPose = matrix_identity_float4x4
-            self.lastGoodQuat = self.lastQuat
-            self.lostFrames = 0
-            self.isRelocking = false
-            self.relockWarmup = 0
 
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
@@ -519,156 +491,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.markerNode.geometry = nil
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.alert = .none
-                self.status = "Lần 1 (Quét Thô): xoay đều quanh vật thể..."
+                self.status = "Đưa vật vào trong \(Int(chosenDepth)) mm rồi di chuyển chậm quanh vật..."
             }
         }
     }
 
-    func finishCoarseScan() {
-        guard phase == .scanningCoarse else { return }
-        phase = .coarseReady
-        alert = .none
-        file = nil
-
-        queue.async {
-            self.currentPhase = .coarseReady
-            let snap = self.mesher.makeSnapshot()
-            let markerWorld = self.markerTracker.worldPositions()
-            let gen = self.scanGeneration
-            DispatchQueue.main.async {
-                self.liveNode.geometry = nil
-                self.alert = .none
-                self.status = "Đang dựng mô hình thô Lần 1..."
-            }
-
-            self.meshQueue.async {
-                let coarseMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2, filterDust: true)
-                } ?? MeshData()
-                var centerScn = SIMD3<Float>()
-                if !coarseMesh.vertices.isEmpty {
-                    var sum = SIMD3<Float>()
-                    for v in coarseMesh.vertices { sum += self.flip(v) }
-                    centerScn = sum / Float(coarseMesh.vertices.count)
-                }
-                let geo = TSDFMesher.makeSceneGeometry(coarseMesh, flip: { self.flip($0) }, offset: -centerScn, alpha: 1.0)
-                let markerGeo = self.markerCloud(markerWorld.map { self.flip($0) - centerScn })
-                let triCount = coarseMesh.indices.count / 3
-                let vertCount = coarseMesh.vertices.count
-                DispatchQueue.main.async {
-                    guard self.phase == .coarseReady else { return }
-                    if let geo { self.modelNode.geometry = geo }
-                    self.markerNode.geometry = markerGeo
-                    self.inspectEye.position = SCNVector3(0, 0, 0.35)
-                    self.status = triCount > 0
-                        ? "Xong Lần 1: \(triCount) mặt (\(vertCount) điểm) · \(markerWorld.count) marker vàng"
-                        : "Chưa thu được đủ điểm Lần 1 — hãy Xóa và quét lại"
-                }
-                self.queue.async {
-                    if self.scanGeneration == gen {
-                        self.lastMesh = coarseMesh
-                    }
-                }
-            }
-        }
-    }
-
-    func startFineScan() {
-        guard phase == .coarseReady else { return }
-        phase = .scanningFine
-        alert = .waitingRelock
-        file = nil
-
-        queue.async {
-            self.scanGeneration += 1
-            let gen = self.scanGeneration
-            self.currentPhase = .scanningFine
-            self.isMeshing = true
-            DispatchQueue.main.async {
-                self.liveNode.geometry = nil
-                self.alert = .waitingRelock
-                self.status = "Đang chuẩn bị lưới mịn & giữ khung Lần 1..."
-            }
-
-            let seeded = self.mesher.prepareFineFromCoarse()
-            let markerWorld = self.markerTracker.worldPositions()
-            self.pose = matrix_identity_float4x4
-            self.lastQuat = self.currentQuat()
-            self.lostFrames = 0
-            self.isRelocking = true
-            self.relockWarmup = 0
-
-            let snap = self.mesher.makeSnapshot()
-            let fallbackMesh = self.lastMesh
-            let fineVoxelMm = self.mesher.voxelSize * 1000.0
-
-            self.meshQueue.async {
-                var previewMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 16, smoothPasses: 1, filterDust: false)
-                } ?? MeshData()
-                if previewMesh.indices.isEmpty { previewMesh = fallbackMesh }
-                let geo = TSDFMesher.makeSceneGeometry(previewMesh, flip: { self.flip($0) }, alpha: 0.88)
-                let markerGeo = self.markerCloud(markerWorld.map { self.flip($0) })
-                let triCount = previewMesh.indices.count / 3
-                DispatchQueue.main.async {
-                    guard self.phase == .scanningFine else { return }
-                    self.arEye.simdTransform = matrix_identity_float4x4
-                    if let geo { self.modelNode.geometry = geo }
-                    self.markerNode.geometry = markerGeo
-                    self.alert = .waitingRelock
-                    self.status = seeded
-                        ? String(format: "Lần 2 (%.2f mm): khớp chấm vàng để sửa đè mịn (%d mặt)", fineVoxelMm, triCount)
-                        : "Lần 2: đưa máy khớp chấm vàng để bắt lại vị trí"
-                }
-                self.queue.async {
-                    if self.scanGeneration == gen {
-                        self.lastMesh = previewMesh
-                    }
-                    self.isMeshing = false
-                }
-            }
-        }
-    }
-
-    func resumeFineScan() {
-        guard phase == .finished else { return }
-        phase = .scanningFine
-        alert = .waitingRelock
-        file = nil
-
-        queue.async {
-            self.scanGeneration += 1
-            let gen = self.scanGeneration
-            self.currentPhase = .scanningFine
-            self.isMeshing = false
-            self.mesher.commitFineLayerForResume()
-            let markerWorld = self.markerTracker.worldPositions()
-            self.pose = matrix_identity_float4x4
-            self.lastQuat = self.currentQuat()
-            self.lostFrames = 0
-            self.isRelocking = true
-            self.relockWarmup = 0
-
-            let existing = self.lastMesh
-            let fineVoxelMm = self.mesher.voxelSize * 1000.0
-            self.meshQueue.async {
-                let geo = TSDFMesher.makeSceneGeometry(existing, flip: { self.flip($0) }, alpha: 0.88)
-                let markerGeo = self.markerCloud(markerWorld.map { self.flip($0) })
-                let triCount = existing.indices.count / 3
-                DispatchQueue.main.async {
-                    guard self.phase == .scanningFine, self.scanGeneration == gen else { return }
-                    self.arEye.simdTransform = matrix_identity_float4x4
-                    if let geo { self.modelNode.geometry = geo }
-                    self.markerNode.geometry = markerGeo
-                    self.alert = .waitingRelock
-                    self.status = String(format: "Bồi mịn (%.2f mm): khớp chấm vàng (%d mặt)", fineVoxelMm, triCount)
-                }
-            }
-        }
-    }
-
-    func finishFineScan() {
-        guard phase == .scanningFine else { return }
+    func stopScan() {
+        guard phase == .scanning else { return }
         phase = .finished
         alert = .none
         file = nil
@@ -681,15 +510,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.liveNode.geometry = nil
                 self.markerNode.geometry = nil
                 self.alert = .none
-                self.status = "Đang ghép & hoàn thiện lưới mịn..."
+                self.status = "Đang hoàn thiện mesh mịn..."
             }
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 16, smoothPasses: 2, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 12, minObs: 2, smoothPasses: 3, filterDust: true)
                 } ?? MeshData()
                 if finalMesh.indices.isEmpty, let snap {
-                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 10, smoothPasses: 2, filterDust: true)
+                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, minObs: 1, smoothPasses: 3, filterDust: true)
                 }
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -705,7 +534,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     if let geo { self.modelNode.geometry = geo }
                     self.markerNode.geometry = nil
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
-                    self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt (\(vertCount) điểm)" : "Chưa thu được bề mặt"
+                    self.status = triCount > 0
+                        ? "Hoàn tất: \(triCount) mặt (\(vertCount) điểm) · có thể bấm Quét tiếp để lấp chỗ thiếu"
+                        : "Chưa thu được bề mặt (cần quét lâu hơn chút)"
                 }
                 self.queue.async {
                     if self.scanGeneration == gen {
@@ -719,6 +550,44 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
     }
 
+    // Quét tiếp trên CÙNG khối TSDF: chỉ lấp phần chưa khóa, tuyệt đối không ghi đè phần đã khóa
+    func resumeScan() {
+        guard phase == .finished else { return }
+        phase = .scanning
+        alert = .rebalanced
+        file = nil
+
+        queue.async {
+            self.scanGeneration += 1
+            let gen = self.scanGeneration
+            self.currentPhase = .scanning
+            self.isMeshing = false
+            self.pose = matrix_identity_float4x4
+            self.prevFramePose = matrix_identity_float4x4
+            self.lastQuat = self.currentQuat()
+            self.lostFrames = 0
+            self.skipStreak = 0
+            self.isRelocking = true
+            self.relockWarmup = 0
+            let markerWorld = self.markerTracker.worldPositions()
+            let existing = self.lastMesh
+
+            self.meshQueue.async {
+                let geo = TSDFMesher.makeSceneGeometry(existing, flip: { self.flip($0) }, alpha: 0.88)
+                let markerGeo = self.markerCloud(markerWorld.map { self.flip($0) })
+                let triCount = existing.indices.count / 3
+                DispatchQueue.main.async {
+                    guard self.phase == .scanning, self.scanGeneration == gen else { return }
+                    self.arEye.simdTransform = matrix_identity_float4x4
+                    if let geo { self.modelNode.geometry = geo }
+                    self.markerNode.geometry = markerGeo
+                    self.alert = .rebalanced
+                    self.status = "Quét tiếp (\(triCount) mặt): xoay vùng có chấm vàng vào khung để tự khớp"
+                }
+            }
+        }
+    }
+
     func reset() {
         phase = .idle
         alert = .none
@@ -726,24 +595,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
-            self.icpKeys = []
-            self.icpKeys.reserveCapacity(90000)
-            self.icpSum = SIMD3<Float>()
-            self.mesher.configureCoarse()
+            self.resetTrackingState()
+            self.mesher.reset()
             self.markerTracker.reset()
             self.lastMesh = MeshData()
             self.isMeshing = false
-            self.pose = matrix_identity_float4x4
-            self.lastQuat = self.currentQuat()
-            self.homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
-            self.anchorQuat = nil
-            self.lastGoodPose = matrix_identity_float4x4
-            self.lastGoodQuat = self.lastQuat
-            self.lostFrames = 0
-            self.isRelocking = false
-            self.relockWarmup = 0
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
@@ -765,7 +621,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
                          timestamp: CMTime, connection: AVCaptureConnection) {
-        if currentPhase == .coarseReady || currentPhase == .finished { return }
+        if currentPhase == .finished { return }
         frame += 1
         let data = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         guard let cal = data.cameraCalibrationData else { return }
@@ -780,11 +636,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
         let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
 
-        let isFine = (currentPhase == .scanningFine)
         let lo: Float = 0.15
-        let hiLimitMm: Float = isFine ? min(400, max(200, currentDepthLimit)) : currentDepthLimit
+        let hiLimitMm = min(500, max(200, currentDepthLimit))
         let hi: Float = hiLimitMm / 1000.0
-        let xyMax: Float = isFine ? 0.19 : 0.16
+        let xyMax: Float = 0.19
 
         @inline(__always)
         func depthAt(_ x: Int, _ y: Int) -> Float {
@@ -795,7 +650,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
         }
 
-        // Lọc 2 px chuẩn efd34a0: scanSamples theo vùng quét hiện tại, trackSamples giữ bám khi > hi (Lần 2) hoặc khi bắt lại
+        // scanSamples (<= độ sâu cài đặt) để dựng mesh; trackSamples (<= 65 cm) để giữ bám khi lỡ ra xa
         var scanSamples: [Sample] = []
         var trackSamples: [Sample] = []
         scanSamples.reserveCapacity(6000)
@@ -826,9 +681,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if currentPhase == .idle {
             message = "Xem trước: \(scanSamples.count) điểm"
-        } else if currentPhase == .scanningCoarse || currentPhase == .scanningFine {
+        } else if currentPhase == .scanning {
             let qNow = currentQuat()
-            let isTooFarNow = isFine && (scanSamples.count < 260)
+            let isTooFarNow = scanSamples.count < 260
             let liveMarkers = AutoMarkerTracker.extractLiveKeypoints(
                 base: base, row: row, w: w, h: h, fx: fx, fy: fy, cx: cx, cy: cy,
                 lo: lo, hi: isTooFarNow ? 0.65 : hi, xyMax: isTooFarNow ? 0.22 : xyMax
@@ -842,38 +697,40 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     markerTracker.integrate(live: liveMarkers, pose: pose)
                     mesher.integrate(samples: scanSamples, pose: pose)
                     lastQuat = qNow
+                    prevFramePose = pose
                     lastGoodPose = pose
                     lastGoodQuat = qNow
                     lostFrames = 0
                     isRelocking = false
-                    message = "Quét thô Lần 1: đang khởi tạo..."
+                    message = "Đang khởi tạo..."
                 } else {
+                    frameAlert = trackSamples.count > 300 ? .tooFar(Int(hiLimitMm)) : .none
                     message = "Đưa vật vào trong \(Int(hiLimitMm)) mm để bắt đầu..."
                 }
             } else {
                 let alignSamples = isTooFarNow ? trackSamples : scanSamples
 
                 if isRelocking {
-                    // Đang ở trạng thái reset về vị trí 0: giữ pose = identity và tự bắt bám ngay bằng marker vàng + 360°
+                    // Reset về 0 và tự bắt lại bằng marker vàng (PPF) + con quay + xoay 360°
                     pose = matrix_identity_float4x4
-                    frameAlert = isFine ? .waitingRelock : .rebalanced
+                    frameAlert = .rebalanced
 
                     if alignSamples.count >= 180,
                        let (matchedPose, _) = tryRelocalize(alignSamples, liveMarkers: liveMarkers, qNow: qNow,
                                                             fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
                         pose = matchedPose
+                        prevFramePose = matchedPose
                         lastGoodPose = matchedPose
                         lastQuat = qNow
                         lastGoodQuat = qNow
                         isRelocking = false
                         lostFrames = 0
+                        skipStreak = 0
                         relockWarmup = 1
                         frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
-                        message = isFine ? "Đã bắt khớp bằng marker Lần 2!" : "Đã tự khớp lại bằng marker!"
+                        message = "Đã tự khớp lại bằng marker — tiếp tục quét!"
                     } else {
-                        message = isFine
-                            ? "Xoay vùng có chấm vàng vào khung (≤ \(Int(hiLimitMm)) mm)"
-                            : "Đã reset về 0 — xoay vùng có chấm vàng vào khung"
+                        message = "Đã reset về 0 — xoay vùng có chấm vàng vào khung"
                     }
                 } else if alignSamples.count > 250 {
                     let pred = predictedPoseFrom(basePose: pose, baseQuat: lastQuat, qNow: qNow)
@@ -887,7 +744,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         ?? (rotDiff > 0.02 ? align(alignSamples, initPose: pose, prevPose: pose, checkMotionGate: true,
                                                     fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
 
-                    // Cứu bám tức thì ngay trong frame bằng marker vàng khi người dùng xoay vật ngẫu nhiên
+                    // Cứu bám tức thì trong frame bằng marker vàng khi xoay vật ngẫu nhiên
                     if rms == nil && markerTracker.lockedCount >= 4 && liveMarkers.count >= 4 {
                         let markerPoses = markerTracker.estimatePoses(from: liveMarkers)
                         if !markerPoses.isEmpty {
@@ -904,6 +761,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                             if let (rp, rr) = bestRescued {
                                 pose = rp
                                 rms = rr
+                                prevFramePose = rp
                             } else {
                                 pose = savedPose
                             }
@@ -911,31 +769,39 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     }
 
                     if let rms {
+                        // Đo mức ổn định so với khung trước để quyết định có tích hợp hay không
+                        let dA = rotationAngle(prevFramePose, pose)
+                        let dT = simd_distance(
+                            SIMD3(prevFramePose.columns.3.x, prevFramePose.columns.3.y, prevFramePose.columns.3.z),
+                            SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+                        )
+                        let steady = dA < 0.020 && dT < 0.008
+                        prevFramePose = pose
                         lastQuat = qNow
                         lastGoodPose = pose
                         lastGoodQuat = qNow
                         lostFrames = 0
+
                         if relockWarmup > 0 {
                             relockWarmup -= 1
                             frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
-                            message = isFine ? "Đã khớp Lần 2..." : "Đã bám lại..."
+                            message = "Đã bám lại..."
                         } else if isTooFarNow {
                             frameAlert = .tooFar(Int(hiLimitMm))
-                            message = "Quá xa (> \(Int(hiLimitMm)) mm) · \(lastMesh.indices.count / 3) mặt · \(markerTracker.markers.count) marker vàng"
+                            message = "Quá xa (> \(Int(hiLimitMm)) mm) · khóa \(lockPercent)%"
                         } else {
-                            if isFine {
-                                if rms < 0.0018 { fuseICP(scanSamples) }
-                                if rms < 0.0019 { markerTracker.integrate(live: liveMarkers, pose: pose) }
-                                if rms < 0.0020 { mesher.integrate(samples: scanSamples, pose: pose) }
-                                message = "Quét mịn Lần 2: \(lastMesh.indices.count / 3) mặt · \(markerTracker.markers.count) marker vàng"
+                            // Chỉ tích hợp khung CHẤT LƯỢNG CAO: bám sát mô hình, ít sai số, di chuyển đủ chậm
+                            let good = steady && rms < 0.0020 && lastAlignRatio >= 0.15
+                            if good {
+                                fuseICP(scanSamples)
+                                markerTracker.integrate(live: liveMarkers, pose: pose)
+                                mesher.integrate(samples: scanSamples, pose: pose)
+                                skipStreak = 0
                             } else {
-                                if rms < 0.0025 { fuseICP(scanSamples) }
-                                if rms < 0.0022 {
-                                    markerTracker.integrate(live: liveMarkers, pose: pose)
-                                    mesher.integrate(samples: scanSamples, pose: pose)
-                                }
-                                message = "Quét thô Lần 1: \(lastMesh.indices.count / 3) mặt · \(markerTracker.markers.count) marker vàng"
+                                skipStreak += 1
+                                if !steady && skipStreak >= 6 { frameAlert = .tooFast }
                             }
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)% · \(markerTracker.markers.count) marker vàng"
                         }
                     } else {
                         lostFrames += 1
@@ -946,9 +812,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                             message = "Mất bám — xoay vùng có chấm vàng vào khung"
                         } else {
                             frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
-                            message = isFine
-                                ? "Quét mịn Lần 2: \(lastMesh.indices.count / 3) mặt"
-                                : "Quét thô Lần 1: \(lastMesh.indices.count / 3) mặt"
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)%"
                         }
                     }
                 } else {
@@ -971,7 +835,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let currentEye = flipMat * pose * flipMat
 
         let showLivePoints = (frame % 3 == 0) &&
-            (currentPhase == .idle || (currentPhase == .scanningCoarse && lastMesh.indices.isEmpty && !isRelocking))
+            (currentPhase == .idle || (currentPhase == .scanning && lastMesh.indices.isEmpty && !isRelocking))
         var liveGeo: SCNGeometry?
         if showLivePoints {
             let ptsSource = scanSamples
@@ -986,19 +850,20 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
-        let isActiveScan = (currentPhase == .scanningCoarse || currentPhase == .scanningFine)
+        let isActiveScan = (currentPhase == .scanning)
         if isActiveScan && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
-            let liveMinW: UInt8 = isFine ? 16 : 12
-            let targetPhase = currentPhase
-            let markerPts = self.markerTracker.worldPositions().map { self.flip($0) }
+            let markerPts = markerTracker.worldPositions().map { self.flip($0) }
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: liveMinW, smoothPasses: 1, filterDust: false)
-                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 10, minObs: 2, smoothPasses: 1, filterDust: false)
+                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.92, showLock: true)
                 let markerGeo = self.markerCloud(markerPts)
+                var lockedVerts = 0
+                for f in mesh.vertLocked where f { lockedVerts += 1 }
+                let pct = mesh.vertices.isEmpty ? 0 : (lockedVerts * 100) / mesh.vertices.count
                 DispatchQueue.main.async {
-                    guard self.phase == targetPhase else { return }
+                    guard self.phase == .scanning else { return }
                     if let geo {
                         self.liveNode.geometry = nil
                         self.modelNode.geometry = geo
@@ -1008,6 +873,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 self.queue.async {
                     if self.scanGeneration == gen {
                         self.lastMesh = mesh
+                        self.lockPercent = pct
                     }
                     self.isMeshing = false
                 }
@@ -1104,24 +970,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         var shortlist: [simd_float4x4] = []
         shortlist.reserveCapacity(9)
 
-        // Ưu tiên #1: Ứng viên từ Marker vàng tự tạo (bắt lại chính xác ngay cả khi xoay vật bằng tay trước camera cố định)
         let markerPoses = markerTracker.estimatePoses(from: liveMarkers)
         shortlist.append(contentsOf: markerPoses)
 
         var candidates: [simd_float4x4] = []
         candidates.reserveCapacity(11)
 
-        // 0: Khớp mặt trước trực diện tại vị trí 0
         let idRot = simd_float3x3(diagonal: SIMD3<Float>(repeating: 1))
         candidates.append(makePose(rot: idRot, targetWorld: homeFrontCentroid, cCam: cCam))
-
-        // 1: Dự đoán con quay CoreMotion từ vị trí bám tốt gần nhất
         candidates.append(predictedPoseFrom(basePose: lastGoodPose, baseQuat: lastGoodQuat, qNow: qNow))
-
-        // 2: Chính vị trí bám tốt gần nhất
         candidates.append(lastGoodPose)
 
-        // 3..10: Xoay 360° quanh tâm vật có bù độ dày từ tâm -> mặt trước
         let thickness = max(0.02, min(0.12, simd_length(cWorld - homeFrontCentroid)))
         let baseRot: simd_float3x3
         if let q0 = anchorQuat, let q1 = qNow {
@@ -1282,6 +1141,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             guard dAngle <= 0.35 && dTrans <= 0.06 else { return nil }
         }
 
+        lastAlignRatio = Float(count) / Float(max(1, samples.count / 4))
         pose = t
         return rms
     }
@@ -1326,8 +1186,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            let mw: UInt8 = (currentPhase == .scanningCoarse || currentPhase == .coarseReady) ? 12 : 16
-            lastMesh = mesher.extractMesh(minWeight: mw, smoothPasses: 2, filterDust: true)
+            lastMesh = mesher.extractMesh(minWeight: 12, minObs: 2, smoothPasses: 3, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
             if !silent {
