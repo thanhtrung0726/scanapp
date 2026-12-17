@@ -1,11 +1,10 @@
 # Yêu Cầu & Lộ Trình Scan3D (TrueDepth iOS)
 
-## Trạng thái hiện tại: Chuẩn bản mượt nhất (`efd34a0` + UI 3 trạng thái) + Tối ưu chống đứng hình 2–3s
+## Trạng thái hiện tại: Chế độ `Model tĩnh → No-Marker` (Marker Ảo Drost PPF + Quét < 20 cm)
 
-Ứng dụng giữ **100% thuật toán quét, bám ICP và TSDF Surface Nets của bản mượt nhất `efd34a0`** (kèm UI 3 trạng thái và phím cứng âm lượng), đồng thời áp dụng gói tối ưu hiệu năng thuần kỹ thuật để loại bỏ hiện tượng đứng hình 2–3 giây trên iPhone XS Max:
-
-| Thành phần | Thiết lập & tối ưu đang dùng |
+| Thành phần | Thiết lập & nâng cấp hiện tại |
 |---|---|
-| **TSDF & Surface Nets** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Lưới `192³` voxel `1.5 mm` (`28.8 cm`), `truncFront = 6 mm`, `truncBack = 3 mm`, `step = 1.2 mm`, tích lũy `min(240, oldW + wAdd)`, Taubin `0.40 / -0.42`. Tối ưu `makeSnapshot()` bằng copy từng hàng bộ nhớ (`update(from:count:)`), thay `Dictionary` `cellMap` thành mảng phẳng `[Int32]`, cấp phát trước `vertices`/`normals`/`indices` và bỏ tạo mảng tạm trong `emitQuad`. |
-| **Bám vị trí Gyro + ICP** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | CoreMotion + ICP point-to-plane coarse-to-fine (`0.035 -> 0.012 m`, `rms < 0.003`) nguyên bản `efd34a0` (không chặn `dAngle/dTrans`), `maxICPPoints = 25000`. Tối ưu hệ phương trình `6×7` dạng mảng phẳng `42` phần tử (không cấp phát mảng nhỏ trong vòng lặp), giới hạn tạo key mới cho `model` ở `220.000` (tránh rehash giữa lúc quét), dựng mesh live mỗi `15` frame (`~2 Hz`) và giữ `AROverlayView` ở `30 fps`. |
-| **Giao diện & Phím âm lượng** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | 3 trạng thái (`idle` -> `scanning` -> `finished`), phím Tăng/Giảm âm lượng, hộp thoại xác nhận `Xóa`, căn giữa model 3D, chỉ cập nhật `status` khi chuỗi đổi, và lưu ngầm `.ply` gốc ở chế độ `silent: true`. |
+| **Cấu trúc chế độ 2×2** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | Chọn riêng `Model tĩnh` / `Bàn xoay` và `No-Marker` / `Marker`. Hiện kích hoạt hoàn chỉnh **`Model tĩnh • No-Marker`**; 3 tổ hợp còn lại hiển thị sẵn trên UI để mở rộng ở các bản kế tiếp. |
+| **Quét gần < 20 cm & Dựng lưới mượt** ([App.swift](file:///T:/Scan%203d/App/App.swift), [Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Hạ `lo = 0.06` (thanh độ sâu `120–800 mm`), nới ngưỡng nhảy lân cận `8 mm`, `samples > 120`, `align` `count > 60`; dựng lưới live theo thời gian thực `0.25s` (~4 lần/giây) và tái sử dụng bộ đệm `meshCellMap` bằng `memset` để tránh cấp phát/giải phóng 28 MB RAM gây đứng hình. |
+| **Tạo Marker Ảo & Tái Bám Mọi Góc** ([MarkerRelocalizer.swift](file:///T:/Scan%203d/App/MarkerRelocalizer.swift)) | Tự chọn lọc marker 3D ảo trên bề mặt đã quét (ưu tiên gờ/góc/đỉnh cong `salience ≥ 0.08` cách `12 mm` + phủ đều `18 mm`, tối đa `220` mốc, khóa sau `3` lần quan sát và chấm màu vàng lên lưới); định vị toàn cục 6-DoF bất biến góc xoay & khoảng cách bằng bỏ phiếu Hough Drost 4D PPF (`32,768` bucket, `24` bin góc xoắn `α`) + kiểm chứng đồng thuận bề mặt `8 mm` + ICP hội tụ rộng (`wideCapture`). |
+| **TSDF & Surface Nets chuẩn `efd34a0`** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Giữ nguyên lưới `192³`, voxel `1.5 mm`, `truncFront = 6 mm`, `truncBack = 3 mm`, tích lũy `min(240, oldW + wAdd)` và Taubin `0.40 / -0.42`. |

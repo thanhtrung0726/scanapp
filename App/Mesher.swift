@@ -182,16 +182,31 @@ final class TSDFMesher {
     }
 
     static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
+        var scratch: [Int32] = []
+        return extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, cellMap: &scratch)
+    }
+
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, smoothPasses: Int = 1,
+                            cellMap: inout [Int32]) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
         let sz = snap.z1 - snap.z0
         let strideZ = sx * sy
+        let cellCount = sx * sy * sz
 
         var vertices: [SIMD3<Float>] = []
         vertices.reserveCapacity(32768)
         var normals: [SIMD3<Float>] = []
         normals.reserveCapacity(32768)
-        var cellMap = [Int32](repeating: -1, count: sx * sy * sz)
+        if cellMap.count < cellCount {
+            cellMap = [Int32](repeating: -1, count: cellCount)
+        } else {
+            cellMap.withUnsafeMutableBufferPointer { buf in
+                if let ptr = buf.baseAddress {
+                    memset(ptr, 0xFF, cellCount * MemoryLayout<Int32>.size)
+                }
+            }
+        }
 
         var cornerSdf = [Float](repeating: 0, count: 8)
         for z in 1..<(sz - 1) {
