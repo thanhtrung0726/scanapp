@@ -1,11 +1,11 @@
 # Yêu Cầu & Lộ Trình Scan3D (TrueDepth iOS)
 
-## Trạng thái hiện tại: Quy về chuẩn bản mượt nhất (`efd34a0` + UI 3 trạng thái)
+## Trạng thái hiện tại: Chuẩn bản mượt nhất (`efd34a0` + UI 3 trạng thái) + Tối ưu chống đứng hình 2–3s
 
-Ứng dụng đã được khôi phục hoàn toàn về đúng logic quét, bám vị trí và tạo lưới sáp xanh TSDF mượt nhất của mốc `efd34a0`, loại bỏ các thử nghiệm phức tạp gây nặng máy/lỗi bám (quét 2 lần, `AutoMarker.swift`, khóa thống kê `v10`/`v11`, và chốt chặn `dAngle/dTrans` trong ICP).
+Ứng dụng giữ **100% thuật toán quét, bám ICP và TSDF Surface Nets của bản mượt nhất `efd34a0`** (kèm UI 3 trạng thái và phím cứng âm lượng), đồng thời áp dụng gói tối ưu hiệu năng thuần kỹ thuật để loại bỏ hiện tượng đứng hình 2–3 giây trên iPhone XS Max:
 
-| Thành phần | Thiết lập chuẩn đang dùng |
+| Thành phần | Thiết lập & tối ưu đang dùng |
 |---|---|
-| **TSDF & Surface Nets** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Lưới `192³`, voxel `1.5 mm` (`28.8 cm`), `truncFront = 6 mm`, `truncBack = 3 mm`, `step = 1.2 mm`; trọng số góc nhìn `wAdd = max(1.5, 10 * cos²θ)` tích lũy `min(240, oldW + wAdd)` giúp bề mặt tự cứng sau ~1 giây; Surface Nets + Taubin không co ngót (`0.40 / -0.42`, `minWeight = 12`, live `1` pass mỗi 6 frame, dừng `2` pass). |
-| **Bám vị trí Gyro + ICP** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | Dự đoán góc xoay bằng CoreMotion + ICP point-to-plane coarse-to-fine (`0.035 -> 0.012 m`, `stride 4`, `count > 100`, `rms < 0.003`); bỏ chốt chặn `dAngle/dTrans` để dễ tự bắt lại khi đưa vật về góc cũ; đám mây tham chiếu 3 mm giới hạn `25.000` điểm giúp giữ mượt 30 fps mà vẫn phủ kín 360°. |
-| **Giao diện & Tiện ích** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | 3 trạng thái gọn gàng (`idle` chỉ có thanh độ sâu `200–800 mm` + `Quét`; `scanning` chỉ có `Dừng`; `finished` hiển thị model 3D căn giữa + `Xuất file` STL/OBJ/PLY/XYZ/ASC + `Xóa` có hộp thoại xác nhận Có/Không), hỗ trợ phím cứng Tăng/Giảm âm lượng để Quét/Dừng và lưu ngầm file `.ply` gốc (`silent: true`) không làm nhảy giao diện. |
+| **TSDF & Surface Nets** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Lưới `192³` voxel `1.5 mm` (`28.8 cm`), `truncFront = 6 mm`, `truncBack = 3 mm`, `step = 1.2 mm`, tích lũy `min(240, oldW + wAdd)`, Taubin `0.40 / -0.42`. Tối ưu `makeSnapshot()` bằng copy từng hàng bộ nhớ (`update(from:count:)`), thay `Dictionary` `cellMap` thành mảng phẳng `[Int32]`, cấp phát trước `vertices`/`normals`/`indices` và bỏ tạo mảng tạm trong `emitQuad`. |
+| **Bám vị trí Gyro + ICP** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | CoreMotion + ICP point-to-plane coarse-to-fine (`0.035 -> 0.012 m`, `rms < 0.003`) nguyên bản `efd34a0` (không chặn `dAngle/dTrans`), `maxICPPoints = 25000`. Tối ưu hệ phương trình `6×7` dạng mảng phẳng `42` phần tử (không cấp phát mảng nhỏ trong vòng lặp), giới hạn tạo key mới cho `model` ở `220.000` (tránh rehash giữa lúc quét), dựng mesh live mỗi `15` frame (`~2 Hz`) và giữ `AROverlayView` ở `30 fps`. |
+| **Giao diện & Phím âm lượng** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | 3 trạng thái (`idle` -> `scanning` -> `finished`), phím Tăng/Giảm âm lượng, hộp thoại xác nhận `Xóa`, căn giữa model 3D, chỉ cập nhật `status` khi chuỗi đổi, và lưu ngầm `.ply` gốc ở chế độ `silent: true`. |

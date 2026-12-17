@@ -142,15 +142,25 @@ final class TSDFMesher {
         var subSdf = [Float](repeating: 1.0, count: count)
         var subWeight = [UInt8](repeating: 0, count: count)
 
-        for z in z0..<z1 {
-            let dzBase = (z - z0) * sy
-            let szBase = z * n
-            for y in y0..<y1 {
-                let dBase = (dzBase + (y - y0)) * sx
-                let sBase = (szBase + y) * n + x0
-                for dx in 0..<sx {
-                    subSdf[dBase + dx] = sdf[sBase + dx]
-                    subWeight[dBase + dx] = weight[sBase + dx]
+        sdf.withUnsafeBufferPointer { srcSdf in
+            subSdf.withUnsafeMutableBufferPointer { dstSdf in
+                weight.withUnsafeBufferPointer { srcWeight in
+                    subWeight.withUnsafeMutableBufferPointer { dstWeight in
+                        guard let sS = srcSdf.baseAddress,
+                              let dS = dstSdf.baseAddress,
+                              let sW = srcWeight.baseAddress,
+                              let dW = dstWeight.baseAddress else { return }
+                        for z in z0..<z1 {
+                            let dzBase = (z - z0) * sy
+                            let szBase = z * n
+                            for y in y0..<y1 {
+                                let dBase = (dzBase + (y - y0)) * sx
+                                let sBase = (szBase + y) * n + x0
+                                dS.advanced(by: dBase).update(from: sS.advanced(by: sBase), count: sx)
+                                dW.advanced(by: dBase).update(from: sW.advanced(by: sBase), count: sx)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -178,8 +188,10 @@ final class TSDFMesher {
         let strideZ = sx * sy
 
         var vertices: [SIMD3<Float>] = []
+        vertices.reserveCapacity(32768)
         var normals: [SIMD3<Float>] = []
-        var cellMap: [Int: Int32] = [:]
+        normals.reserveCapacity(32768)
+        var cellMap = [Int32](repeating: -1, count: sx * sy * sz)
 
         var cornerSdf = [Float](repeating: 0, count: 8)
         for z in 1..<(sz - 1) {
@@ -235,13 +247,16 @@ final class TSDFMesher {
         if vertices.isEmpty { return MeshData() }
 
         var indices: [Int32] = []
+        indices.reserveCapacity(vertices.count * 6)
         @inline(__always)
-        func emitQuad(_ v0: Int32?, _ v1: Int32?, _ v2: Int32?, _ v3: Int32?, flipOrder: Bool) {
-            guard let a = v0, let b = v1, let c = v2, let d = v3 else { return }
+        func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool) {
+            guard a >= 0, b >= 0, c >= 0, d >= 0 else { return }
             if flipOrder {
-                indices.append(contentsOf: [a, c, b, a, d, c])
+                indices.append(a); indices.append(c); indices.append(b)
+                indices.append(a); indices.append(d); indices.append(c)
             } else {
-                indices.append(contentsOf: [a, b, c, a, c, d])
+                indices.append(a); indices.append(b); indices.append(c)
+                indices.append(a); indices.append(c); indices.append(d)
             }
         }
 

@@ -235,11 +235,12 @@ struct AROverlayView: UIViewRepresentable {
         v.isOpaque = false
         v.allowsCameraControl = false
         v.autoenablesDefaultLighting = false
+        v.preferredFramesPerSecond = 30
         return v
     }
 
     func updateUIView(_ v: SCNView, context: Context) {
-        v.pointOfView = pointOfView
+        if v.pointOfView !== pointOfView { v.pointOfView = pointOfView }
     }
 }
 
@@ -279,6 +280,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var scanGeneration = 0
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
+    private let maxModelPoints = 220000
     private let maxICPPoints = 25000
     private var icpCloud: [Sample] = []
     private var icpKeys = Set<SIMD3<Int32>>()
@@ -525,6 +527,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         var samples: [Sample] = []
+        samples.reserveCapacity(20000)
         for y in stride(from: 2, to: h - 2, by: 2) {
             for x in stride(from: 2, to: w - 2, by: 2) {
                 let z = depthAt(x, y)
@@ -583,7 +586,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
         }
 
-        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
+        if currentPhase == .scanning && !isMeshing && frame % 15 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
@@ -609,9 +612,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.arEye.simdTransform = currentEye
             if updateLive {
                 self.liveNode.geometry = liveGeo
-                self.status = message
+                if self.status != message { self.status = message }
             } else if frameCopy % 3 == 0 {
-                self.status = message
+                if self.status != message { self.status = message }
             }
         }
     }
@@ -666,6 +669,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let maxDist: Float = iter < 3 ? 0.035 : 0.012
 
             var center = SIMD3<Float>(), pairs: [(SIMD3<Float>, Sample)] = []
+            pairs.reserveCapacity(samples.count / 4 + 1)
             for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
@@ -682,31 +686,44 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             count = pairs.count
             guard count > 100 else { return nil }
             center /= Float(count)
-            var A = [[Double]](repeating: [Double](repeating: 0, count: 7), count: 6)
-            var err: Float = 0
+            var A = [Double](repeating: 0, count: 42)
+            var J = [Double](repeating: 0, count: 6)
+            var err: Double = 0
             for (q, m) in pairs {
                 let c = simd_cross(q - center, m.n)
-                let J: [Double] = [c.x, c.y, c.z, m.n.x, m.n.y, m.n.z].map(Double.init)
-                let r = simd_dot(q - m.p, m.n)
+                J[0] = Double(c.x); J[1] = Double(c.y); J[2] = Double(c.z)
+                J[3] = Double(m.n.x); J[4] = Double(m.n.y); J[5] = Double(m.n.z)
+                let r = Double(simd_dot(q - m.p, m.n))
                 err += r * r
                 for a in 0..<6 {
-                    for b in 0..<6 { A[a][b] += J[a] * J[b] }
-                    A[a][6] -= J[a] * Double(r)
+                    let Ja = J[a]
+                    let rowA = a * 7
+                    for b in a..<6 { A[rowA + b] += Ja * J[b] }
+                    A[rowA + 6] -= Ja * r
                 }
             }
-            rms = (err / Float(count)).squareRoot()
+            for a in 0..<6 {
+                for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
+            }
+            rms = Float((err / Double(count)).squareRoot())
             for i in 0..<6 {
-                A[i][i] += 1e-6
+                A[i * 7 + i] += 1e-6
+                let pivot = A[i * 7 + i]
                 for r in 0..<6 where r != i {
-                    let f = A[r][i] / A[i][i]
-                    for c in i..<7 { A[r][c] -= f * A[i][c] }
+                    let f = A[r * 7 + i] / pivot
+                    for c in i..<7 { A[r * 7 + c] -= f * A[i * 7 + c] }
                 }
             }
-            let x = (0..<6).map { Float(A[$0][6] / A[$0][$0]) }
-            let rot = SIMD3(x[0], x[1], x[2]), angle = simd_length(rot)
+            let x0 = Float(A[6] / A[0])
+            let x1 = Float(A[13] / A[8])
+            let x2 = Float(A[20] / A[16])
+            let x3 = Float(A[27] / A[24])
+            let x4 = Float(A[34] / A[32])
+            let x5 = Float(A[41] / A[40])
+            let rot = SIMD3(x0, x1, x2), angle = simd_length(rot)
             let q = angle > 1e-7 ? simd_quatf(angle: angle, axis: rot / angle) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             var d = simd_float4x4(q)
-            d.columns.3 = SIMD4(center - q.act(center) + SIMD3(x[3], x[4], x[5]), 1)
+            d.columns.3 = SIMD4(center - q.act(center) + SIMD3(x3, x4, x5), 1)
             t = d * t
         }
         guard rms < 0.003 else { return nil }
@@ -720,10 +737,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let p = SIMD3(p4.x, p4.y, p4.z)
             let n = SIMD3(n4.x, n4.y, n4.z)
             let key = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
-            var v = model[key] ?? Voxel()
-            if v.c == 0 { modelSum += p }
-            if v.c < 50 { v.p += p; v.n += n; v.c += 1 }
-            model[key] = v
+            if var v = model[key] {
+                if v.c < 50 {
+                    v.p += p; v.n += n; v.c += 1
+                    model[key] = v
+                }
+            } else if model.count < maxModelPoints {
+                modelSum += p
+                model[key] = Voxel(p: p, n: n, c: 1)
+            }
 
             if icpCloud.count < maxICPPoints {
                 let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
