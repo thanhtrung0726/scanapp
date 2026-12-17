@@ -58,11 +58,11 @@ private struct GPUSample {
 }
 
 final class MetalTSDFEngine {
-    static let hashBuckets = 65536
-    static let hashMask = 65535
+    static let hashBuckets = 131072
+    static let hashMask = 131071
     static let blockSize = 8
     static let voxelsPerBlock = 512
-    static let maxBlocks = 24576
+    static let maxBlocks = 40960
 
     private(set) var voxelSize: Float = 0.0010
     private(set) var truncFront: Float = 0.0045

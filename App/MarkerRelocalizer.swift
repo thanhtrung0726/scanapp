@@ -25,8 +25,8 @@ struct VisualKeyframe {
 /// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) khi mất bám.
 final class MarkerRelocalizer {
     let maxKeyframes = 60
-    let maxFeaturesPerFrame = 120
-    let maxDisplayedMarkers = 240
+    let maxFeaturesPerFrame = 80
+    let maxDisplayedMarkers = 120
 
     private(set) var lockedCount = 0
     private(set) var keyframeCount = 0
@@ -107,15 +107,17 @@ final class MarkerRelocalizer {
 
         var worldFeats: [VisualFeature] = []
         worldFeats.reserveCapacity(camFeats.count)
+        var addedThisKF = 0
         for f in camFeats {
             let pw4 = pose * SIMD4<Float>(f.p, 1.0)
             let pw = SIMD3<Float>(pw4.x, pw4.y, pw4.z)
             worldFeats.append(VisualFeature(p: pw, d0: f.d0, d1: f.d1, d2: f.d2, d3: f.d3))
 
-            if displayedMarkers.count < maxDisplayedMarkers {
-                let gk = SIMD3<Int32>(Int32(floor(pw.x * 100.0)), Int32(floor(pw.y * 100.0)), Int32(floor(pw.z * 100.0)))
+            if addedThisKF < 10 && displayedMarkers.count < maxDisplayedMarkers {
+                let gk = SIMD3<Int32>(Int32(floor(pw.x * 33.3)), Int32(floor(pw.y * 33.3)), Int32(floor(pw.z * 33.3)))
                 if markerGrid.insert(gk).inserted {
                     displayedMarkers.append(pw)
+                    addedThisKF += 1
                 }
             }
         }

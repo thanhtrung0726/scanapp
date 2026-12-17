@@ -550,7 +550,7 @@ final class TSDFMesher {
                                   minWeight: UInt8 = 12,
                                   smoothPasses: Int = 2) -> MeshData {
         let blockCount = snap.blockCount
-        guard blockCount > 0, snap.hashTable.count == 65536 else { return MeshData() }
+        guard blockCount > 0, snap.hashTable.count == 131072 else { return MeshData() }
 
         let voxelCount = blockCount * 512
         var cellMap = [Int32](repeating: -1, count: voxelCount)
@@ -578,14 +578,14 @@ final class TSDFMesher {
                             func lookupBlock(_ bx: Int32, _ by: Int32, _ bz: Int32) -> Int {
                                 var slot = Int(((UInt32(bitPattern: bx) &* 73856093)
                                     ^ (UInt32(bitPattern: by) &* 19349663)
-                                    ^ (UInt32(bitPattern: bz) &* 83492791)) & 65535)
+                                    ^ (UInt32(bitPattern: bz) &* 83492791)) & 131071)
                                 for _ in 0..<64 {
                                     let entry = hPtr[slot]
                                     if entry.w < 0 { return -1 }
                                     if entry.x == bx && entry.y == by && entry.z == bz {
                                         return Int(entry.w)
                                     }
-                                    slot = (slot + 1) & 65535
+                                    slot = (slot + 1) & 131071
                                 }
                                 return -1
                             }

@@ -28,12 +28,14 @@ enum ScanMarkerMode: String, CaseIterable {
 }
 
 enum ScanScaleMode: String, CaseIterable {
-    case small = "Nhỏ (1.0 mm)"
-    case large = "Lớn (1.8 mm)"
+    case small = "Nhỏ 1.0"
+    case medium = "Vừa 1.35"
+    case large = "Lớn 1.8"
 
     var voxelSize: Float {
         switch self {
         case .small: return 0.0010
+        case .medium: return 0.00135
         case .large: return 0.0018
         }
     }
@@ -41,6 +43,7 @@ enum ScanScaleMode: String, CaseIterable {
     var truncFront: Float {
         switch self {
         case .small: return 0.0045
+        case .medium: return 0.0060
         case .large: return 0.0075
         }
     }
@@ -48,6 +51,7 @@ enum ScanScaleMode: String, CaseIterable {
     var truncBack: Float {
         switch self {
         case .small: return 0.0024
+        case .medium: return 0.0032
         case .large: return 0.0040
         }
     }
@@ -55,13 +59,14 @@ enum ScanScaleMode: String, CaseIterable {
     var maxDepthMM: Float {
         switch self {
         case .small: return 600
+        case .medium: return 800
         case .large: return 1000
         }
     }
 
     var sampleStride: Int {
         switch self {
-        case .small: return 2
+        case .small, .medium: return 2
         case .large: return 3
         }
     }
@@ -69,6 +74,7 @@ enum ScanScaleMode: String, CaseIterable {
     var shortLabel: String {
         switch self {
         case .small: return "Nhỏ 1.0mm"
+        case .medium: return "Vừa 1.35mm"
         case .large: return "Lớn 1.8mm"
         }
     }
@@ -372,21 +378,21 @@ struct ScanCanvasOverlayView: View {
             }
 
             if !yellowMarkers.isEmpty {
+                var yPath = Path()
                 for p in yellowMarkers {
-                    let rect = CGRect(x: CGFloat(p.x) * w - 3.5, y: CGFloat(p.y) * h - 3.5, width: 7.0, height: 7.0)
-                    let path = Path(ellipseIn: rect)
-                    context.fill(path, with: .color(Color.yellow))
-                    context.stroke(path, with: .color(Color.black.opacity(0.65)), lineWidth: 1.0)
+                    yPath.addEllipse(in: CGRect(x: CGFloat(p.x) * w - 3.5, y: CGFloat(p.y) * h - 3.5, width: 7.0, height: 7.0))
                 }
+                context.fill(yPath, with: .color(Color.yellow))
+                context.stroke(yPath, with: .color(Color.black.opacity(0.65)), lineWidth: 1.0)
             }
 
             if !memorizedRedPoints.isEmpty {
+                var rPath = Path()
                 for p in memorizedRedPoints {
-                    let rect = CGRect(x: CGFloat(p.x) * w - 3.0, y: CGFloat(p.y) * h - 3.0, width: 6.0, height: 6.0)
-                    let path = Path(ellipseIn: rect)
-                    context.fill(path, with: .color(Color.red.opacity(0.75)))
-                    context.stroke(path, with: .color(Color.white.opacity(0.6)), lineWidth: 0.8)
+                    rPath.addEllipse(in: CGRect(x: CGFloat(p.x) * w - 3.0, y: CGFloat(p.y) * h - 3.0, width: 6.0, height: 6.0))
                 }
+                context.fill(rPath, with: .color(Color.red.opacity(0.75)))
+                context.stroke(rPath, with: .color(Color.white.opacity(0.6)), lineWidth: 0.8)
             }
 
             for dot in redDots {
@@ -615,7 +621,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var goodFrameCount = 0
     private var scanGeneration = 0
 
-    private let maxICPPoints = 45000
+    private let maxICPPoints = 18000
     private var icpCloud: [Sample] = []
     private var icpSum = SIMD3<Float>()
     private var icpKeys = Set<SIMD3<Int32>>()
@@ -1151,6 +1157,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         return out
     }
 
+    private func blockSummary() -> String {
+        let blkCount = gpuMesher?.allocatedBlockCount ?? 0
+        let blkPct = min(100, blkCount * 100 / MetalTSDFEngine.maxBlocks)
+        return "\(blkCount) khối (\(blkPct)%)"
+    }
+
     private func shouldIntegrateNow(currentPose: simd_float4x4) -> Bool {
         if goodFrameCount < 6 || framesSinceIntegrate >= 8 { return true }
         let tDiff = simd_distance(
@@ -1352,6 +1364,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         let thermal = ProcessInfo.processInfo.thermalState
         let liveDownscale = (thermal == .serious || thermal == .critical) ? 3 : 2
+        let wantLiveRender = (goodFrameCount <= 2) || (frame % 2 == 0)
         let baseInterval: CFTimeInterval = liveTriCount >= 80000 ? 0.55 : (liveTriCount >= 35000 ? 0.35 : 0.20)
         let thermalInterval: CFTimeInterval = (thermal == .critical) ? 0.70 : ((thermal == .serious) ? 0.45 : 0.0)
         let liveInterval = max(baseInterval, thermalInterval)
@@ -1381,7 +1394,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         w: w, h: h, cal: cal, lo: lo, hi: hi,
                         minDepth: 0.08, maxDepth: hi + 0.08,
                         roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                        renderLive: true, liveDownscale: liveDownscale
+                        renderLive: wantLiveRender, liveDownscale: liveDownscale
                     )
                     integratedThisFrame = true
                     lastIntegratedPose = pose
@@ -1401,8 +1414,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                              w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                     scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                 }
-                let blkCount = gpuMesher?.allocatedBlockCount ?? 0
-                message = "Đang quét: \(blkCount) khối • 0 mốc vàng" + thermalNote
+                message = "Đang quét: \(blockSummary()) • 0 mốc vàng" + thermalNote
             } else {
                 let pred = predictedPose(qNow: qNow)
                 let allowGlobalMarker = shouldRunPhysicalMarkers && (lostFrames > 0 || activeMarkerMode == .marker || activeObjectMode == .turntable)
@@ -1455,7 +1467,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                     w: w, h: h, cal: cal, lo: lo, hi: hi,
                                     minDepth: 0.08, maxDepth: hi + 0.08,
                                     roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                                    renderLive: true, liveDownscale: liveDownscale
+                                    renderLive: wantLiveRender, liveDownscale: liveDownscale
                                 )
                                 lastIntegratedPose = pose
                                 framesSinceIntegrate = 0
@@ -1471,7 +1483,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         } else {
                             framesSinceIntegrate += 1
                         }
-                        if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 240 && storedKeyframeCount < 60,
+                        if goodFrameCount % 15 == 1 && !isRelocBusy && storedKeyframeCount < 60,
                            let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                      w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                             scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
@@ -1481,8 +1493,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
                         cachedRedWorldPts = updatedRed
                     }
-                    let blkCount = gpuMesher?.allocatedBlockCount ?? 0
-                    message = "Đang quét (Marker đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)): \(blkCount) khối" + thermalNote
+                    message = "Đang quét (Marker đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)): \(blockSummary())" + thermalNote
                 } else {
                     let rotDiff = Self.rotationAngle(pred, pose)
                     let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
@@ -1510,7 +1521,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                         w: w, h: h, cal: cal, lo: lo, hi: hi,
                                         minDepth: 0.08, maxDepth: hi + 0.08,
                                         roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                                        renderLive: true, liveDownscale: liveDownscale
+                                        renderLive: wantLiveRender, liveDownscale: liveDownscale
                                     )
                                     lastIntegratedPose = pose
                                     framesSinceIntegrate = 0
@@ -1532,18 +1543,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                     cachedRedWorldPts = updatedRed
                                 }
                             }
-                            if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 240 && storedKeyframeCount < 60,
+                            if goodFrameCount % 15 == 1 && !isRelocBusy && storedKeyframeCount < 60,
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                          w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                                 scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                             }
                         }
-                        let blkCount = gpuMesher?.allocatedBlockCount ?? 0
                         let pmCount = physicalTracker.confirmedCount
                         let markerSuffix = (shouldRunPhysicalMarkers && pmCount > 0) ? "\(pmCount) marker đỏ" : "\(lockedMarkerCount) mốc vàng"
                         let degNote = res.isDegenerate ? " • Khóa trục" : ""
                         message = (gpuMesher != nil
-                            ? "Đang quét: \(blkCount) khối • \(markerSuffix)\(degNote)"
+                            ? "Đang quét: \(blockSummary()) • \(markerSuffix)\(degNote)"
                             : "Đang quét: \(liveTriCount) mặt • \(markerSuffix)\(degNote)") + thermalNote
                     } else {
                         lostFrames += 1
@@ -1559,8 +1569,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 lostFrames = 0
                                 pendingRelocCandidates.removeAll(keepingCapacity: true)
                                 recovered = true
-                                let blkCount = gpuMesher?.allocatedBlockCount ?? 0
-                                message = "Đã tự bám lại (Ảnh+3D)! \(blkCount) khối • \(lockedMarkerCount) mốc vàng" + thermalNote
+                                message = "Đã tự bám lại (Ảnh+3D)! \(blockSummary()) • \(lockedMarkerCount) mốc vàng" + thermalNote
                             }
                         } else if !pendingRelocCandidates.isEmpty {
                             let cands = pendingRelocCandidates
@@ -1605,7 +1614,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         if currentPhase == .scanning {
             if let gpu = gpuMesher {
-                if !integratedThisFrame && !skippedLiveRenderForHold {
+                if !integratedThisFrame && wantLiveRender && !skippedLiveRenderForHold {
                     gpuLiveImg = gpu.renderLiveWaxImage(
                         camPose: pose,
                         fx: fx, fy: fy, cx: cx, cy: cy,
@@ -1973,7 +1982,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 if icpCloud.count >= maxICPPoints { break }
                 let p4 = pose * SIMD4(s.p, 1)
                 let p = SIMD3(p4.x, p4.y, p4.z)
-                let ik = SIMD3<Int32>(Int32(floor(p.x * 285)), Int32(floor(p.y * 285)), Int32(floor(p.z * 285)))
+                let ik = SIMD3<Int32>(Int32(floor(p.x * 200)), Int32(floor(p.y * 200)), Int32(floor(p.z * 200)))
                 if icpKeys.insert(ik).inserted {
                     let n4 = pose * SIMD4(s.n, 0)
                     let n = SIMD3(n4.x, n4.y, n4.z)

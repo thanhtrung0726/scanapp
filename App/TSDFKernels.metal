@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constant uint HASH_MASK = 65535u;
+constant uint HASH_MASK = 131071u;
 constant float INV_INT16_MAX = 1.0f / 32767.0f;
 
 struct BilateralParams {
@@ -72,54 +72,25 @@ inline int lookupBlock(device const int4* hashTable, int3 b) {
     return -1;
 }
 
-inline bool sampleSparseVoxel(
+inline bool sampleNeighborFast(
     device const int4* hashTable,
     device const short* sdfPool,
     device const uchar* weightPool,
+    int3 cachedB,
+    int cachedPtr,
     int3 g,
     int minW,
     thread float& outSdf
 ) {
     int3 b = g >> 3;
-    int ptr = lookupBlock(hashTable, b);
+    int ptr = (b.x == cachedB.x && b.y == cachedB.y && b.z == cachedB.z)
+        ? cachedPtr
+        : lookupBlock(hashTable, b);
     if (ptr < 0) return false;
     int3 l = g & 7;
     uint idx = uint(ptr) * 512u + uint((l.z << 6) | (l.y << 3) | l.x);
     if (int(weightPool[idx]) < minW) return false;
     outSdf = float(sdfPool[idx]) * INV_INT16_MAX;
-    return true;
-}
-
-inline bool sampleSparseTrilinear(
-    device const int4* hashTable,
-    device const short* sdfPool,
-    device const uchar* weightPool,
-    float3 fp,
-    int minW,
-    thread float& outVal
-) {
-    int3 i0 = int3(floor(fp));
-    float3 f = fp - float3(i0);
-
-    float s000, s100, s010, s110, s001, s101, s011, s111;
-    if (!sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 0, 0), minW, s000) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 0, 0), minW, s100) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 1, 0), minW, s010) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 1, 0), minW, s110) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 0, 1), minW, s001) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 0, 1), minW, s101) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(0, 1, 1), minW, s011) ||
-        !sampleSparseVoxel(hashTable, sdfPool, weightPool, i0 + int3(1, 1, 1), minW, s111)) {
-        return false;
-    }
-
-    float c00 = s000 * (1.0f - f.x) + s100 * f.x;
-    float c10 = s010 * (1.0f - f.x) + s110 * f.x;
-    float c01 = s001 * (1.0f - f.x) + s101 * f.x;
-    float c11 = s011 * (1.0f - f.x) + s111 * f.x;
-    float c0 = c00 * (1.0f - f.y) + c10 * f.y;
-    float c1 = c01 * (1.0f - f.y) + c11 * f.y;
-    outVal = c0 * (1.0f - f.z) + c1 * f.z;
     return true;
 }
 
@@ -345,12 +316,23 @@ inline bool marchSparseTSDF(
     bool prevValid = false;
     float prevS = 1.0f;
     float prevT = tEnter;
+    bool hasCache = false;
+    int3 cachedB = int3(0);
+    int cachedPtr = -1;
 
     while (t < tExit) {
         float3 pt = camPos + dWorld * t;
         int3 g = int3(floor(pt * invVoxel));
         int3 b = g >> 3;
-        int ptr = lookupBlock(hashTable, b);
+        int ptr;
+        if (hasCache && b.x == cachedB.x && b.y == cachedB.y && b.z == cachedB.z) {
+            ptr = cachedPtr;
+        } else {
+            ptr = lookupBlock(hashTable, b);
+            cachedB = b;
+            cachedPtr = ptr;
+            hasCache = true;
+        }
 
         if (ptr < 0) {
             prevValid = false;
@@ -371,30 +353,21 @@ inline bool marchSparseTSDF(
             if (prevValid && prevS > 0.0f) {
                 float tHit = prevT + (prevS / (prevS - s)) * (t - prevT);
                 float3 pHit = camPos + dWorld * tHit;
-                float3 fp = pHit * invVoxel - 0.5f;
+                int3 gHit = int3(floor(pHit * invVoxel));
+                int3 bHit = gHit >> 3;
+                int ptrHit = (hasCache && bHit.x == cachedB.x && bHit.y == cachedB.y && bHit.z == cachedB.z)
+                    ? cachedPtr
+                    : lookupBlock(hashTable, bHit);
 
                 float sxP, sxM, syP, syM, szP, szM;
-                float3 grad = float3(0.0f);
-                bool hasGrad = false;
-                if (sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(1.0f, 0.0f, 0.0f), p.minWeight, sxP) &&
-                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(1.0f, 0.0f, 0.0f), p.minWeight, sxM) &&
-                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(0.0f, 1.0f, 0.0f), p.minWeight, syP) &&
-                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(0.0f, 1.0f, 0.0f), p.minWeight, syM) &&
-                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp + float3(0.0f, 0.0f, 1.0f), p.minWeight, szP) &&
-                    sampleSparseTrilinear(hashTable, sdfPool, weightPool, fp - float3(0.0f, 0.0f, 1.0f), p.minWeight, szM)) {
-                    grad = float3(sxP - sxM, syP - syM, szP - szM);
-                    hasGrad = true;
-                } else if (sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(1, 0, 0), 1, sxP) &&
-                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(1, 0, 0), 1, sxM) &&
-                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(0, 1, 0), 1, syP) &&
-                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(0, 1, 0), 1, syM) &&
-                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g + int3(0, 0, 1), 1, szP) &&
-                           sampleSparseVoxel(hashTable, sdfPool, weightPool, g - int3(0, 0, 1), 1, szM)) {
-                    grad = float3(sxP - sxM, syP - syM, szP - szM);
-                    hasGrad = true;
-                }
-
-                if (hasGrad) {
+                if (ptrHit >= 0 &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit + int3(1, 0, 0), 1, sxP) &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit - int3(1, 0, 0), 1, sxM) &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit + int3(0, 1, 0), 1, syP) &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit - int3(0, 1, 0), 1, syM) &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit + int3(0, 0, 1), 1, szP) &&
+                    sampleNeighborFast(hashTable, sdfPool, weightPool, bHit, ptrHit, gHit - int3(0, 0, 1), 1, szM)) {
+                    float3 grad = float3(sxP - sxM, syP - syM, szP - szM);
                     float gLen = length(grad);
                     if (gLen > 1e-5f) {
                         float3 nrm = grad / gLen;
