@@ -45,6 +45,7 @@ struct ContentView: View {
                                 .resizable()
                         }
                         AROverlayView(scene: s.scene, pointOfView: s.arEye)
+                        MarkerOverlayView(dots: s.detectedOverlayMarkers)
                         CropOverlayView(roi: $s.scanROI, editable: s.phase == .idle)
                     }
                     .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -72,11 +73,11 @@ struct ContentView: View {
                 }
                 .padding(.horizontal)
 
-                if !s.isCurrentModeReady {
-                    Text("Chế độ này sẽ hỗ trợ ở bản tiếp theo")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                Text(s.modeDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
 
                 HStack {
                     Text("Độ sâu \(Int(s.depth)) mm")
@@ -283,6 +284,38 @@ struct AROverlayView: UIViewRepresentable {
     }
 }
 
+struct MarkerOverlayView: View {
+    let dots: [OverlayMarkerDot]
+
+    var body: some View {
+        Canvas { context, size in
+            guard !dots.isEmpty else { return }
+            let minSide = min(size.width, size.height)
+            for dot in dots {
+                let cx = dot.x * size.width
+                let cy = dot.y * size.height
+                let r = max(7.0, dot.radius * minSide * 1.35)
+
+                let ringRect = CGRect(x: cx - r, y: cy - r, width: r * 2.0, height: r * 2.0)
+                let ringPath = Path(ellipseIn: ringRect)
+                context.stroke(ringPath, with: .color(Color.white.opacity(0.65)), lineWidth: 3.4)
+                context.stroke(ringPath, with: .color(Color.red), lineWidth: dot.confirmed ? 2.2 : 1.7)
+
+                let centerRect = CGRect(x: cx - 3.0, y: cy - 3.0, width: 6.0, height: 6.0)
+                context.fill(Path(ellipseIn: centerRect), with: .color(Color.red))
+
+                if dot.id > 0 && dot.confirmed {
+                    let label = Text("#\(dot.id)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.red)
+                    context.draw(label, at: CGPoint(x: cx, y: max(8.0, cy - r - 8.0)))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 struct CropOverlayView: View {
     @Binding var roi: CGRect
     let editable: Bool
@@ -425,9 +458,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
     @Published var liveOverlayImage: UIImage?
+    @Published var detectedOverlayMarkers: [OverlayMarkerDot] = []
     @Published var scanROI = CGRect(x: 0.15, y: 0.18, width: 0.70, height: 0.64)
 
-    var isCurrentModeReady: Bool { objectMode == .staticModel && markerMode == .noMarker }
+    var isCurrentModeReady: Bool { true }
+
+    var modeDescription: String {
+        switch (objectMode, markerMode) {
+        case (.staticModel, .noMarker):
+            return "Cầm tay • Bám bề mặt + tự nhận chấm đỏ marker nếu thấy"
+        case (.staticModel, .marker):
+            return "Cầm tay + Marker • Ưu tiên bám chấm đỏ & ghi nhớ tọa độ 3D"
+        case (.turntable, .noMarker):
+            return "Bàn xoay (tắt IMU) • Tự bám bề mặt & chấm đỏ quanh bàn nếu có"
+        case (.turntable, .marker):
+            return "Bàn xoay + Marker (tắt IMU) • Bám chấm đỏ 360°, quét tốt vật trơn/đối xứng"
+        }
+    }
 
     let scene = SCNScene()
     let arEye = SCNNode()
@@ -437,6 +484,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private let liveNode = SCNNode()
     private let modelNode = SCNNode()
     private let markerNode = SCNNode()
+    private let physicalMarkerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
     private var outputSynchronizer: AVCaptureDataOutputSynchronizer?
@@ -448,6 +496,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private let gpuMesher = MetalTSDFEngine()
     private let fallbackMesher = TSDFMesher()
     private let relocalizer = MarkerRelocalizer()
+    private let physicalTracker = PhysicalMarkerTracker()
+    private var activeObjectMode: ScanObjectMode = .staticModel
+    private var activeMarkerMode: ScanMarkerMode = .noMarker
+    private var lastDeltaPose = matrix_identity_float4x4
     private var lastMesh = MeshData()
     private var meshCellMap: [Int32] = []
     private var liveTriCount = 0
@@ -528,6 +580,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         scene.rootNode.addChildNode(liveNode)
         scene.rootNode.addChildNode(modelNode)
         scene.rootNode.addChildNode(markerNode)
+        scene.rootNode.addChildNode(physicalMarkerNode)
     }
 
     func start() {
@@ -616,17 +669,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         guard phase == .idle, isCurrentModeReady else { return }
         let chosenDepth = depth
         let chosenROI = scanROI
+        let chosenObjectMode = objectMode
+        let chosenMarkerMode = markerMode
         phase = .scanning
         file = nil
 
         queue.async {
             self.scanGeneration += 1
+            self.activeObjectMode = chosenObjectMode
+            self.activeMarkerMode = chosenMarkerMode
             self.currentDepthLimit = chosenDepth
             self.currentROI = chosenROI
             self.currentPhase = .scanning
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
             self.fallbackMesher.reset()
+            self.physicalTracker.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
@@ -640,13 +698,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pendingVerifyPose = nil
             self.pose = matrix_identity_float4x4
+            self.lastDeltaPose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
 
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.physicalMarkerNode.geometry = nil
                 self.liveOverlayImage = nil
+                self.detectedOverlayMarkers = []
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.status = "Đang khởi tạo quét..."
             }
@@ -665,7 +726,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.physicalMarkerNode.geometry = nil
                 self.liveOverlayImage = nil
+                self.detectedOverlayMarkers = []
                 self.status = "Đang hoàn thiện mesh..."
             }
 
@@ -711,6 +774,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
             self.fallbackMesher.reset()
+            self.physicalTracker.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
@@ -724,12 +788,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pendingVerifyPose = nil
             self.pose = matrix_identity_float4x4
+            self.lastDeltaPose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
                 self.markerNode.geometry = nil
+                self.physicalMarkerNode.geometry = nil
                 self.liveOverlayImage = nil
+                self.detectedOverlayMarkers = []
                 self.arEye.simdTransform = matrix_identity_float4x4
                 self.inspectEye.position = SCNVector3(0, 0, 0.35)
                 self.status = "Sẵn sàng quét"
@@ -1008,6 +1075,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             }
         }
 
+        let frameROI = (currentPhase == .idle && frame % 2 == 0) || currentPhase == .scanning
+        var detectedPhysical: [DetectedPhysicalMarker] = []
+        if frameROI {
+            detectedPhysical = physicalTracker.detect(
+                videoBuffer: videoBuffer,
+                filtPtr: activeFiltPtr,
+                depthBase: base,
+                depthRow: row,
+                w: w,
+                h: h,
+                lo: lo,
+                hi: hi,
+                rayLUTX: rayLUTX,
+                rayLUTY: rayLUTY
+            )
+        }
+
         let thermal = ProcessInfo.processInfo.thermalState
         let baseInterval: CFTimeInterval = liveTriCount >= 80000 ? 0.55 : (liveTriCount >= 35000 ? 0.35 : 0.20)
         let thermalInterval: CFTimeInterval = (thermal == .critical) ? 0.70 : ((thermal == .serious) ? 0.45 : 0.0)
@@ -1017,10 +1101,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         var message = currentPhase == .scanning
             ? "Đưa vật vào khung (14–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
-            : (icpCloud.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
+            : (icpCloud.isEmpty
+                ? (detectedPhysical.isEmpty ? "Xem trước: \(samples.count) điểm" : "Xem trước: \(samples.count) điểm • \(detectedPhysical.count) marker đỏ")
+                : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
         var gpuLiveImg: UIImage?
         var integratedThisFrame = false
+        var updatedPhysicalWorldPts: [SIMD3<Float>]? = nil
 
         if currentPhase == .scanning && samples.count > 200 {
             let qNow = currentQuat()
@@ -1040,29 +1127,57 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     fallbackMesher.integrate(samples: samples, pose: pose)
                 }
                 lastQuat = qNow
+                if !detectedPhysical.isEmpty {
+                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                    updatedPhysicalWorldPts = physicalTracker.consumeConfirmedWorldPositionsIfChanged()
+                }
                 if !isRelocBusy,
                    let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                              w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
                     scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                 }
-                message = "Đang quét GPU: \(model.count) điểm" + thermalNote
+                let pmCount = physicalTracker.confirmedCount
+                message = (pmCount > 0 ? "Đang quét: \(model.count) điểm • \(pmCount) marker đỏ" : "Đang quét GPU: \(model.count) điểm") + thermalNote
             } else {
                 let pred = predictedPose(qNow: qNow)
-                let rotDiff = simd_length(SIMD3(
-                    pred.columns.0.x - pose.columns.0.x,
-                    pred.columns.0.y - pose.columns.0.y,
-                    pred.columns.0.z - pose.columns.0.z
-                ))
-                let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi)
-                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi) : nil)
-                if let res {
-                    pose = res.pose
+                let allowGlobalMarker = (lostFrames > 0 || activeMarkerMode == .marker || activeObjectMode == .turntable)
+                let widePredRadius: Float = (activeObjectMode == .turntable) ? 0.032 : 0.020
+                let markerEst = physicalTracker.estimatePose(
+                    detected: &detectedPhysical,
+                    predictedPose: pred,
+                    allowGlobalSearch: allowGlobalMarker,
+                    widePredRadius: widePredRadius
+                )
+
+                if let mEst = markerEst {
+                    let prevPose = pose
+                    let icpRes = align(samples, initPose: mEst.pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi)
+                    var chosenPose = mEst.pose
+                    var allowMapAdd = (mEst.meanErr < 0.0022 && mEst.inliers >= 3)
+                    if let icp = icpRes {
+                        let tDiff = simd_distance(
+                            SIMD3(icp.pose.columns.3.x, icp.pose.columns.3.y, icp.pose.columns.3.z),
+                            SIMD3(mEst.pose.columns.3.x, mEst.pose.columns.3.y, mEst.pose.columns.3.z)
+                        )
+                        let rDiff = Self.rotationAngle(icp.pose, mEst.pose)
+                        let maxT: Float = (activeMarkerMode == .marker) ? 0.0015 : 0.0025
+                        let maxR: Float = (activeMarkerMode == .marker) ? 0.022 : 0.035
+                        if !icp.isDegenerate && icp.rms < 0.0020 && tDiff < maxT && rDiff < maxR {
+                            chosenPose = icp.pose
+                            allowMapAdd = true
+                        }
+                    }
+
+                    lastDeltaPose = chosenPose * prevPose.inverse
+                    pose = chosenPose
                     lastQuat = qNow
                     lostFrames = 0
                     pendingVerifyPose = nil
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
-                    if res.rms < 0.0025 { fuse(samples, updateModel: frame % 3 == 0) }
-                    if res.rms < 0.0022 {
+
+                    let goodFit = (mEst.meanErr < 0.0025) || ((icpRes?.rms ?? 1.0) < 0.0022)
+                    if goodFit {
+                        fuse(samples, updateModel: frame % 3 == 0)
                         goodFrameCount += 1
                         if let gpu = gpuMesher {
                             gpuLiveImg = gpu.integrateAndRenderLive(
@@ -1082,57 +1197,110 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                         }
                     }
-                    message = (gpuMesher != nil
-                        ? "Đang quét GPU: \(model.count) điểm • \(lockedMarkerCount) mốc ảnh"
-                        : "Đang quét: \(liveTriCount) mặt • \(lockedMarkerCount) mốc ảnh") + thermalNote
+                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: allowMapAdd)
+                    updatedPhysicalWorldPts = physicalTracker.consumeConfirmedWorldPositionsIfChanged()
+                    message = "Đang quét (Marker đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)): \(model.count) điểm" + thermalNote
                 } else {
-                    lostFrames += 1
-                    var recovered = false
-                    if let verify = pendingVerifyPose {
+                    let rotDiff = Self.rotationAngle(pred, pose)
+                    let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi)
+                        ?? ((rotDiff > 0.02 || activeObjectMode == .turntable) ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi) : nil)
+                    if let res {
+                        let prevPose = pose
+                        pose = res.pose
+                        lastDeltaPose = pose * prevPose.inverse
+                        lastQuat = qNow
+                        lostFrames = 0
                         pendingVerifyPose = nil
-                        if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi),
-                           confirmed.rms < 0.0020, confirmed.inlierRatio >= 0.46, confirmed.count >= 160 {
-                            pose = confirmed.pose
-                            lastQuat = qNow
-                            lostFrames = 0
-                            pendingRelocCandidates.removeAll(keepingCapacity: true)
-                            recovered = true
-                            message = "Đã tự bám lại (Ảnh+3D)! \(model.count) điểm • \(lockedMarkerCount) mốc ảnh" + thermalNote
-                        }
-                    } else if !pendingRelocCandidates.isEmpty {
-                        let cands = pendingRelocCandidates
                         pendingRelocCandidates.removeAll(keepingCapacity: true)
-                        var bestPose: simd_float4x4?
-                        var bestRatio: Float = 0
-                        var bestRms: Float = .greatestFiniteMagnitude
-                        for cand in cands {
-                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi, wideCapture: true),
-                               fit.rms < 0.0020, fit.inlierRatio >= 0.48, fit.count >= 180 {
-                                if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
-                                    bestPose = fit.pose
-                                    bestRatio = fit.inlierRatio
-                                    bestRms = fit.rms
-                                }
+                        if res.rms < 0.0025 { fuse(samples, updateModel: frame % 3 == 0) }
+                        if res.rms < 0.0022 {
+                            goodFrameCount += 1
+                            if let gpu = gpuMesher {
+                                gpuLiveImg = gpu.integrateAndRenderLive(
+                                    samples: samples, pose: pose,
+                                    w: w, h: h, fx: fx, fy: fy, cx: cx, cy: cy,
+                                    cal: cal, lo: lo, hi: hi,
+                                    minDepth: 0.08, maxDepth: hi + 0.08,
+                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1
+                                )
+                                integratedThisFrame = true
+                            } else {
+                                fallbackMesher.integrate(samples: samples, pose: pose)
+                            }
+                            if res.rms < 0.0020 && !detectedPhysical.isEmpty {
+                                physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                                updatedPhysicalWorldPts = physicalTracker.consumeConfirmedWorldPositionsIfChanged()
+                            }
+                            if goodFrameCount % 15 == 1 && !isRelocBusy && lockedMarkerCount < 240 && storedKeyframeCount < 60,
+                               let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                         w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
                             }
                         }
-                        if let bestPose {
-                            pendingVerifyPose = bestPose
+                        let pmCount = physicalTracker.confirmedCount
+                        let markerSuffix = pmCount > 0 ? "\(pmCount) marker đỏ" : "\(lockedMarkerCount) mốc ảnh"
+                        let degNote = res.isDegenerate ? " • Khóa trục" : ""
+                        message = (gpuMesher != nil
+                            ? "Đang quét GPU: \(model.count) điểm • \(markerSuffix)\(degNote)"
+                            : "Đang quét: \(liveTriCount) mặt • \(markerSuffix)\(degNote)") + thermalNote
+                    } else {
+                        lostFrames += 1
+                        var recovered = false
+                        if let verify = pendingVerifyPose {
+                            pendingVerifyPose = nil
+                            if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi),
+                               confirmed.rms < 0.0020, confirmed.inlierRatio >= 0.46, confirmed.count >= 160 {
+                                lastDeltaPose = matrix_identity_float4x4
+                                pose = confirmed.pose
+                                lastQuat = qNow
+                                lostFrames = 0
+                                pendingRelocCandidates.removeAll(keepingCapacity: true)
+                                recovered = true
+                                message = "Đã tự bám lại (Ảnh+3D)! \(model.count) điểm • \(lockedMarkerCount) mốc ảnh" + thermalNote
+                            }
+                        } else if !pendingRelocCandidates.isEmpty {
+                            let cands = pendingRelocCandidates
+                            pendingRelocCandidates.removeAll(keepingCapacity: true)
+                            var bestPose: simd_float4x4?
+                            var bestRatio: Float = 0
+                            var bestRms: Float = .greatestFiniteMagnitude
+                            for cand in cands {
+                                if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi, wideCapture: true),
+                                   fit.rms < 0.0020, fit.inlierRatio >= 0.48, fit.count >= 180 {
+                                    if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
+                                        bestPose = fit.pose
+                                        bestRatio = fit.inlierRatio
+                                        bestRms = fit.rms
+                                    }
+                                }
+                            }
+                            if let bestPose {
+                                pendingVerifyPose = bestPose
+                            }
                         }
-                    }
-                    if !recovered {
-                        if pendingVerifyPose == nil && lostFrames >= 3 && !isRelocBusy && storedKeyframeCount >= 1,
-                           let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
-                                                     w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
-                            scheduleRelocSearch(visualFrame: vf, gen: scanGeneration)
+                        if !recovered {
+                            if pendingVerifyPose == nil && lostFrames >= 3 && !isRelocBusy && storedKeyframeCount >= 1,
+                               let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                         w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                scheduleRelocSearch(visualFrame: vf, gen: scanGeneration)
+                            }
+                            let pmCount = physicalTracker.confirmedCount
+                            message = (pendingVerifyPose != nil
+                                ? "Đang xác nhận góc bám lại..."
+                                : (pmCount >= 3
+                                    ? "MẤT BÁM - đưa lại thấy >=3 marker đỏ (\(pmCount) đã nhớ)"
+                                    : (storedKeyframeCount >= 1 && lostFrames >= 3
+                                        ? "Đang tìm lại góc bằng ảnh... (\(lockedMarkerCount) mốc)"
+                                        : "MẤT BÁM - đưa chậm về góc cũ"))) + thermalNote
                         }
-                        message = (pendingVerifyPose != nil
-                            ? "Đang xác nhận góc bám lại..."
-                            : (storedKeyframeCount >= 1 && lostFrames >= 3
-                                ? "Đang tìm lại góc bằng ảnh... (\(lockedMarkerCount) mốc)"
-                                : "MẤT BÁM - đưa chậm về góc cũ")) + thermalNote
                     }
                 }
             }
+        }
+
+        let overlayDotsUpdate: [OverlayMarkerDot]? = frameROI ? physicalTracker.makeOverlayDots(from: detectedPhysical) : nil
+        let physicalMarkerGeoUpdate: SCNGeometry? = updatedPhysicalWorldPts.flatMap {
+            cloud($0.map { flip($0) }, UIColor.systemRed, minRadius: 5, maxRadius: 8)
         }
 
         let currentEye = flipMat * pose * flipMat
@@ -1189,6 +1357,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         DispatchQueue.main.async {
             self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
+            if let overlayDotsUpdate {
+                self.detectedOverlayMarkers = overlayDotsUpdate
+            }
+            if let physicalMarkerGeoUpdate {
+                self.physicalMarkerNode.geometry = physicalMarkerGeoUpdate
+            }
             if self.phase == .scanning, let gpuLiveImg {
                 self.liveNode.geometry = nil
                 self.liveOverlayImage = gpuLiveImg
@@ -1203,6 +1377,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     private func predictedPose(qNow: simd_quatf?) -> simd_float4x4 {
+        if activeObjectMode == .turntable {
+            let dRot = Self.rotationAngle(lastDeltaPose, matrix_identity_float4x4)
+            let dTrans = simd_length(SIMD3(lastDeltaPose.columns.3.x, lastDeltaPose.columns.3.y, lastDeltaPose.columns.3.z))
+            if dRot < 0.22 && dTrans < 0.045 {
+                return lastDeltaPose * pose
+            }
+            return pose
+        }
         guard let q0 = lastQuat, let q1 = qNow, !icpCloud.isEmpty else { return pose }
         let rDevDelta = simd_float3x3(q0.inverse * q1)
         let rCamDelta = camFromDev * rDevDelta * camFromDev
@@ -1221,6 +1403,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             SIMD4(rNew.columns.2, 0),
             SIMD4(tNew, 1)
         )
+    }
+
+    private static func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
+        let t0: Float = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
+        let t1: Float = a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
+        let t2: Float = a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
+        return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
     }
 
     private func scheduleRelocUpdate(visualFrame: VisualDepthFrame, pose: simd_float4x4, gen: Int) {
@@ -1266,11 +1455,103 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
     }
 
+    // Giải hệ 6x6 chuẩn hóa bằng phân rã trị riêng Jacobi, tự khóa hướng suy biến (vật đối xứng) về vị trí dự đoán
+    private static func solveDegeneracyAware6x6(_ A: [Double]) -> (dx: [Double], isDegenerate: Bool) {
+        let scale: [Double] = [12.5, 12.5, 12.5, 1.0, 1.0, 1.0]
+        var M = [Double](repeating: 0, count: 36)
+        var V = [Double](repeating: 0, count: 36)
+        var bNorm = [Double](repeating: 0, count: 6)
+
+        for r in 0..<6 {
+            bNorm[r] = A[r * 7 + 6] * scale[r]
+            V[r * 6 + r] = 1.0
+            for c in 0..<6 {
+                M[r * 6 + c] = A[r * 7 + c] * scale[r] * scale[c]
+            }
+        }
+
+        for _ in 0..<15 {
+            var changed = false
+            for p in 0..<5 {
+                for q in (p + 1)..<6 {
+                    let mpq = M[p * 6 + q]
+                    if abs(mpq) <= 1e-12 { continue }
+                    changed = true
+                    let mpp = M[p * 6 + p]
+                    let mqq = M[q * 6 + q]
+                    let tau = (mqq - mpp) / (2.0 * mpq)
+                    let t: Double = (tau >= 0)
+                        ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                        : (-1.0 / (-tau + sqrt(1.0 + tau * tau)))
+                    let c = 1.0 / sqrt(1.0 + t * t)
+                    let s = t * c
+
+                    M[p * 6 + p] = mpp - t * mpq
+                    M[q * 6 + q] = mqq + t * mpq
+                    M[p * 6 + q] = 0
+                    M[q * 6 + p] = 0
+
+                    for r in 0..<6 where r != p && r != q {
+                        let mrp = M[r * 6 + p]
+                        let mrq = M[r * 6 + q]
+                        M[r * 6 + p] = c * mrp - s * mrq
+                        M[p * 6 + r] = M[r * 6 + p]
+                        M[r * 6 + q] = s * mrp + c * mrq
+                        M[q * 6 + r] = M[r * 6 + q]
+                    }
+
+                    for r in 0..<6 {
+                        let vrp = V[r * 6 + p]
+                        let vrq = V[r * 6 + q]
+                        V[r * 6 + p] = c * vrp - s * vrq
+                        V[r * 6 + q] = s * vrp + c * vrq
+                    }
+                }
+            }
+            if !changed { break }
+        }
+
+        var lamMax = 0.0
+        var lamMin = Double.greatestFiniteMagnitude
+        for k in 0..<6 {
+            let lam = M[k * 6 + k]
+            if lam > lamMax { lamMax = lam }
+            if lam < lamMin { lamMin = lam }
+        }
+        guard lamMax > 1e-12 else { return ([0, 0, 0, 0, 0, 0], true) }
+
+        let isDegenerate = lamMin < 0.018 * lamMax
+        let dampThresh = 0.022 * lamMax
+        let dampSigma = 0.12 * lamMax
+
+        var alpha = [Double](repeating: 0, count: 6)
+        for k in 0..<6 {
+            let lam = max(0.0, M[k * 6 + k])
+            var coeff = 0.0
+            for r in 0..<6 { coeff += V[r * 6 + k] * bNorm[r] }
+            let invLam: Double
+            if lam < dampThresh {
+                invLam = lam / (lam * lam + dampSigma * dampSigma)
+            } else {
+                invLam = 1.0 / (lam + 1e-6)
+            }
+            alpha[k] = coeff * invLam
+        }
+
+        var dx = [Double](repeating: 0, count: 6)
+        for r in 0..<6 {
+            var sum = 0.0
+            for k in 0..<6 { sum += V[r * 6 + k] * alpha[k] }
+            dx[r] = sum * scale[r]
+        }
+        return (dx, isDegenerate)
+    }
+
     // ICP point-to-plane Frame-to-Model TSDF Raycast (có fallback icpCloud khi khởi tạo / wideCapture)
     private func align(_ samples: [Sample], initPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
                        maxDepth: Float,
-                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, count: Int)? {
+                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, count: Int, isDegenerate: Bool)? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
@@ -1306,6 +1587,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var t = initPose
         var rms: Float = 1
         var count = 0
+        var finalDegenerate = false
         let totalIters = wideCapture ? 10 : 8
         let minPairs = wideCapture ? 150 : 100
         let maxRms: Float = wideCapture ? 0.0022 : 0.003
@@ -1364,29 +1646,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
             }
             rms = Float((err / Double(count)).squareRoot())
-            for i in 0..<6 {
-                A[i * 7 + i] += 1e-6
-                let pivot = A[i * 7 + i]
-                for r in 0..<6 where r != i {
-                    let f = A[r * 7 + i] / pivot
-                    for c in i..<7 { A[r * 7 + c] -= f * A[i * 7 + c] }
-                }
-            }
-            let x0 = Float(A[6] / A[0])
-            let x1 = Float(A[13] / A[8])
-            let x2 = Float(A[20] / A[16])
-            let x3 = Float(A[27] / A[24])
-            let x4 = Float(A[34] / A[32])
-            let x5 = Float(A[41] / A[40])
-            let rot = SIMD3(x0, x1, x2), angle = simd_length(rot)
+            let sol = Self.solveDegeneracyAware6x6(A)
+            finalDegenerate = sol.isDegenerate
+            let rot = SIMD3(Float(sol.dx[0]), Float(sol.dx[1]), Float(sol.dx[2]))
+            let angle = simd_length(rot)
             let q = angle > 1e-7 ? simd_quatf(angle: angle, axis: rot / angle) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             var d = simd_float4x4(q)
-            d.columns.3 = SIMD4(center - q.act(center) + SIMD3(x3, x4, x5), 1)
+            d.columns.3 = SIMD4(center - q.act(center) + SIMD3(Float(sol.dx[3]), Float(sol.dx[4]), Float(sol.dx[5])), 1)
             t = d * t
         }
         guard rms < maxRms else { return nil }
         let inlierRatio = Float(count) / Float(checkedCount)
-        return (rms, t, inlierRatio, count)
+        return (rms, t, inlierRatio, count, finalDegenerate)
     }
 
     private func fuse(_ samples: [Sample], updateModel: Bool) {
