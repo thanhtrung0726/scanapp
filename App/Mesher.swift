@@ -12,25 +12,36 @@ struct MeshData {
 struct TSDFSnapshot {
     let voxelSize: Float
     let origin: SIMD3<Float>
-    let x0: Int, x1: Int
-    let y0: Int, y1: Int
-    let z0: Int, z1: Int
+    let sx: Int, sy: Int, sz: Int
     let sdf: [Float]
     let weight: [UInt8]
 }
 
 final class TSDFMesher {
-    let n = 192
-    let voxelSize: Float = 0.0015 // 1.5 mm -> 28.8 cm cube
-    let truncFront: Float = 0.006 // 6 mm free-space carving in front
-    let truncBack: Float = 0.003  // 3 mm behind surface to avoid filling crevices
+    let n = 256
+    let voxelSize: Float = 0.001 // 1.0 mm -> 25.6 cm cube
+    let truncFront: Float = 0.005 // 5 mm free-space carving in front
+    let truncBack: Float = 0.003  // 3 mm behind surface (covers stride-2 live mesh)
 
     private var sdf: [Float]
     private var weight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 192)
+    private var minB = SIMD3<Int>(repeating: 256)
     private var maxB = SIMD3<Int>(repeating: 0)
+
+    private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.90)
+    private static let finalMaterial: SCNMaterial = makeMaterial(alpha: 1.0)
+
+    private static func makeMaterial(alpha: CGFloat) -> SCNMaterial {
+        let mat = SCNMaterial()
+        mat.lightingModel = .blinn
+        mat.diffuse.contents = UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: alpha)
+        mat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
+        mat.shininess = 0.25
+        mat.isDoubleSided = true
+        return mat
+    }
 
     private static let cubeEdges: [(Int, Int)] = [
         (0, 1), (1, 3), (3, 2), (2, 0),
@@ -88,7 +99,7 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0012
+        let step: Float = 0.0009
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -128,14 +139,22 @@ final class TSDFMesher {
         }
     }
 
-    func makeSnapshot() -> TSDFSnapshot? {
+    func makeSnapshot(stride: Int = 1) -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
             return nil
         }
-        let x0 = max(0, minB.x - 1), x1 = min(n, maxB.x + 2)
-        let y0 = max(0, minB.y - 1), y1 = min(n, maxB.y + 2)
-        let z0 = max(0, minB.z - 1), z1 = min(n, maxB.z + 2)
-        let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
+        let st = max(1, stride)
+        let x0 = max(0, ((minB.x - st) / st) * st)
+        let y0 = max(0, ((minB.y - st) / st) * st)
+        let z0 = max(0, ((minB.z - st) / st) * st)
+        let x1 = min(n, maxB.x + st * 2)
+        let y1 = min(n, maxB.y + st * 2)
+        let z1 = min(n, maxB.z + st * 2)
+        guard x1 > x0, y1 > y0, z1 > z0 else { return nil }
+
+        let sx = (x1 - 1 - x0) / st + 1
+        let sy = (y1 - 1 - y0) / st + 1
+        let sz = (z1 - 1 - z0) / st + 1
         guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
 
         let count = sx * sy * sz
@@ -150,14 +169,30 @@ final class TSDFMesher {
                               let dS = dstSdf.baseAddress,
                               let sW = srcWeight.baseAddress,
                               let dW = dstWeight.baseAddress else { return }
-                        for z in z0..<z1 {
-                            let dzBase = (z - z0) * sy
-                            let szBase = z * n
-                            for y in y0..<y1 {
-                                let dBase = (dzBase + (y - y0)) * sx
-                                let sBase = (szBase + y) * n + x0
-                                dS.advanced(by: dBase).update(from: sS.advanced(by: sBase), count: sx)
-                                dW.advanced(by: dBase).update(from: sW.advanced(by: sBase), count: sx)
+                        if st == 1 {
+                            for z in z0..<z1 {
+                                let dzBase = (z - z0) * sy
+                                let szBase = z * n
+                                for y in y0..<y1 {
+                                    let dBase = (dzBase + (y - y0)) * sx
+                                    let sBase = (szBase + y) * n + x0
+                                    dS.advanced(by: dBase).update(from: sS.advanced(by: sBase), count: sx)
+                                    dW.advanced(by: dBase).update(from: sW.advanced(by: sBase), count: sx)
+                                }
+                            }
+                        } else {
+                            for dz in 0..<sz {
+                                let szBase = (z0 + dz * st) * n
+                                let dzBase = dz * sy
+                                for dy in 0..<sy {
+                                    let dBase = (dzBase + dy) * sx
+                                    let sBase = (szBase + y0 + dy * st) * n + x0
+                                    for dx in 0..<sx {
+                                        let sIdx = sBase + dx * st
+                                        subSdf[dBase + dx] = sS[sIdx]
+                                        subWeight[dBase + dx] = sW[sIdx]
+                                    }
+                                }
                             }
                         }
                     }
@@ -166,18 +201,16 @@ final class TSDFMesher {
         }
 
         return TSDFSnapshot(
-            voxelSize: voxelSize,
-            origin: origin,
-            x0: x0, x1: x1,
-            y0: y0, y1: y1,
-            z0: z0, z1: z1,
+            voxelSize: voxelSize * Float(st),
+            origin: origin + SIMD3<Float>(Float(x0), Float(y0), Float(z0)) * voxelSize,
+            sx: sx, sy: sy, sz: sz,
             sdf: subSdf,
             weight: subWeight
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
-        guard let snap = makeSnapshot() else { return MeshData() }
+    func extractMesh(minWeight: UInt8 = 10, smoothPasses: Int = 2) -> MeshData {
+        guard let snap = makeSnapshot(stride: 1) else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses)
     }
 
@@ -188,9 +221,9 @@ final class TSDFMesher {
 
     static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12,
                             smoothPasses: Int = 1, cellMap: inout [Int32]) -> MeshData {
-        let sx = snap.x1 - snap.x0
-        let sy = snap.y1 - snap.y0
-        let sz = snap.z1 - snap.z0
+        let sx = snap.sx
+        let sy = snap.sy
+        let sz = snap.sz
         let strideZ = sx * sy
         let cellCount = sx * sy * sz
 
@@ -240,10 +273,7 @@ final class TSDFMesher {
                     }
                     guard hits > 0 else { continue }
                     let localPos = avg / hits
-                    let gxGlobal = Float(snap.x0 + x)
-                    let gyGlobal = Float(snap.y0 + y)
-                    let gzGlobal = Float(snap.z0 + z)
-                    let worldPos = snap.origin + (SIMD3<Float>(gxGlobal, gyGlobal, gzGlobal) + localPos) * snap.voxelSize
+                    let worldPos = snap.origin + (SIMD3<Float>(Float(x), Float(y), Float(z)) + localPos) * snap.voxelSize
 
                     let idx = rowBase + x
                     let gx = snap.sdf[idx + 1] - snap.sdf[idx - 1]
@@ -389,13 +419,7 @@ final class TSDFMesher {
         let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
 
         let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
-        let mat = SCNMaterial()
-        mat.lightingModel = .physicallyBased
-        mat.diffuse.contents = UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: alpha)
-        mat.roughness.contents = 0.40
-        mat.metalness.contents = 0.0
-        mat.isDoubleSided = true
-        geom.materials = [mat]
+        geom.materials = [alpha < 0.99 ? liveMaterial : finalMaterial]
         return geom
     }
 

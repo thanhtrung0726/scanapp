@@ -273,6 +273,8 @@ final class MarkerRelocalizer {
             }
         }
 
+        guard lockedCount < 140 else { return }
+
         // Gom cụm thành ô 10 mm trong không gian thế giới để tính độ nổi bật
         var cells: [SIMD3<Int32>: CellAccum] = [:]
         cells.reserveCapacity(samples.count / 12 + 32)

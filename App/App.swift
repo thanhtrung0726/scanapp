@@ -265,6 +265,8 @@ struct AROverlayView: UIViewRepresentable {
         v.isOpaque = false
         v.allowsCameraControl = false
         v.autoenablesDefaultLighting = false
+        v.antialiasingMode = .none
+        v.contentScaleFactor = min(UIScreen.main.scale, 2.0)
         v.preferredFramesPerSecond = 30
         return v
     }
@@ -306,8 +308,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let markerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
-    private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
-    private let relocQueue = DispatchQueue(label: "reloc", qos: .userInitiated)
+    private let meshQueue = DispatchQueue(label: "mesh", qos: .utility)
+    private let relocQueue = DispatchQueue(label: "reloc", qos: .utility)
     private let motion = CMMotionManager()
 
     private let mesher = TSDFMesher()
@@ -315,8 +317,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var lastMesh = MeshData()
     private var meshCellMap: [Int32] = []
     private var isMeshing = false
-    private var lastMeshTime: CFTimeInterval = 0
+    private var lastMeshFinishTime: CFTimeInterval = 0
     private var hasNewTSDFData = false
+    private var goodFrameCount = 0
     private var scanGeneration = 0
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
@@ -460,8 +463,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
-            self.lastMeshTime = 0
+            self.lastMeshFinishTime = 0
             self.hasNewTSDFData = false
+            self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
             self.lostFrames = 0
@@ -486,7 +490,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         queue.async {
             self.currentPhase = .finished
-            let snap = self.mesher.makeSnapshot()
+            let snap = self.mesher.makeSnapshot(stride: 1)
             let gen = self.scanGeneration
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
@@ -495,8 +499,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
 
             self.meshQueue.async {
+                var finalCellMap: [Int32] = []
                 let finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2, cellMap: &self.meshCellMap)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 10, smoothPasses: 2, cellMap: &finalCellMap)
                 } ?? MeshData()
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -508,7 +513,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let triCount = finalMesh.indices.count / 3
                 DispatchQueue.main.async {
                     guard self.phase == .finished else { return }
+                    SCNTransaction.begin()
+                    SCNTransaction.animationDuration = 0
                     if let geo { self.modelNode.geometry = geo }
+                    SCNTransaction.commit()
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
                     self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt" : "Chưa thu được bề mặt"
                 }
@@ -539,8 +547,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
-            self.lastMeshTime = 0
+            self.lastMeshFinishTime = 0
             self.hasNewTSDFData = false
+            self.goodFrameCount = 0
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
             self.lostFrames = 0
@@ -608,13 +617,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
+        let thermal = ProcessInfo.processInfo.thermalState
+        let liveInterval: CFTimeInterval = (thermal == .critical) ? 1.50 : ((thermal == .serious) ? 0.90 : 0.45)
+        let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
+
         var message = currentPhase == .scanning
-            ? "Đưa vật vào khung (6–\(Int(currentDepthLimit / 10)) cm)"
+            ? "Đưa vật vào khung (6–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
             : (model.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
         if currentPhase == .scanning && samples.count > 150 {
             let qNow = currentQuat()
             if model.isEmpty {
+                goodFrameCount = 1
                 fuse(samples)
                 mesher.integrate(samples: samples, pose: pose)
                 hasNewTSDFData = true
@@ -622,7 +636,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 if !isRelocBusy {
                     scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                 }
-                message = "Đang quét: \(model.count) điểm"
+                message = "Đang quét: \(model.count) điểm" + thermalNote
             } else {
                 let pred = predictedPose(qNow: qNow)
                 let rotDiff = simd_length(SIMD3(
@@ -639,13 +653,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
                     if res.rms < 0.0025 { fuse(samples) }
                     if res.rms < 0.0022 {
-                        mesher.integrate(samples: samples, pose: pose)
-                        hasNewTSDFData = true
-                        if frame % 3 == 0 && !isRelocBusy {
+                        goodFrameCount += 1
+                        if goodFrameCount % 2 == 1 {
+                            mesher.integrate(samples: samples, pose: pose)
+                            hasNewTSDFData = true
+                        }
+                        if goodFrameCount % 10 == 1 && !isRelocBusy {
                             scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
                     }
-                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc"
+                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc" + thermalNote
                 } else {
                     lostFrames += 1
                     var relocalized = false
@@ -659,7 +676,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 lastQuat = qNow
                                 lostFrames = 0
                                 relocalized = true
-                                message = "Đã tự bám lại! \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc"
+                                message = "Đã tự bám lại! \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc" + thermalNote
                                 break
                             }
                         }
@@ -668,9 +685,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         if !isRelocBusy && lockedMarkerCount >= 6 {
                             scheduleRelocSearch(samples: samples, gen: scanGeneration)
                         }
-                        message = lockedMarkerCount >= 6
+                        message = (lockedMarkerCount >= 6
                             ? "Đang tìm lại góc... (\(lockedMarkerCount) mốc)"
-                            : "MẤT BÁM - đưa về góc đã quét"
+                            : "MẤT BÁM - đưa về góc đã quét") + thermalNote
                     }
                 }
             }
@@ -689,24 +706,27 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         let now = CACurrentMediaTime()
-        if currentPhase == .scanning && !isMeshing && hasNewTSDFData && (now - lastMeshTime >= 0.25),
-           let snap = mesher.makeSnapshot() {
+        if currentPhase == .scanning && !isMeshing && hasNewTSDFData && (now - lastMeshFinishTime >= liveInterval),
+           let snap = mesher.makeSnapshot(stride: 2) {
             isMeshing = true
             hasNewTSDFData = false
-            lastMeshTime = now
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 1, cellMap: &self.meshCellMap)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 8, smoothPasses: 1, cellMap: &self.meshCellMap)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
+                    SCNTransaction.begin()
+                    SCNTransaction.animationDuration = 0
                     self.liveNode.geometry = nil
                     if let geo { self.modelNode.geometry = geo }
+                    SCNTransaction.commit()
                 }
                 self.queue.async {
                     if self.scanGeneration == gen {
                         self.lastMesh = mesh
                     }
+                    self.lastMeshFinishTime = CACurrentMediaTime()
                     self.isMeshing = false
                 }
             }
@@ -935,7 +955,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 2)
+                lastMesh = mesher.extractMesh(minWeight: 10, smoothPasses: 2)
             }
             guard !lastMesh.indices.isEmpty else {
                 if !silent {
