@@ -816,7 +816,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                             message = "Quá xa (> \(Int(hiLimitMm)) mm) · khóa \(lockPercent)%"
                         } else {
                             // Chỉ tích hợp khung CHẤT LƯỢNG CAO: bám sát mô hình, ít sai số, di chuyển đủ chậm
-                            let good = steady && rms < 0.0018 && lastAlignRatio >= 0.45
+                            let good = steady && rms < 0.0020 && lastAlignRatio >= 0.20
                             if good {
                                 fuseICP(scanSamples)
                                 markerTracker.integrate(live: liveMarkers, pose: pose)
@@ -826,7 +826,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 skipStreak += 1
                                 if !steady && skipStreak >= 6 { frameAlert = .tooFast }
                             }
-                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)% · \(markerTracker.markers.count) marker vàng"
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)% · \(markerTracker.markers.count) marker vàng · trùng \(Int(lastAlignRatio * 100))% · lệch \(String(format: "%.1f", rms * 1000)) mm\(good ? "" : " · KHÔNG GHI")"
                         }
                     } else {
                         lostFrames += 1
