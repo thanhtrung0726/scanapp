@@ -21,7 +21,7 @@ final class TSDFMesher {
     let n = 256
     let voxelSize: Float = 0.001 // 1.0 mm -> 25.6 cm cube
     let truncFront: Float = 0.005 // 5 mm free-space carving in front
-    let truncBack: Float = 0.003  // 3 mm behind surface (covers stride-2 live mesh)
+    let truncBack: Float = 0.0035 // 3.5 mm behind surface (covers stride-3 live mesh)
 
     private var sdf: [Float]
     private var weight: [UInt8]
@@ -82,7 +82,7 @@ final class TSDFMesher {
         maxB = SIMD3<Int>(repeating: 0)
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4) {
+    func integrate(samples: [Sample], pose: simd_float4x4, maxRays: Int = 6000, offset: Int = 0) {
         guard !samples.isEmpty else { return }
 
         if !initialized {
@@ -100,8 +100,11 @@ final class TSDFMesher {
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
         let step: Float = 0.0009
+        let sampleStep = max(1, samples.count / max(1, maxRays))
+        let startIdx = abs(offset) % sampleStep
 
-        for s in samples {
+        for j in stride(from: startIdx, to: samples.count, by: sampleStep) {
+            let s = samples[j]
             let p4 = pose * SIMD4(s.p, 1)
             let pWorld = SIMD3(p4.x, p4.y, p4.z)
             let delta = pWorld - camPos

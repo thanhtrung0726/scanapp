@@ -308,7 +308,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let markerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
-    private let meshQueue = DispatchQueue(label: "mesh", qos: .utility)
+    private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
     private let relocQueue = DispatchQueue(label: "reloc", qos: .utility)
     private let motion = CMMotionManager()
 
@@ -324,7 +324,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
     private let maxModelPoints = 220000
-    private let maxICPPoints = 25000
+    private let maxICPPoints = 20000
     private var icpCloud: [Sample] = []
     private var icpKeys = Set<SIMD3<Int32>>()
     private var modelSum = SIMD3<Float>()
@@ -618,7 +618,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         let thermal = ProcessInfo.processInfo.thermalState
-        let liveInterval: CFTimeInterval = (thermal == .critical) ? 1.50 : ((thermal == .serious) ? 0.90 : 0.45)
+        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.75 : ((thermal == .serious) ? 0.35 : 0.16)
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
 
         var message = currentPhase == .scanning
@@ -629,8 +629,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let qNow = currentQuat()
             if model.isEmpty {
                 goodFrameCount = 1
-                fuse(samples)
-                mesher.integrate(samples: samples, pose: pose)
+                fuse(samples, offset: 0)
+                mesher.integrate(samples: samples, pose: pose, maxRays: 6000, offset: 0)
                 hasNewTSDFData = true
                 lastQuat = qNow
                 if !isRelocBusy {
@@ -651,13 +651,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     lastQuat = qNow
                     lostFrames = 0
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
-                    if res.rms < 0.0025 { fuse(samples) }
+                    if res.rms < 0.0025 { fuse(samples, offset: frame) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
-                        if goodFrameCount % 2 == 1 {
-                            mesher.integrate(samples: samples, pose: pose)
-                            hasNewTSDFData = true
-                        }
+                        mesher.integrate(samples: samples, pose: pose, maxRays: 6000, offset: goodFrameCount)
+                        hasNewTSDFData = true
                         if goodFrameCount % 10 == 1 && !isRelocBusy {
                             scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
@@ -707,12 +705,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let now = CACurrentMediaTime()
         if currentPhase == .scanning && !isMeshing && hasNewTSDFData && (now - lastMeshFinishTime >= liveInterval),
-           let snap = mesher.makeSnapshot(stride: 2) {
+           let snap = mesher.makeSnapshot(stride: 3) {
             isMeshing = true
             hasNewTSDFData = false
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 8, smoothPasses: 1, cellMap: &self.meshCellMap)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, smoothPasses: 1, cellMap: &self.meshCellMap)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
@@ -834,6 +832,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let totalIters = wideCapture ? 10 : 8
         let minPairs = wideCapture ? 80 : 50
         let maxRms: Float = wideCapture ? 0.0028 : 0.003
+        let sampleStep = max(4, samples.count / 1200)
+        let checkedCount = max(1, (samples.count + sampleStep - 1) / sampleStep)
 
         for iter in 0..<totalIters {
             if wideCapture {
@@ -847,8 +847,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 : (iter < 3 ? 0.035 : 0.012)
 
             var center = SIMD3<Float>(), pairs: [(SIMD3<Float>, Sample)] = []
-            pairs.reserveCapacity(samples.count / 4 + 1)
-            for j in stride(from: 0, to: samples.count, by: 4) {
+            pairs.reserveCapacity(checkedCount + 1)
+            for j in stride(from: 0, to: samples.count, by: sampleStep) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
                 let qc = toCam * SIMD4(q, 1)
@@ -905,12 +905,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             t = d * t
         }
         guard rms < maxRms else { return nil }
-        let inlierRatio = Float(count) / Float(max(1, samples.count / 4))
+        let inlierRatio = Float(count) / Float(checkedCount)
         return (rms, t, inlierRatio)
     }
 
-    private func fuse(_ samples: [Sample]) {
-        for s in samples {
+    private func fuse(_ samples: [Sample], offset: Int = 0) {
+        guard !samples.isEmpty else { return }
+        let step = max(1, samples.count / 4000)
+        let start = abs(offset) % step
+        for j in stride(from: start, to: samples.count, by: step) {
+            let s = samples[j]
             let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
             let p = SIMD3(p4.x, p4.y, p4.z)
             let n = SIMD3(n4.x, n4.y, n4.z)
