@@ -328,6 +328,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var pose = matrix_identity_float4x4
     private var lastKeyframePose = matrix_identity_float4x4
     private var keyframeCount = 0
+    private var integratedFrames = 0
     private var lostFrames = 0
     private var lastQuat: simd_quatf?
     private var currentDepthLimit: Float = 360
@@ -462,6 +463,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.pose = matrix_identity_float4x4
             self.lastKeyframePose = matrix_identity_float4x4
             self.keyframeCount = 0
+            self.integratedFrames = 0
             self.lostFrames = 0
             self.lastQuat = self.currentQuat()
 
@@ -493,9 +495,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minObs: 4, minAvgWeight: 10, smoothPasses: 2, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minObs: 5, minAvgWeight: 12, smoothPasses: 2, filterDust: true)
                 } ?? MeshData()
-                // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ 4 lượt quét
+                // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ 5 lượt quét
                 if finalMesh.indices.isEmpty, let snap {
                     finalMesh = TSDFMesher.extractMesh(from: snap, minObs: 2, minAvgWeight: 4, smoothPasses: 2, filterDust: true)
                 }
@@ -544,6 +546,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.pose = matrix_identity_float4x4
             self.lastKeyframePose = matrix_identity_float4x4
             self.keyframeCount = 0
+            self.integratedFrames = 0
             self.lostFrames = 0
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
@@ -614,18 +617,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 guard abs(a - z) < 0.0046, abs(b - z) < 0.0046,
                       abs(c - z) < 0.0046, abs(d - z) < 0.0046 else { continue }
 
-                // Trung bình vi mô đồng phẳng giúp mặt sáp cực mịn
+                // Trung bình vi mô đồng phẳng chặt (1.1 mm) giúp mặt sáp mịn mà không làm bo trước góc nhỏ 1.5 mm
                 var zAvg = z, zW: Float = 1.0
-                if abs(zl - z) < 0.0018 { zAvg += zl; zW += 1.0 }
-                if abs(zr - z) < 0.0018 { zAvg += zr; zW += 1.0 }
-                if abs(zu - z) < 0.0018 { zAvg += zu; zW += 1.0 }
-                if abs(zd - z) < 0.0018 { zAvg += zd; zW += 1.0 }
+                if abs(zl - z) < 0.0011 { zAvg += zl; zW += 1.0 }
+                if abs(zr - z) < 0.0011 { zAvg += zr; zW += 1.0 }
+                if abs(zu - z) < 0.0011 { zAvg += zu; zW += 1.0 }
+                if abs(zd - z) < 0.0011 { zAvg += zd; zW += 1.0 }
 
                 let p = point(x, y, zAvg / zW)
                 guard abs(p.x) < 0.19, abs(p.y) < 0.19 else { continue }
 
-                var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
-                                                  point(x, y + 2, d) - point(x, y - 2, c)))
+                // Pháp tuyến thích nghi: dùng sải 2 px trên mặt phẳng và tự siết về 1 px ngay sát cạnh sắc
+                let dxVec = (abs(a - z) < 0.0024 && abs(b - z) < 0.0024)
+                    ? (point(x + 2, y, b) - point(x - 2, y, a))
+                    : (point(x + 1, y, zr) - point(x - 1, y, zl))
+                let dyVec = (abs(c - z) < 0.0024 && abs(d - z) < 0.0024)
+                    ? (point(x, y + 2, d) - point(x, y - 2, c))
+                    : (point(x, y + 1, zd) - point(x, y - 1, zu))
+                var n = simd_normalize(simd_cross(dxVec, dyVec))
                 if simd_dot(n, p) > 0 { n = -n }
                 if -simd_dot(n, simd_normalize(p)) > 0.34 {
                     scanSamples.append(Sample(p: p, n: n))
@@ -677,6 +686,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     mesher.integrate(samples: scanSamples, pose: pose)
                     lastKeyframePose = pose
                     keyframeCount = 1
+                    integratedFrames = 1
                     lostFrames = 0
                     lastQuat = qNow
                     message = "Đang khởi tạo... (góc #1)"
@@ -714,16 +724,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 SIMD3(lastKeyframePose.columns.3.x, lastKeyframePose.columns.3.y, lastKeyframePose.columns.3.z),
                                 SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
                             )
-                            // Cho phép tích hợp đa lượt cả khi giữ tay quét kỹ góc khuất (sau 4 frame ổn định)
                             let isNewAngle = (keyframeCount < 10) || kfRot >= 0.012 || kfTrans >= 0.0014
-                            let isDwellHit = (frame % 4 == 0) && rms < 0.0015
-                            if (isNewAngle && rms < 0.0020) || isDwellHit {
+                            if isNewAngle && rms < 0.0020 {
                                 fuseICP(scanSamples)
-                                mesher.integrate(samples: scanSamples, pose: pose)
                                 lastKeyframePose = pose
                                 keyframeCount += 1
                             }
-                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · \(keyframeCount) lượt IR"
+                            if rms < 0.0021 {
+                                mesher.integrate(samples: scanSamples, pose: pose)
+                                integratedFrames += 1
+                            }
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · \(integratedFrames) lượt IR"
                         }
                     } else {
                         lostFrames += 1
@@ -758,12 +769,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
-        // Dựng lưới sáp live nguyên độ phân giải 1:1 (chỉ hiện vùng đã nhận >= 3 lượt IR, mượt liền không vỡ mảng)
-        if currentPhase == .scanning && !isMeshing && frame % 8 == 0, let snap = mesher.makeSnapshot() {
+        // Dựng lưới sáp live nguyên độ phân giải 1:1 mỗi 6 frame (nhạy như bản efd34a0 nhưng giữ đa lượt >= 4)
+        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minObs: 3, minAvgWeight: 7, smoothPasses: 1, filterDust: false)
+                let mesh = TSDFMesher.extractMesh(from: snap, minObs: 4, minAvgWeight: 8, smoothPasses: 1, filterDust: false)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
@@ -994,7 +1005,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            lastMesh = mesher.extractMesh(minObs: 4, minAvgWeight: 10, smoothPasses: 2, filterDust: true)
+            lastMesh = mesher.extractMesh(minObs: 5, minAvgWeight: 12, smoothPasses: 2, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
             DispatchQueue.main.async { self.status = "Chưa có dữ liệu để xuất" }

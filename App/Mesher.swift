@@ -21,11 +21,11 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    // 224^3 x 1.35 mm = 30.24 cm cube (~78 MB, khớp khít mật độ tia TrueDepth stride 2, không rách mảng)
-    let n = 224
-    let voxelSize: Float = 0.00135
-    let truncFront: Float = 0.0055 // 5.5 mm khắc khoảng trống phía trước (mở khe & góc khuất)
-    let truncBack: Float = 0.0026  // 2.6 mm (> 1.73 * 1.35 mm đường chéo cell -> 8 góc luôn kín mượt)
+    // 240^3 x 1.25 mm = 30.0 cm cube (~97 MB, nét cạnh hơn 1.5 mm nhưng vẫn kín khít tuyệt đối)
+    let n = 240
+    let voxelSize: Float = 0.00125
+    let truncFront: Float = 0.0050 // 5.0 mm khắc khoảng trống phía trước (mở khe & góc khuất)
+    let truncBack: Float = 0.0024  // 2.4 mm (> 1.732 * 1.25 mm đường chéo cell -> 8 góc luôn kín mượt)
 
     private var sdf: [Float]
     private var weight: [UInt8]
@@ -35,7 +35,7 @@ final class TSDFMesher {
 
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 224)
+    private var minB = SIMD3<Int>(repeating: 240)
     private var maxB = SIMD3<Int>(repeating: 0)
 
     private static let cubeEdges: [(Int, Int)] = [
@@ -105,7 +105,7 @@ final class TSDFMesher {
         let curStamp = stampCounter
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.00105
+        let step: Float = 0.00095
         let invTruncFront = 1.0 / truncFront
 
         for s in samples {
@@ -117,8 +117,9 @@ final class TSDFMesher {
             let dir = delta / len
 
             let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
-            let distFactor = max(0.60, min(1.15, (0.43 - s.p.z) / 0.22))
-            let baseW = max(Float(1.0), 4.2 * cosTheta * cosTheta * distFactor)
+            let cos3 = cosTheta * cosTheta * cosTheta
+            let distFactor = max(0.65, min(1.15, (0.43 - s.p.z) / 0.22))
+            let baseW = max(Float(0.45), 6.5 * cos3 * distFactor)
 
             var d = -truncFront
             while d <= truncBack {
@@ -134,15 +135,17 @@ final class TSDFMesher {
                     let oldW = Float(weight[idx])
                     let oldSdf = sdf[idx]
 
-                    // Chặn trôi sai số khi quét quá nhiều lượt lên mặt đã mịn; vẫn cho phép khắc mở góc khuất
-                    let isDirectCarving = (d < -0.0020 && cosTheta > 0.65 && oldSdf < 0.25)
+                    // Bảo vệ góc cạnh đã hội tụ khỏi bị tia xiên mài tròn khi quét lướt qua; vẫn cho phép tia trực diện khắc mở góc khuất
+                    let isDirectCarving = (d < -0.0018 && cosTheta > 0.68 && oldSdf < 0.25)
                     var wAdd = baseW
-                    if oldObs >= 18 && abs(oldSdf) < 0.35 && !isDirectCarving {
-                        if cosTheta < 0.60 || oldObs >= 32 {
+                    if oldObs >= 12 && oldW >= 28.0 && abs(oldSdf) < 0.38 && !isDirectCarving {
+                        if cosTheta < 0.65 || oldObs >= 36 {
                             d += step
                             continue
                         }
-                        wAdd *= 0.25
+                        if oldObs >= 20 {
+                            wAdd *= 0.25
+                        }
                     }
 
                     // Mỗi keyframe chỉ tính tối đa +1 vào obsCount (chống 1 frame nhiều pixel cộng dồn)
@@ -213,12 +216,12 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(minObs: UInt8 = 4, minAvgWeight: Int = 10, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minObs: UInt8 = 5, minAvgWeight: Int = 12, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minObs: minObs, minAvgWeight: minAvgWeight, smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minObs: UInt8 = 4, minAvgWeight: Int = 10,
+    static func extractMesh(from snap: TSDFSnapshot, minObs: UInt8 = 5, minAvgWeight: Int = 12,
                             smoothPasses: Int = 2, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
@@ -448,22 +451,38 @@ final class TSDFMesher {
         }
     }
 
-    // Taubin không co ngót (giống bản efd34a0 mịn như sáp EM3D)
-    private static func taubinStep(_ mesh: inout MeshData, factor: Float,
-                                   sum: inout [SIMD3<Float>], cnt: inout [Float]) {
+    // Taubin bảo vệ góc sắc theo độ đồng phẳng pháp tuyến (d^4): mặt phẳng/cong mịn như sáp, cạnh 90 độ không bị kéo bo tròn
+    private static func ridgeTaubinStep(_ mesh: inout MeshData, factor: Float,
+                                        sum: inout [SIMD3<Float>], wSum: inout [Float]) {
         let vCount = mesh.vertices.count
-        for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
+        for i in 0..<vCount { sum[i] = SIMD3<Float>(); wSum[i] = 0 }
         for k in stride(from: 0, to: mesh.indices.count, by: 3) {
             let i0 = Int(mesh.indices[k])
             let i1 = Int(mesh.indices[k + 1])
             let i2 = Int(mesh.indices[k + 2])
             let p0 = mesh.vertices[i0], p1 = mesh.vertices[i1], p2 = mesh.vertices[i2]
-            sum[i0] += p1 + p2; cnt[i0] += 2
-            sum[i1] += p0 + p2; cnt[i1] += 2
-            sum[i2] += p0 + p1; cnt[i2] += 2
+            let n0 = mesh.normals[i0], n1 = mesh.normals[i1], n2 = mesh.normals[i2]
+
+            let d01 = max(Float(0), simd_dot(n0, n1))
+            let d01_2 = d01 * d01
+            let w01 = max(Float(0.05), d01_2 * d01_2)
+            sum[i0] += p1 * w01; wSum[i0] += w01
+            sum[i1] += p0 * w01; wSum[i1] += w01
+
+            let d12 = max(Float(0), simd_dot(n1, n2))
+            let d12_2 = d12 * d12
+            let w12 = max(Float(0.05), d12_2 * d12_2)
+            sum[i1] += p2 * w12; wSum[i1] += w12
+            sum[i2] += p1 * w12; wSum[i2] += w12
+
+            let d20 = max(Float(0), simd_dot(n2, n0))
+            let d20_2 = d20 * d20
+            let w20 = max(Float(0.05), d20_2 * d20_2)
+            sum[i2] += p0 * w20; wSum[i2] += w20
+            sum[i0] += p2 * w20; wSum[i0] += w20
         }
-        for i in 0..<vCount where cnt[i] > 0 {
-            let avg = sum[i] / cnt[i]
+        for i in 0..<vCount where wSum[i] > 0 {
+            let avg = sum[i] / wSum[i]
             mesh.vertices[i] += factor * (avg - mesh.vertices[i])
         }
     }
@@ -471,11 +490,12 @@ final class TSDFMesher {
     private static func smooth(_ mesh: inout MeshData, passes: Int) {
         let vCount = mesh.vertices.count
         var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
-        var cnt = [Float](repeating: 0, count: vCount)
+        var wSum = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
+            recomputeNormals(&mesh)
+            ridgeTaubinStep(&mesh, factor: 0.38, sum: &sum, wSum: &wSum)
+            ridgeTaubinStep(&mesh, factor: -0.395, sum: &sum, wSum: &wSum)
         }
 
         recomputeNormals(&mesh)
