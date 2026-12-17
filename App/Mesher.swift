@@ -17,25 +17,20 @@ struct TSDFSnapshot {
     let z0: Int, z1: Int
     let sdf: [Float]
     let weight: [UInt8]
-    let obsCount: [UInt8]
 }
 
 final class TSDFMesher {
-    // 240^3 x 1.25 mm = 30.0 cm cube (~97 MB, nét cạnh hơn 1.5 mm nhưng vẫn kín khít tuyệt đối)
-    let n = 240
-    let voxelSize: Float = 0.00125
-    let truncFront: Float = 0.0050 // 5.0 mm khắc khoảng trống phía trước (mở khe & góc khuất)
-    let truncBack: Float = 0.0024  // 2.4 mm (> 1.732 * 1.25 mm đường chéo cell -> 8 góc luôn kín mượt)
+    // 204^3 x 1.5 mm = 30.6 cm cube (~51 MB RAM, khớp mật độ tia TrueDepth stride 2 tới 40 cm, không rỗ)
+    let n = 204
+    let voxelSize: Float = 0.0015
+    let truncFront: Float = 0.006 // 6.0 mm khắc khoảng trống phía trước (mở khe & góc khuất)
+    let truncBack: Float = 0.003  // 3.0 mm phía sau mặt (2.0 x voxelSize, kín 8 góc tuyệt đối)
 
     private var sdf: [Float]
     private var weight: [UInt8]
-    private var obsCount: [UInt8]
-    private var lastStamp: [UInt8]
-    private var stampCounter: UInt8 = 0
-
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 240)
+    private var minB = SIMD3<Int>(repeating: 204)
     private var maxB = SIMD3<Int>(repeating: 0)
 
     private static let cubeEdges: [(Int, Int)] = [
@@ -53,8 +48,6 @@ final class TSDFMesher {
         let total = n * n * n
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
-        obsCount = [UInt8](repeating: 0, count: total)
-        lastStamp = [UInt8](repeating: 0, count: total)
     }
 
     func reset() {
@@ -67,18 +60,14 @@ final class TSDFMesher {
                 for y in y0...y1 {
                     let base = (zBase + y) * n
                     for x in x0...x1 {
-                        let i = base + x
-                        sdf[i] = 1.0
-                        weight[i] = 0
-                        obsCount[i] = 0
-                        lastStamp[i] = 0
+                        sdf[base + x] = 1.0
+                        weight[base + x] = 0
                     }
                 }
             }
         }
         origin = SIMD3<Float>()
         initialized = false
-        stampCounter = 0
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
     }
@@ -95,31 +84,25 @@ final class TSDFMesher {
                 let p4 = pose * SIMD4(s.p, 1)
                 sum += SIMD3(p4.x, p4.y, p4.z)
             }
-            // Dịch tâm khối lùi 5 cm vào trong vật thể để ôm trọn mặt sau/bên
-            let center = sum / Float(samples.count) + camFwd * 0.050
+            let center = sum / Float(samples.count) + camFwd * 0.045
             origin = center - SIMD3<Float>(repeating: Float(n) * voxelSize * 0.5)
             initialized = true
         }
 
-        stampCounter = (stampCounter == 255) ? 1 : (stampCounter + 1)
-        let curStamp = stampCounter
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.00095
-        let invTruncFront = 1.0 / truncFront
+        let step: Float = 0.0012
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
             let pWorld = SIMD3(p4.x, p4.y, p4.z)
             let delta = pWorld - camPos
             let len = simd_length(delta)
-            guard len > 0.05 && len <= 0.42 else { continue }
+            guard len > 0.05 else { continue }
             let dir = delta / len
 
             let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
-            let cos3 = cosTheta * cosTheta * cosTheta
-            let distFactor = max(0.65, min(1.15, (0.43 - s.p.z) / 0.22))
-            let baseW = max(Float(0.45), 6.5 * cos3 * distFactor)
+            let wAdd = max(Float(1.5), 10.0 * cosTheta * cosTheta)
 
             var d = -truncFront
             while d <= truncBack {
@@ -129,37 +112,11 @@ final class TSDFMesher {
                 let gz = Int(floor((pt.z - origin.z) * invVoxel))
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let tsdf = max(-1.0, min(1.0, -d * invTruncFront))
+                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
-                    let oldObs = obsCount[idx]
                     let oldW = Float(weight[idx])
-                    let oldSdf = sdf[idx]
-
-                    // Bảo vệ góc cạnh đã hội tụ khỏi bị tia xiên mài tròn khi quét lướt qua; vẫn cho phép tia trực diện khắc mở góc khuất
-                    let isDirectCarving = (d < -0.0018 && cosTheta > 0.68 && oldSdf < 0.25)
-                    var wAdd = baseW
-                    if oldObs >= 12 && oldW >= 28.0 && abs(oldSdf) < 0.38 && !isDirectCarving {
-                        if cosTheta < 0.65 || oldObs >= 36 {
-                            d += step
-                            continue
-                        }
-                        if oldObs >= 20 {
-                            wAdd *= 0.25
-                        }
-                    }
-
-                    // Mỗi keyframe chỉ tính tối đa +1 vào obsCount (chống 1 frame nhiều pixel cộng dồn)
-                    if lastStamp[idx] != curStamp {
-                        lastStamp[idx] = curStamp
-                        if oldObs < 255 {
-                            obsCount[idx] = oldObs + 1
-                        }
-                    } else {
-                        wAdd *= 0.35
-                    }
-
                     let newW = min(240.0, oldW + wAdd)
-                    sdf[idx] = (oldSdf * oldW + tsdf * wAdd) / newW
+                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
                     weight[idx] = UInt8(newW)
 
                     if gx < minB.x { minB.x = gx }
@@ -174,7 +131,6 @@ final class TSDFMesher {
         }
     }
 
-    // Chụp nguyên độ phân giải 1:1 (không downsample) để live mesh mịn y hệt mesh cuối, không vỡ mảng
     func makeSnapshot() -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
             return nil
@@ -188,7 +144,6 @@ final class TSDFMesher {
         let count = sx * sy * sz
         var subSdf = [Float](repeating: 1.0, count: count)
         var subWeight = [UInt8](repeating: 0, count: count)
-        var subObs = [UInt8](repeating: 0, count: count)
 
         for z in z0..<z1 {
             let dzBase = (z - z0) * sy
@@ -199,7 +154,6 @@ final class TSDFMesher {
                 for dx in 0..<sx {
                     subSdf[dBase + dx] = sdf[sBase + dx]
                     subWeight[dBase + dx] = weight[sBase + dx]
-                    subObs[dBase + dx] = obsCount[sBase + dx]
                 }
             }
         }
@@ -211,18 +165,17 @@ final class TSDFMesher {
             y0: y0, y1: y1,
             z0: z0, z1: z1,
             sdf: subSdf,
-            weight: subWeight,
-            obsCount: subObs
+            weight: subWeight
         )
     }
 
-    func extractMesh(minObs: UInt8 = 5, minAvgWeight: Int = 12, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 30, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
-        return Self.extractMesh(from: snap, minObs: minObs, minAvgWeight: minAvgWeight, smoothPasses: smoothPasses, filterDust: filterDust)
+        return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minObs: UInt8 = 5, minAvgWeight: Int = 12,
-                            smoothPasses: Int = 2, filterDust: Bool = false) -> MeshData {
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 30,
+                            smoothPasses: Int = 1, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
         let sz = snap.z1 - snap.z0
@@ -233,41 +186,27 @@ final class TSDFMesher {
         var cellMap: [Int: Int32] = [:]
 
         var cornerSdf = [Float](repeating: 0, count: 8)
-        let minWeightSum = minAvgWeight * 8
-
         for z in 1..<(sz - 1) {
             for y in 1..<(sy - 1) {
                 let rowBase = (z * sy + y) * sx
                 for x in 1..<(sx - 1) {
                     var valid = true
                     var negCount = 0
-                    var maxObs: UInt8 = 0
-                    var wSum = 0
-
                     for c in 0..<8 {
                         let o = cornerOffsets[c]
                         let ci = ((z + o.z) * sy + (y + o.y)) * sx + (x + o.x)
-                        let w = snap.weight[ci]
-                        // Mọi góc đều cần có dữ liệu hợp lệ để lưới liền khối 100%, không thủng lỗ
-                        if w == 0 { valid = false; break }
-                        wSum += Int(w)
-                        let obs = snap.obsCount[ci]
-                        if obs > maxObs { maxObs = obs }
+                        if snap.weight[ci] < minWeight { valid = false; break }
                         let val = snap.sdf[ci]
                         cornerSdf[c] = val
                         if val < 0 { negCount += 1 }
                     }
-                    // Gating đa lượt theo cell (maxObs >= 3..4 & avgWeight >= 7..10):
-                    // Mặt phẳng đạt sau ~3-4 lượt IR, góc khuất cần ~5-6 lượt IR, nhưng bề mặt luôn liền mượt không mảng!
-                    if !valid || negCount == 0 || negCount == 8 || maxObs < minObs || wSum < minWeightSum {
-                        continue
-                    }
+                    if !valid || negCount == 0 || negCount == 8 { continue }
 
                     var avg = SIMD3<Float>()
                     var hits: Float = 0
                     for (a, b) in cubeEdges {
                         let sa = cornerSdf[a], sb = cornerSdf[b]
-                        if (sa < 0) != (sb < 0) && abs(sa - sb) <= 1.25 {
+                        if (sa < 0) != (sb < 0) && abs(sa - sb) <= 1.35 {
                             let t = sa / (sa - sb)
                             let oa = cornerOffsets[a], ob = cornerOffsets[b]
                             let pa = SIMD3<Float>(Float(oa.x), Float(oa.y), Float(oa.z))
@@ -318,7 +257,7 @@ final class TSDFMesher {
                     let s0 = snap.sdf[idx]
 
                     let sx1 = snap.sdf[idx + 1]
-                    if (s0 < 0) != (sx1 < 0) && abs(s0 - sx1) <= 1.25 {
+                    if (s0 < 0) != (sx1 < 0) && abs(s0 - sx1) <= 1.35 {
                         emitQuad(
                             cellMap[((z - 1) * sy + (y - 1)) * sx + x],
                             cellMap[((z - 1) * sy + y) * sx + x],
@@ -329,7 +268,7 @@ final class TSDFMesher {
                     }
 
                     let sy1 = snap.sdf[idx + sx]
-                    if (s0 < 0) != (sy1 < 0) && abs(s0 - sy1) <= 1.25 {
+                    if (s0 < 0) != (sy1 < 0) && abs(s0 - sy1) <= 1.35 {
                         emitQuad(
                             cellMap[((z - 1) * sy + y) * sx + (x - 1)],
                             cellMap[(z * sy + y) * sx + (x - 1)],
@@ -340,7 +279,7 @@ final class TSDFMesher {
                     }
 
                     let sz1 = snap.sdf[idx + strideZ]
-                    if (s0 < 0) != (sz1 < 0) && abs(s0 - sz1) <= 1.25 {
+                    if (s0 < 0) != (sz1 < 0) && abs(s0 - sz1) <= 1.35 {
                         emitQuad(
                             cellMap[(z * sy + (y - 1)) * sx + (x - 1)],
                             cellMap[(z * sy + (y - 1)) * sx + x],
@@ -399,7 +338,7 @@ final class TSDFMesher {
         }
         var largest = 0
         for c in compSize where c > largest { largest = c }
-        let minKeep = max(35, min(180, largest / 50))
+        let minKeep = max(25, min(120, largest / 80))
 
         var remap = [Int32](repeating: -1, count: vCount)
         var keptVerts: [SIMD3<Float>] = []
@@ -451,38 +390,21 @@ final class TSDFMesher {
         }
     }
 
-    // Taubin bảo vệ góc sắc theo độ đồng phẳng pháp tuyến (d^4): mặt phẳng/cong mịn như sáp, cạnh 90 độ không bị kéo bo tròn
-    private static func ridgeTaubinStep(_ mesh: inout MeshData, factor: Float,
-                                        sum: inout [SIMD3<Float>], wSum: inout [Float]) {
+    private static func taubinStep(_ mesh: inout MeshData, factor: Float,
+                                   sum: inout [SIMD3<Float>], cnt: inout [Float]) {
         let vCount = mesh.vertices.count
-        for i in 0..<vCount { sum[i] = SIMD3<Float>(); wSum[i] = 0 }
+        for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
         for k in stride(from: 0, to: mesh.indices.count, by: 3) {
             let i0 = Int(mesh.indices[k])
             let i1 = Int(mesh.indices[k + 1])
             let i2 = Int(mesh.indices[k + 2])
             let p0 = mesh.vertices[i0], p1 = mesh.vertices[i1], p2 = mesh.vertices[i2]
-            let n0 = mesh.normals[i0], n1 = mesh.normals[i1], n2 = mesh.normals[i2]
-
-            let d01 = max(Float(0), simd_dot(n0, n1))
-            let d01_2 = d01 * d01
-            let w01 = max(Float(0.05), d01_2 * d01_2)
-            sum[i0] += p1 * w01; wSum[i0] += w01
-            sum[i1] += p0 * w01; wSum[i1] += w01
-
-            let d12 = max(Float(0), simd_dot(n1, n2))
-            let d12_2 = d12 * d12
-            let w12 = max(Float(0.05), d12_2 * d12_2)
-            sum[i1] += p2 * w12; wSum[i1] += w12
-            sum[i2] += p1 * w12; wSum[i2] += w12
-
-            let d20 = max(Float(0), simd_dot(n2, n0))
-            let d20_2 = d20 * d20
-            let w20 = max(Float(0.05), d20_2 * d20_2)
-            sum[i2] += p0 * w20; wSum[i2] += w20
-            sum[i0] += p2 * w20; wSum[i0] += w20
+            sum[i0] += p1 + p2; cnt[i0] += 2
+            sum[i1] += p0 + p2; cnt[i1] += 2
+            sum[i2] += p0 + p1; cnt[i2] += 2
         }
-        for i in 0..<vCount where wSum[i] > 0 {
-            let avg = sum[i] / wSum[i]
+        for i in 0..<vCount where cnt[i] > 0 {
+            let avg = sum[i] / cnt[i]
             mesh.vertices[i] += factor * (avg - mesh.vertices[i])
         }
     }
@@ -490,12 +412,11 @@ final class TSDFMesher {
     private static func smooth(_ mesh: inout MeshData, passes: Int) {
         let vCount = mesh.vertices.count
         var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
-        var wSum = [Float](repeating: 0, count: vCount)
+        var cnt = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            recomputeNormals(&mesh)
-            ridgeTaubinStep(&mesh, factor: 0.38, sum: &sum, wSum: &wSum)
-            ridgeTaubinStep(&mesh, factor: -0.395, sum: &sum, wSum: &wSum)
+            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
         }
 
         recomputeNormals(&mesh)

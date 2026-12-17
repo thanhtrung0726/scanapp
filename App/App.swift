@@ -296,7 +296,7 @@ struct ICPPoint {
 }
 
 final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
-    @Published var depth: Float = 360
+    @Published var depth: Float = 400
     @Published var phase: ScanPhase = .idle
     @Published var status = "Đang mở camera..."
     @Published var alert: ScanAlert = .none
@@ -326,12 +326,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var icpCount = 0
 
     private var pose = matrix_identity_float4x4
-    private var lastKeyframePose = matrix_identity_float4x4
-    private var keyframeCount = 0
     private var integratedFrames = 0
     private var lostFrames = 0
     private var lastQuat: simd_quatf?
-    private var currentDepthLimit: Float = 360
+    private var currentDepthLimit: Float = 400
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
 
@@ -461,8 +459,6 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
-            self.lastKeyframePose = matrix_identity_float4x4
-            self.keyframeCount = 0
             self.integratedFrames = 0
             self.lostFrames = 0
             self.lastQuat = self.currentQuat()
@@ -495,11 +491,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minObs: 5, minAvgWeight: 12, smoothPasses: 2, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 30, smoothPasses: 2, filterDust: true)
                 } ?? MeshData()
-                // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ 5 lượt quét
+                // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ lượt IR
                 if finalMesh.indices.isEmpty, let snap {
-                    finalMesh = TSDFMesher.extractMesh(from: snap, minObs: 2, minAvgWeight: 4, smoothPasses: 2, filterDust: true)
+                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 2, filterDust: true)
                 }
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -509,17 +505,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 }
                 let geo = TSDFMesher.makeSceneGeometry(finalMesh, flip: { self.flip($0) }, offset: -centerScn, alpha: 1.0)
                 let triCount = finalMesh.indices.count / 3
+                let vertCount = finalMesh.vertices.count
                 DispatchQueue.main.async {
                     guard self.phase == .finished else { return }
                     if let geo { self.modelNode.geometry = geo }
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
-                    self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt" : "Chưa thu được bề mặt (cần quét lâu hơn chút)"
+                    self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt (\(vertCount) điểm)" : "Chưa thu được bề mặt (cần quét lâu hơn chút)"
                 }
                 self.queue.async {
                     if self.scanGeneration == gen {
                         self.lastMesh = finalMesh
                         if !finalMesh.vertices.isEmpty {
-                            self.write(.plyBinary, name: "goc")
+                            self.write(.plyBinary, name: "goc", silent: true)
                         }
                     }
                 }
@@ -544,8 +541,6 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
-            self.lastKeyframePose = matrix_identity_float4x4
-            self.keyframeCount = 0
             self.integratedFrames = 0
             self.lostFrames = 0
             self.lastQuat = self.currentQuat()
@@ -597,71 +592,28 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
         }
 
-        // Lọc điểm chính xác cao trong vùng <= 40 cm (biên ngang rộng +-19 cm để lấy model lớn)
+        // Một lượt trích xuất duy nhất chuẩn efd34a0: scanSamples (<= hi) để dựng mesh, trackSamples (<= 65 cm) để bám đầy đủ mật độ
         var scanSamples: [Sample] = []
+        var trackSamples: [Sample] = []
         scanSamples.reserveCapacity(6000)
+        trackSamples.reserveCapacity(7500)
+
         for y in stride(from: 2, to: h - 2, by: 2) {
             for x in stride(from: 2, to: w - 2, by: 2) {
                 let z = depthAt(x, y)
-                guard z > lo, z <= hi else { continue }
-
-                // Lọc điểm bay qua vách sâu nhưng KHÔNG đục lỗ bề mặt cong/nghiêng
-                let zl = depthAt(x - 1, y), zr = depthAt(x + 1, y)
-                let zu = depthAt(x, y - 1), zd = depthAt(x, y + 1)
-                guard abs(zl - z) < 0.0028, abs(zr - z) < 0.0028,
-                      abs(zu - z) < 0.0028, abs(zd - z) < 0.0028 else { continue }
-
-                // Tính pháp tuyến bằng khoảng cách 2 pixel (ổn định nhiễu IR như bản efd34a0)
-                let a = depthAt(x - 2, y), b = depthAt(x + 2, y)
-                let c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.0046, abs(b - z) < 0.0046,
-                      abs(c - z) < 0.0046, abs(d - z) < 0.0046 else { continue }
-
-                // Trung bình vi mô đồng phẳng chặt (1.1 mm) giúp mặt sáp mịn mà không làm bo trước góc nhỏ 1.5 mm
-                var zAvg = z, zW: Float = 1.0
-                if abs(zl - z) < 0.0011 { zAvg += zl; zW += 1.0 }
-                if abs(zr - z) < 0.0011 { zAvg += zr; zW += 1.0 }
-                if abs(zu - z) < 0.0011 { zAvg += zu; zW += 1.0 }
-                if abs(zd - z) < 0.0011 { zAvg += zd; zW += 1.0 }
-
-                let p = point(x, y, zAvg / zW)
-                guard abs(p.x) < 0.19, abs(p.y) < 0.19 else { continue }
-
-                // Pháp tuyến thích nghi: dùng sải 2 px trên mặt phẳng và tự siết về 1 px ngay sát cạnh sắc
-                let dxVec = (abs(a - z) < 0.0024 && abs(b - z) < 0.0024)
-                    ? (point(x + 2, y, b) - point(x - 2, y, a))
-                    : (point(x + 1, y, zr) - point(x - 1, y, zl))
-                let dyVec = (abs(c - z) < 0.0024 && abs(d - z) < 0.0024)
-                    ? (point(x, y + 2, d) - point(x, y - 2, c))
-                    : (point(x, y + 1, zd) - point(x, y - 1, zu))
-                var n = simd_normalize(simd_cross(dxVec, dyVec))
+                guard z > lo, z <= 0.65 else { continue }
+                let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
+                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                let p = point(x, y, z)
+                guard abs(p.x) < 0.22, abs(p.y) < 0.22 else { continue }
+                var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
+                                                  point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
-                if -simd_dot(n, simd_normalize(p)) > 0.34 {
-                    scanSamples.append(Sample(p: p, n: n))
-                }
-            }
-        }
-
-        // Vùng đệm bám từ xa (40–68 cm): chỉ dùng để GIỮ BÁM khi lỡ đưa máy ra quá xa, tuyệt đối không tích hợp vào mesh
-        var farTrackSamples: [Sample] = []
-        if scanSamples.count < 320 && (currentPhase == .scanning && icpCount > 0 || currentPhase == .idle) {
-            farTrackSamples.reserveCapacity(1800)
-            for y in stride(from: 4, to: h - 4, by: 4) {
-                for x in stride(from: 4, to: w - 4, by: 4) {
-                    let z = depthAt(x, y)
-                    guard z > lo, z <= 0.68 else { continue }
-                    let a = depthAt(x - 2, y), b = depthAt(x + 2, y)
-                    let c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                    guard abs(a - z) < 0.0060, abs(b - z) < 0.0060,
-                          abs(c - z) < 0.0060, abs(d - z) < 0.0060 else { continue }
-                    let p = point(x, y, z)
-                    guard abs(p.x) < 0.28, abs(p.y) < 0.28 else { continue }
-                    var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
-                                                      point(x, y + 2, d) - point(x, y - 2, c)))
-                    if simd_dot(n, p) > 0 { n = -n }
-                    if -simd_dot(n, simd_normalize(p)) > 0.30 {
-                        farTrackSamples.append(Sample(p: p, n: n))
-                    }
+                guard -simd_dot(n, simd_normalize(p)) > 0.34 else { continue }
+                let smp = Sample(p: p, n: n)
+                trackSamples.append(smp)
+                if z <= hi && abs(p.x) < 0.19 && abs(p.y) < 0.19 {
+                    scanSamples.append(smp)
                 }
             }
         }
@@ -671,8 +623,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if currentPhase == .idle {
             if scanSamples.count >= 300 {
-                message = "Xem trước: \(scanSamples.count) điểm (trong \(Int(hiLimitMm)) mm)"
-            } else if farTrackSamples.count >= 200 {
+                message = "Xem trước: \(scanSamples.count) điểm (≤ \(Int(hiLimitMm)) mm)"
+            } else if trackSamples.count >= 300 {
                 message = "Quá xa (> \(Int(hiLimitMm)) mm) — đưa máy lại gần hơn"
             } else {
                 message = "Đưa vật thể vào khung hình (15–\(Int(hiLimitMm)) mm)"
@@ -681,24 +633,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let qNow = currentQuat()
 
             if icpCount == 0 {
-                if scanSamples.count >= 320 {
+                if scanSamples.count >= 300 {
                     fuseICP(scanSamples)
                     mesher.integrate(samples: scanSamples, pose: pose)
-                    lastKeyframePose = pose
-                    keyframeCount = 1
                     integratedFrames = 1
                     lostFrames = 0
                     lastQuat = qNow
-                    message = "Đang khởi tạo... (góc #1)"
+                    message = "Đang khởi tạo..."
                 } else {
                     frameAlert = .tooFar(Int(hiLimitMm))
                     message = "Đưa vật vào trong \(Int(hiLimitMm)) mm để bắt đầu quét"
                 }
             } else {
-                let isTooFarNow = scanSamples.count < 320
-                let trackSet = isTooFarNow ? farTrackSamples : scanSamples
+                let isTooFarNow = scanSamples.count < 260
 
-                if trackSet.count >= 200 {
+                if trackSamples.count > 300 {
                     let pred = predictedPose(qNow: qNow)
                     let rotDiff = simd_length(SIMD3(
                         pred.columns.0.x - pose.columns.0.x,
@@ -706,35 +655,25 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         pred.columns.0.z - pose.columns.0.z
                     ))
                     let recovering = (lostFrames > 0)
-                    let rms = align(trackSet, initPose: pred, prevPose: pose, recovering: recovering,
+                    let rms = align(trackSamples, initPose: pred, prevPose: pose, recovering: recovering,
                                     fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
-                        ?? (rotDiff > 0.015 ? align(trackSet, initPose: pose, prevPose: pose, recovering: recovering,
+                        ?? (rotDiff > 0.02 ? align(trackSamples, initPose: pose, prevPose: pose, recovering: recovering,
                                                     fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
 
                     if let rms {
                         lastQuat = qNow
                         lostFrames = 0
                         if isTooFarNow {
-                            // Quá xa > 40 cm: giữ bám tuyệt đối, cảnh báo, KHÔNG tích hợp sai số
+                            // Quá xa > 40 cm: giữ bám tuyệt đối bằng trackSamples, cảnh báo cam, KHÔNG tích hợp vào mesh
                             frameAlert = .tooFar(Int(hiLimitMm))
-                            message = "Quá xa (> \(Int(hiLimitMm)) mm) · \(lastMesh.indices.count / 3) mặt"
+                            message = "Quá xa (> \(Int(hiLimitMm)) mm) · \(lastMesh.indices.count / 3) mặt (\(lastMesh.vertices.count) điểm)"
                         } else {
-                            let kfRot = rotationAngle(lastKeyframePose, pose)
-                            let kfTrans = simd_distance(
-                                SIMD3(lastKeyframePose.columns.3.x, lastKeyframePose.columns.3.y, lastKeyframePose.columns.3.z),
-                                SIMD3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
-                            )
-                            let isNewAngle = (keyframeCount < 10) || kfRot >= 0.012 || kfTrans >= 0.0014
-                            if isNewAngle && rms < 0.0020 {
-                                fuseICP(scanSamples)
-                                lastKeyframePose = pose
-                                keyframeCount += 1
-                            }
-                            if rms < 0.0021 {
+                            if rms < 0.0025 { fuseICP(scanSamples) }
+                            if rms < 0.0022 {
                                 mesher.integrate(samples: scanSamples, pose: pose)
                                 integratedFrames += 1
                             }
-                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · \(integratedFrames) lượt IR"
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt (\(lastMesh.vertices.count) điểm)"
                         }
                     } else {
                         lostFrames += 1
@@ -769,12 +708,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
-        // Dựng lưới sáp live nguyên độ phân giải 1:1 mỗi 6 frame (nhạy như bản efd34a0 nhưng giữ đa lượt >= 4)
+        // Dựng lưới sáp live cùng ngưỡng minWeight = 30 với lưới cuối để khi bấm Dừng không bị hụt mặt
         if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minObs: 4, minAvgWeight: 8, smoothPasses: 1, filterDust: false)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 30, smoothPasses: 1, filterDust: false)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
@@ -840,7 +779,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5)))
     }
 
-    // ICP point-to-plane Huber bền bỉ trên hệ mốc phân khối 3 mm (tốc độ hằng định không giới hạn điểm)
+    // ICP point-to-plane chuẩn efd34a0 trên hệ mốc phân khối 3 mm không giới hạn điểm
     private func align(_ samples: [Sample], initPose: simd_float4x4, prevPose: simd_float4x4, recovering: Bool,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Float? {
         let gw = w / 4, gh = h / 4
@@ -850,17 +789,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         func projectRef(using camPose: simd_float4x4) {
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
-            let camFwd = SIMD3(camPose.columns.2.x, camPose.columns.2.y, camPose.columns.2.z)
-            let tanHalfX = Float(w) / (2.0 * fx) + 0.14
-            let tanHalfY = Float(h) / (2.0 * fy) + 0.14
+            let tanHalfX = Float(w) / (2.0 * fx) + 0.16
+            let tanHalfY = Float(h) / (2.0 * fy) + 0.16
             for (bk, block) in icpBlocks {
                 let bc = SIMD3<Float>(Float(bk.x * 8 + 4), Float(bk.y * 8 + 4), Float(bk.z * 8 + 4)) / 333.0
                 let qbc = toCam * SIMD4(bc, 1)
-                guard qbc.z > 0.03,
-                      abs(qbc.x) < qbc.z * tanHalfX + 0.04,
-                      abs(qbc.y) < qbc.z * tanHalfY + 0.04 else { continue }
+                guard qbc.z > 0.01,
+                      abs(qbc.x) < qbc.z * tanHalfX + 0.06,
+                      abs(qbc.y) < qbc.z * tanHalfY + 0.06 else { continue }
                 for m in block {
-                    guard simd_dot(camFwd, m.n) < 0.28 else { continue }
                     let q = toCam * SIMD4(m.p, 1)
                     guard q.z > 0.05 else { continue }
                     let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
@@ -871,33 +808,27 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
-        let sampleStep = max(1, samples.count / 850)
         var t = initPose
         var rms: Float = 1
         var count = 0
-        let totalIters = recovering ? 10 : 8
 
-        for iter in 0..<totalIters {
-            if iter == 0 || iter == 4 || iter == 7 { projectRef(using: t) }
+        for iter in 0..<8 {
+            if iter == 0 || iter == 4 { projectRef(using: t) }
             let toCam = t.inverse
-            let maxDist: Float = iter < 3 ? (recovering ? 0.055 : 0.035) : 0.012
+            let maxDist: Float = iter < 3 ? (recovering ? 0.050 : 0.035) : 0.012
 
             var center = SIMD3<Float>()
             var pairs: [(SIMD3<Float>, Sample)] = []
-            pairs.reserveCapacity(900)
+            pairs.reserveCapacity(samples.count / 4 + 1)
 
-            for j in stride(from: 0, to: samples.count, by: sampleStep) {
+            for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
                 let qc = toCam * SIMD4(q, 1)
                 guard qc.z > 0.05 else { continue }
                 let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
-                guard u >= 1 && v >= 1 && u < gw - 1 && v < gh - 1 else { continue }
-
-                // Tra ô trung tâm; nếu trống (góc quay mới) tra thêm 4 ô lân cận để giữ bám mượt
-                let idx = v * gw + u
-                let cand = ref[idx] ?? ref[idx - 1] ?? ref[idx + 1] ?? ref[idx - gw] ?? ref[idx + gw]
-                guard let m = cand,
+                guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
+                guard let m = ref[v * gw + u],
                       simd_distance(q, m.p) < maxDist,
                       simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.65 else { continue }
                 pairs.append((q, m))
@@ -905,7 +836,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
 
             count = pairs.count
-            guard count >= (recovering ? 120 : 90) else { return nil }
+            guard count > 100 else { return nil }
             center /= Float(count)
 
             var A = [[Double]](repeating: [Double](repeating: 0, count: 7), count: 6)
@@ -915,13 +846,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let J: [Double] = [c.x, c.y, c.z, m.n.x, m.n.y, m.n.z].map(Double.init)
                 let r = simd_dot(q - m.p, m.n)
                 err += r * r
-                // Trọng số Huber giảm ảnh hưởng điểm ngoại lai khi xoay sang góc mới
-                let absR = abs(r)
-                let wH: Double = absR < 0.0020 ? 1.0 : Double(0.0020 / absR)
                 for a in 0..<6 {
-                    let wJa = wH * J[a]
-                    for b in 0..<6 { A[a][b] += wJa * J[b] }
-                    A[a][6] -= wJa * Double(r)
+                    for b in 0..<6 { A[a][b] += J[a] * J[b] }
+                    A[a][6] -= J[a] * Double(r)
                 }
             }
             rms = (err / Float(count)).squareRoot()
@@ -940,16 +867,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             t = d * t
         }
 
-        let maxRms: Float = recovering ? 0.0024 : 0.0030
-        guard rms < maxRms else { return nil }
+        guard rms < 0.003 else { return nil }
 
         let dAngle = rotationAngle(prevPose, t)
         let dTrans = simd_distance(
             SIMD3(prevPose.columns.3.x, prevPose.columns.3.y, prevPose.columns.3.z),
             SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         )
-        let maxAngle: Float = recovering ? 0.50 : 0.16
-        let maxTrans: Float = recovering ? 0.090 : 0.025
+        let maxAngle: Float = recovering ? 0.55 : 0.18
+        let maxTrans: Float = recovering ? 0.10 : 0.030
         guard dAngle <= maxAngle && dTrans <= maxTrans else { return nil }
 
         pose = t
@@ -1001,14 +927,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return g
     }
 
-    private func write(_ f: Format, name: String) {
+    private func write(_ f: Format, name: String, silent: Bool = false) {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            lastMesh = mesher.extractMesh(minObs: 5, minAvgWeight: 12, smoothPasses: 2, filterDust: true)
+            lastMesh = mesher.extractMesh(minWeight: 30, smoothPasses: 2, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
-            DispatchQueue.main.async { self.status = "Chưa có dữ liệu để xuất" }
+            if !silent {
+                DispatchQueue.main.async { self.status = "Chưa có dữ liệu để xuất" }
+            }
             return
         }
 
@@ -1019,9 +947,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             do {
                 try data.write(to: url)
                 let triCount = lastMesh.indices.count / 3
-                DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(triCount) mặt" }
+                let vCount = lastMesh.vertices.count
+                if !silent {
+                    DispatchQueue.main.async { self.file = url; self.status = "Đã xuất \(triCount) mặt (\(vCount) điểm)" }
+                }
             } catch {
-                DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+                if !silent {
+                    DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+                }
             }
             return
         }
@@ -1036,6 +969,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         var data = Data()
         let vCount = lastMesh.vertices.count
+        let triCount = lastMesh.indices.count / 3
         if ext == "ply" {
             let kind = f == .plyBinary ? "binary_little_endian" : "ascii"
             let props = ["x", "y", "z", "nx", "ny", "nz"].map { "property float \($0)\n" }.joined()
@@ -1059,9 +993,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
         do {
             try data.write(to: url)
-            DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(vCount) điểm" }
+            if !silent {
+                DispatchQueue.main.async { self.file = url; self.status = "Đã xuất \(vCount) điểm (\(triCount) mặt)" }
+            }
         } catch {
-            DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+            if !silent {
+                DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+            }
         }
     }
 }
