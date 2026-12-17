@@ -151,8 +151,9 @@ final class TSDFMesher {
 
                 let st = state[idx]
                 let locked = st & TSDFMesher.lockBit != 0
+                if locked { continue }      // đã khóa: không bao giờ sửa nữa
                 // Khung chưa đủ tin cậy: chỉ lấp chỗ còn trống, không sửa bề mặt đã có
-                if onlyNew && (locked || (st & TSDFMesher.countMask) >= 4) { continue }
+                if onlyNew && (st & TSDFMesher.countMask) >= 2 { continue }
 
                 // Khoảng cách có dấu CHÍNH XÁC từ điểm lưới tới mặt phẳng tiếp tuyến (không còn nhiễu do vị trí lấy mẫu)
                 let lattice = SIMD3<Float>(Float(gx), Float(gy), Float(gz)) * voxelSize + origin
@@ -164,8 +165,7 @@ final class TSDFMesher {
                 let mean = sdf[idx]
                 let dv = tsdf - mean
                 // Khóa mềm: bỏ giá trị lệch > 1.5 mm, giá trị gần đúng chỉ tinh chỉnh rất nhẹ
-                if locked && abs(dv) > 0.25 { continue }
-                let wa = locked ? wAdd * 0.25 : wAdd
+                let wa = wAdd
                 let totalW = oldW + wa
                 let newMean: Float
                 if oldW > 0 {
@@ -184,11 +184,11 @@ final class TSDFMesher {
                     state[idx] = k | (st & TSDFMesher.lockBit)
 
                     // KHÓA THEO ĐỒNG THUẬN: nhiều khung hình độc lập cùng cho một giá trị -> chốt bề mặt
-                    if !locked && goodAngle && k >= 10 && abs(newMean) <= 0.5 {
+                    if !onlyNew && goodAngle && k >= 3 && totalW >= 12 && abs(newMean) <= 0.5 {
                         let wv = max(Float(1), min(Float(240), totalW))
                         let variance = max(Float(0), m2[idx]) / wv
                         let sdMm = variance.squareRoot() * truncFront * 1000.0
-                        if sdMm <= 0.70 || (k >= 24 && sdMm <= 1.0) {
+                        if sdMm <= 0.9 || k >= 6 {
                             state[idx] = k | TSDFMesher.lockBit
                             lockedVoxels += 1
                         }

@@ -340,7 +340,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     private func addKeyframe(_ samples: [Sample]) {
-        guard samples.count > 300, keyframes.count < 120,
+        guard samples.count > 300,
               !keyframes.contains(where: { rotationAngle($0.pose, pose) < 0.22 }) else { return }
         let c = sampleCentroid(samples)
         keyframes.append(Keyframe(pose: pose, center: c, sig: signature(samples, center: c)))
@@ -547,6 +547,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         queue.async {
             self.currentPhase = .finished
+            self.keyframes = []        // dừng quét là xóa ảnh mẫu
             let snap = self.mesher.makeSnapshot()
             let gen = self.scanGeneration
             DispatchQueue.main.async {
