@@ -322,6 +322,49 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     // Mốc ICP 3 mm bất biến (tối đa 90,000 điểm)
     private let maxICPPoints = 90000
     private var icpCloud: [Sample] = []
+
+    // Ảnh mẫu độ sâu (keyframe) để nhận lại góc khi mất bám
+    private struct Keyframe { let pose: simd_float4x4; let center: SIMD3<Float>; let sig: [Float] }
+    private var keyframes: [Keyframe] = []
+
+    private func signature(_ samples: [Sample], center c: SIMD3<Float>) -> [Float] {
+        var sum = [Float](repeating: 0, count: 576), count = [Float](repeating: 0, count: 576)
+        for s in samples {
+            let d = s.p - c
+            let u = Int((d.x + 0.12) * 100), v = Int((d.y + 0.12) * 100)    // ô 1 cm
+            guard u >= 0, v >= 0, u < 24, v < 24 else { continue }
+            sum[v * 24 + u] += d.z
+            count[v * 24 + u] += 1
+        }
+        return (0..<576).map { count[$0] > 2 ? sum[$0] / count[$0] : 9 }
+    }
+
+    private func addKeyframe(_ samples: [Sample]) {
+        guard samples.count > 300, keyframes.count < 120,
+              !keyframes.contains(where: { rotationAngle($0.pose, pose) < 0.22 }) else { return }
+        let c = sampleCentroid(samples)
+        keyframes.append(Keyframe(pose: pose, center: c, sig: signature(samples, center: c)))
+    }
+
+    private func keyframePoses(_ samples: [Sample], cCam: SIMD3<Float>) -> [simd_float4x4] {
+        let now = signature(samples, center: cCam)
+        let ranked = keyframes.map { k -> (Keyframe, Float) in
+            var diff: Float = 0, both: Float = 0, either: Float = 0
+            for i in 0..<576 where now[i] < 9 || k.sig[i] < 9 {
+                either += 1
+                if now[i] < 9 && k.sig[i] < 9 { diff += abs(now[i] - k.sig[i]); both += 1 }
+            }
+            return (k, diff / max(1, both) + 0.03 * (1 - both / max(1, either)))
+        }.sorted { $0.1 < $1.1 }
+        return ranked.prefix(5).map { item in
+            let k = item.0
+            let w4 = k.pose * SIMD4(k.center, 1)
+            let rot = simd_float3x3(SIMD3(k.pose.columns.0.x, k.pose.columns.0.y, k.pose.columns.0.z),
+                                    SIMD3(k.pose.columns.1.x, k.pose.columns.1.y, k.pose.columns.1.z),
+                                    SIMD3(k.pose.columns.2.x, k.pose.columns.2.y, k.pose.columns.2.z))
+            return makePose(rot: rot, targetWorld: SIMD3(w4.x, w4.y, w4.z), cCam: cCam)
+        }
+    }
     private var icpKeys = Set<SIMD3<Int32>>()
     private var icpSum = SIMD3<Float>()
 
@@ -481,7 +524,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentPhase = .scanning
             self.resetTrackingState()
             self.mesher.reset()
-            self.markerTracker.reset()
+            self.markerTracker.reset(); self.keyframes = []
             self.lastMesh = MeshData()
             self.isMeshing = false
 
@@ -597,7 +640,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentPhase = .idle
             self.resetTrackingState()
             self.mesher.reset()
-            self.markerTracker.reset()
+            self.markerTracker.reset(); self.keyframes = []
             self.lastMesh = MeshData()
             self.isMeshing = false
             DispatchQueue.main.async {
@@ -720,6 +763,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     fuseICP(scanSamples)
                     markerTracker.integrate(live: liveMarkers, pose: pose)
                     mesher.integrate(samples: scanSamples, pose: pose)
+                    addKeyframe(scanSamples)
                     lastQuat = qNow
                     prevFramePose = pose
                     lastGoodPose = pose
@@ -821,6 +865,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 fuseICP(scanSamples)
                                 markerTracker.integrate(live: liveMarkers, pose: pose)
                                 mesher.integrate(samples: scanSamples, pose: pose)
+                                addKeyframe(scanSamples)
                                 skipStreak = 0
                             } else {
                                 if steady && rms < 0.0025 {
@@ -1000,6 +1045,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let markerPoses = markerTracker.estimatePoses(from: liveMarkers)
         shortlist.append(contentsOf: markerPoses)
+        shortlist.append(contentsOf: keyframePoses(samples, cCam: cCam))
 
         var candidates: [simd_float4x4] = []
         candidates.reserveCapacity(11)
@@ -1064,7 +1110,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         var bestMatch: (simd_float4x4, Float)?
         for cand in shortlist {
             if let rms = align(samples, initPose: cand, prevPose: cand, checkMotionGate: false,
-                               fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
+                               fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h), lastAlignRatio >= 0.4 {
                 if bestMatch == nil || rms < bestMatch!.1 {
                     bestMatch = (pose, rms)
                 }
