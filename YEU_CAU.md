@@ -1,10 +1,10 @@
 # Yêu Cầu & Lộ Trình Scan3D (TrueDepth iOS)
 
-## Trạng thái hiện tại: Khóa mesh 3 giây + Live liền khối mịn + IR Point-to-Plane O(1)
+## Trạng thái hiện tại: Điểm ngọt TrueDepth (`stride 3` + Khóa `1.5s` + Live liền khối mịn)
 
 | Thành phần | Kiến trúc đang dùng |
 |---|---|
-| **Khóa voxel cố định sau 3 giây (`firstSeenTick`)** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Voxel `1.5 mm` được gán mốc thời gian ngay khi đạt ngưỡng bề mặt (`newW >= 12`, `abs(newSdf) < 0.85`). Sau đúng **3.0 giây** (`lockDurationTicks = 30`) và đủ độ tin cậy (`oldW >= 36.0`), voxel bị khóa cứng (`lockedSentinel = 65535`), giữ chắc hình khối đã quét mà không bị trôi hay ghi đè. |
-| **Live mesh liền khối (không chia mảng)** ([App.swift](file:///T:/Scan%203d/App/App.swift), [Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Dựng toàn khối thống nhất từ `makeSnapshot()` (`minWeight = 12`, `smoothPasses = 1` Taubin `0.40 / -0.42`) với chu kỳ `0.18s` (tự giãn lên `0.32s / 0.55s` khi máy nóng) lên trực tiếp `modelNode`, cho bề mặt xanh lá mịn liền mạch như sáp, không còn đường ghép chunk. |
-| **Tracking IR thuần Point-to-Plane O(1)** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | Dùng thuần chiều sâu IR TrueDepth với ngưỡng gần `14 cm`, lọc nhảy độ sâu `< 5 mm` và góc nghiêng. Đám mây tham chiếu `3 mm` (`40,000` điểm) chia `216 + 1` khối `icpBuckets` có frustum & back-face culling; giảm ghi `model` xuống mỗi `3` frame tốt (`stride 2`) giúp không lag quá 100k điểm. |
+| **Lấy mẫu điểm ngọt TrueDepth (`stride 3`)** ([App.swift](file:///T:/Scan%203d/App/App.swift)) | Giảm mật độ lấy mẫu xuống cách `3` pixel (~`1.5 mm` ở cự ly `20–30 cm`, khớp 1:1 với lưới TSDF) giúp giảm >2× tải CPU/nhiệt. Lọc nhảy độ sâu `< 4.5 mm`, góc nghiêng `cosθ > 0.38` (~67.7°) và ngưỡng gần `14 cm` để cắt rìa nhiễu IR. |
+| **Khóa voxel cố định sau 1.5 giây (`firstSeenTick`)** ([Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Bước dọc tia `step = 1.5 mm`, giữ dải gọt nhiễu `-6 mm` đến `+3 mm`. Voxel được tích lũy tối đa `weight = 180` trong cửa sổ **1.5 giây** (`lockDurationTicks = 15`), sau đó đạt `oldW >= 45.0` sẽ bị khóa cứng (`65535`) — đủ khử nhiễu hạt nhưng khóa kịp trước khi trôi tay/bo cạnh. |
+| **Live mesh liền khối mịn + Tracking O(1)** ([App.swift](file:///T:/Scan%203d/App/App.swift), [Mesher.swift](file:///T:/Scan%203d/App/Mesher.swift)) | Dựng toàn khối thống nhất từ `makeSnapshot()` (`minWeight = 12`, Taubin `0.40 / -0.42`) mỗi `0.16s` (tự giãn `0.30s / 0.50s` khi máy nóng); ICP lấy mẫu `by: 2` trên `icpBuckets` `216 + 1` khối giữ nguyên mật độ bám, `fuse` ghi `model` mỗi `4` frame tốt. |
 | **Tự động xuất `Scan3D.ipa` vào `Downloads`** ([build.yml](file:///T:/Scan%203d/.github/workflows/build.yml)) | Workflow giữ artifact `Scan3D-ipa` và cập nhật release `latest` chứa `Scan3D.ipa` để tải thẳng về `C:\Users\thanh\Downloads\Scan3D.ipa`. |

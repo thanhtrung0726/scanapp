@@ -35,7 +35,7 @@ final class TSDFMesher {
     private var scanStartTime: CFTimeInterval = 0
     private var hasStartTime = false
     private(set) var hasPendingMeshUpdate = false
-    private let lockDurationTicks: UInt16 = 30 // 3.0 giây ở 0.1s/tick
+    private let lockDurationTicks: UInt16 = 15 // 1.5 giây ở 0.1s/tick
     private let lockedSentinel: UInt16 = 65535
     private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
@@ -120,7 +120,7 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0012
+        let step: Float = 0.0015
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -148,7 +148,7 @@ final class TSDFMesher {
                         continue
                     }
                     let oldW = Float(weight[idx])
-                    if seen > 0 && oldW >= 36.0 && curTick >= seen && (curTick - seen) >= lockDurationTicks {
+                    if seen > 0 && oldW >= 45.0 && curTick >= seen && (curTick - seen) >= lockDurationTicks {
                         firstSeenTick[idx] = lockedSentinel
                         d += step
                         continue
@@ -156,7 +156,7 @@ final class TSDFMesher {
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let totalW = oldW + wAdd
                     let newSdf = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                    let newW = min(240.0, totalW)
+                    let newW = min(180.0, totalW)
                     sdf[idx] = newSdf
                     weight[idx] = UInt8(newW)
                     hasPendingMeshUpdate = true

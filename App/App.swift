@@ -607,24 +607,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         var samples: [Sample] = []
-        samples.reserveCapacity(20000)
-        for y in stride(from: 2, to: h - 2, by: 2) {
-            for x in stride(from: 2, to: w - 2, by: 2) {
+        samples.reserveCapacity(10000)
+        for y in stride(from: 3, to: h - 3, by: 3) {
+            for x in stride(from: 3, to: w - 3, by: 3) {
                 let z = depthAt(x, y)
                 guard z > lo, z < hi else { continue }
                 let p = point(x, y, z)
                 guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                guard abs(a - z) < 0.0045, abs(b - z) < 0.0045, abs(c - z) < 0.0045, abs(d - z) < 0.0045 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
-                if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+                if -simd_dot(n, simd_normalize(p)) > 0.38 { samples.append(Sample(p: p, n: n)) }
             }
         }
 
         let thermal = ProcessInfo.processInfo.thermalState
-        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.55 : ((thermal == .serious) ? 0.32 : 0.18)
+        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.50 : ((thermal == .serious) ? 0.30 : 0.16)
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
         let now = CACurrentMediaTime()
 
@@ -657,7 +657,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     lastQuat = qNow
                     lostFrames = 0
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
-                    if res.rms < 0.0025 { fuse(samples, updateModel: frame % 3 == 0) }
+                    if res.rms < 0.0025 { fuse(samples, updateModel: frame % 4 == 0) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
                         mesher.integrate(samples: samples, pose: pose, now: now)
@@ -865,7 +865,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let totalIters = wideCapture ? 10 : 8
         let minPairs = 100
         let maxRms: Float = wideCapture ? 0.0028 : 0.003
-        let checkedCount = max(1, (samples.count + 3) / 4)
+        let checkedCount = max(1, (samples.count + 1) / 2)
 
         var A = [Double](repeating: 0, count: 42)
         var J = [Double](repeating: 0, count: 6)
@@ -885,7 +885,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             var center = SIMD3<Float>()
             pairs.removeAll(keepingCapacity: true)
-            for j in stride(from: 0, to: samples.count, by: 4) {
+            for j in stride(from: 0, to: samples.count, by: 2) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
                 let qc = toCam * SIMD4(q, 1)
@@ -963,8 +963,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let overflowIdx = TSDFMesher.totalChunks
 
         if updateModel {
-            for j in stride(from: 0, to: samples.count, by: 2) {
-                let s = samples[j]
+            for s in samples {
                 let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
                 let p = SIMD3(p4.x, p4.y, p4.z)
                 let n = SIMD3(n4.x, n4.y, n4.z)
