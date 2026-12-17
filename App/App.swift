@@ -491,11 +491,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 30, smoothPasses: 2, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 24, smoothPasses: 2, filterDust: true)
                 } ?? MeshData()
                 // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ lượt IR
                 if finalMesh.indices.isEmpty, let snap {
-                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 12, smoothPasses: 2, filterDust: true)
+                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 10, smoothPasses: 2, filterDust: true)
                 }
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -646,25 +646,26 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 }
             } else {
                 let isTooFarNow = scanSamples.count < 260
+                let alignSamples = isTooFarNow ? trackSamples : scanSamples
 
-                if trackSamples.count > 300 {
+                if alignSamples.count > 250 {
                     let pred = predictedPose(qNow: qNow)
                     let rotDiff = simd_length(SIMD3(
                         pred.columns.0.x - pose.columns.0.x,
                         pred.columns.0.y - pose.columns.0.y,
                         pred.columns.0.z - pose.columns.0.z
                     ))
-                    let recovering = (lostFrames > 0)
-                    let rms = align(trackSamples, initPose: pred, prevPose: pose, recovering: recovering,
+                    let recovering = (lostFrames >= 3)
+                    let rms = align(alignSamples, initPose: pred, prevPose: pose, recovering: recovering,
                                     fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
-                        ?? (rotDiff > 0.02 ? align(trackSamples, initPose: pose, prevPose: pose, recovering: recovering,
+                        ?? (rotDiff > 0.02 ? align(alignSamples, initPose: pose, prevPose: pose, recovering: recovering,
                                                     fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
 
                     if let rms {
                         lastQuat = qNow
                         lostFrames = 0
                         if isTooFarNow {
-                            // Quá xa > 40 cm: giữ bám tuyệt đối bằng trackSamples, cảnh báo cam, KHÔNG tích hợp vào mesh
+                            // Quá xa > 40 cm: giữ bám bằng trackSamples, cảnh báo cam, KHÔNG tích hợp vào mesh
                             frameAlert = .tooFar(Int(hiLimitMm))
                             message = "Quá xa (> \(Int(hiLimitMm)) mm) · \(lastMesh.indices.count / 3) mặt (\(lastMesh.vertices.count) điểm)"
                         } else {
@@ -708,12 +709,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
         }
 
-        // Dựng lưới sáp live cùng ngưỡng minWeight = 30 với lưới cuối để khi bấm Dừng không bị hụt mặt
+        // Dựng lưới sáp live cùng ngưỡng minWeight = 24 với lưới cuối để khi bấm Dừng không bị hụt mặt
         if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 30, smoothPasses: 1, filterDust: false)
+                let mesh = TSDFMesher.extractMesh(from: snap, minWeight: 24, smoothPasses: 1, filterDust: false)
                 let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
@@ -874,9 +875,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             SIMD3(prevPose.columns.3.x, prevPose.columns.3.y, prevPose.columns.3.z),
             SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         )
-        let maxAngle: Float = recovering ? 0.55 : 0.18
-        let maxTrans: Float = recovering ? 0.10 : 0.030
+        let maxAngle: Float = recovering ? 0.30 : 0.16
+        let maxTrans: Float = recovering ? 0.045 : 0.025
         guard dAngle <= maxAngle && dTrans <= maxTrans else { return nil }
+        guard t.columns.0.x.isFinite && t.columns.1.y.isFinite && t.columns.2.z.isFinite &&
+              t.columns.3.x.isFinite && t.columns.3.y.isFinite && t.columns.3.z.isFinite else { return nil }
 
         pose = t
         return rms
@@ -931,7 +934,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            lastMesh = mesher.extractMesh(minWeight: 30, smoothPasses: 2, filterDust: true)
+            lastMesh = mesher.extractMesh(minWeight: 24, smoothPasses: 2, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
             if !silent {

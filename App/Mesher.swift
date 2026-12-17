@@ -115,9 +115,9 @@ final class TSDFMesher {
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
                     let oldW = Float(weight[idx])
-                    let newW = min(240.0, oldW + wAdd)
-                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
-                    weight[idx] = UInt8(newW)
+                    let totalW = oldW + wAdd
+                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
+                    weight[idx] = UInt8(min(240.0, totalW))
 
                     if gx < minB.x { minB.x = gx }
                     if gy < minB.y { minB.y = gy }
@@ -169,12 +169,12 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 30, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 24, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 30,
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 24,
                             smoothPasses: Int = 1, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
@@ -206,7 +206,7 @@ final class TSDFMesher {
                     var hits: Float = 0
                     for (a, b) in cubeEdges {
                         let sa = cornerSdf[a], sb = cornerSdf[b]
-                        if (sa < 0) != (sb < 0) && abs(sa - sb) <= 1.35 {
+                        if (sa < 0) != (sb < 0) {
                             let t = sa / (sa - sb)
                             let oa = cornerOffsets[a], ob = cornerOffsets[b]
                             let pa = SIMD3<Float>(Float(oa.x), Float(oa.y), Float(oa.z))
@@ -257,7 +257,7 @@ final class TSDFMesher {
                     let s0 = snap.sdf[idx]
 
                     let sx1 = snap.sdf[idx + 1]
-                    if (s0 < 0) != (sx1 < 0) && abs(s0 - sx1) <= 1.35 {
+                    if (s0 < 0) != (sx1 < 0) {
                         emitQuad(
                             cellMap[((z - 1) * sy + (y - 1)) * sx + x],
                             cellMap[((z - 1) * sy + y) * sx + x],
@@ -268,7 +268,7 @@ final class TSDFMesher {
                     }
 
                     let sy1 = snap.sdf[idx + sx]
-                    if (s0 < 0) != (sy1 < 0) && abs(s0 - sy1) <= 1.35 {
+                    if (s0 < 0) != (sy1 < 0) {
                         emitQuad(
                             cellMap[((z - 1) * sy + y) * sx + (x - 1)],
                             cellMap[(z * sy + y) * sx + (x - 1)],
@@ -279,7 +279,7 @@ final class TSDFMesher {
                     }
 
                     let sz1 = snap.sdf[idx + strideZ]
-                    if (s0 < 0) != (sz1 < 0) && abs(s0 - sz1) <= 1.35 {
+                    if (s0 < 0) != (sz1 < 0) {
                         emitQuad(
                             cellMap[(z * sy + (y - 1)) * sx + (x - 1)],
                             cellMap[(z * sy + (y - 1)) * sx + x],
