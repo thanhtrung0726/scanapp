@@ -189,8 +189,8 @@ final class TSDFMesher {
                                     let sBase = (szBase + y0 + dy * st) * n + x0
                                     for dx in 0..<sx {
                                         let sIdx = sBase + dx * st
-                                        subSdf[dBase + dx] = sS[sIdx]
-                                        subWeight[dBase + dx] = sW[sIdx]
+                                        dS[dBase + dx] = sS[sIdx]
+                                        dW[dBase + dx] = sW[sIdx]
                                     }
                                 }
                             }
