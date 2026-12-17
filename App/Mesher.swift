@@ -33,6 +33,7 @@ final class TSDFMesher {
 
     private var sdf: [Float]
     private var weight: [UInt8]
+    private var stable: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
     private var minB = SIMD3<Int>(repeating: 192)
@@ -71,6 +72,7 @@ final class TSDFMesher {
         let total = n * n * n
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
+        stable = [UInt8](repeating: 0, count: total)
     }
 
     func reset() {
@@ -85,6 +87,7 @@ final class TSDFMesher {
                     for x in x0...x1 {
                         sdf[base + x] = 1.0
                         weight[base + x] = 0
+                        stable[base + x] = 0
                     }
                 }
             }
@@ -138,6 +141,11 @@ final class TSDFMesher {
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
                     let idx = (gz * n + gy) * n + gx
+                    let stCount = stable[idx]
+                    if stCount >= 250 {
+                        d += step
+                        continue
+                    }
                     let oldW = Float(weight[idx])
                     let oldSdf = sdf[idx]
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
@@ -146,6 +154,16 @@ final class TSDFMesher {
                     let newW = min(180.0, totalW)
                     sdf[idx] = newSdf
                     weight[idx] = UInt8(newW)
+
+                    if oldW >= 40.0 {
+                        let diff = abs(tsdf - oldSdf)
+                        if cosTheta > 0.60 && diff < 0.08 {
+                            let nextSt = Int(stCount) + 1
+                            stable[idx] = nextSt >= 18 ? 250 : UInt8(nextSt)
+                        } else if diff > 0.16 {
+                            stable[idx] = stCount > 3 ? (stCount - 3) : 0
+                        }
+                    }
 
                     if gx < minB.x { minB.x = gx }
                     if gy < minB.y { minB.y = gy }

@@ -286,9 +286,20 @@ enum Format: String, CaseIterable {
 }
 
 struct Voxel { var p = SIMD3<Float>(), n = SIMD3<Float>(); var c: Float = 0 }
-struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
+struct Sample {
+    var p: SIMD3<Float>
+    var n: SIMD3<Float>
+    var gray: Float = 0
+    var gx: Float = 0
+    var gy: Float = 0
+}
+struct ICPPoint {
+    var p: SIMD3<Float>
+    var n: SIMD3<Float>
+    var gray: Float
+}
 
-final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
+final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
     @Published var depth: Float = 450
     @Published var phase: ScanPhase = .idle
     @Published var objectMode: ScanObjectMode = .staticModel
@@ -308,6 +319,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let modelNode = SCNNode()
     private let markerNode = SCNNode()
     private let depthOutput = AVCaptureDepthDataOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private var outputSynchronizer: AVCaptureDataOutputSynchronizer?
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
     private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
     private let relocQueue = DispatchQueue(label: "reloc", qos: .utility)
@@ -327,10 +340,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
     private let maxModelPoints = 220000
-    private let maxICPPoints = 20000
-    private var icpCloud: [Sample] = []
+    private let maxICPPoints = 40000
+    private var icpBuckets = [[ICPPoint]](repeating: [], count: TSDFMesher.totalChunks + 1)
+    private var icpCount = 0
+    private var icpSum = SIMD3<Float>()
+    private var icpOrigin = SIMD3<Float>()
+    private var icpOriginReady = false
     private var icpKeys = Set<SIMD3<Int32>>()
-    private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
     private var lastQuat: simd_quatf?
     private var isRelocBusy = false
@@ -424,12 +440,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         depthOutput.isFilteringEnabled = false
         depthOutput.alwaysDiscardsLateDepthData = true
-        depthOutput.setDelegate(self, callbackQueue: queue)
         if session.canAddOutput(depthOutput) { session.addOutput(depthOutput) }
 
         if let dc = depthOutput.connection(with: .depthData) ?? depthOutput.connections.first {
             if dc.isVideoOrientationSupported { dc.videoOrientation = .portrait }
             if dc.isVideoMirroringSupported { dc.isVideoMirrored = false }
+        }
+
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+
+        if let vc = videoOutput.connection(with: .video) ?? videoOutput.connections.first {
+            if vc.isVideoOrientationSupported { vc.videoOrientation = .portrait }
+            if vc.isVideoMirroringSupported { vc.isVideoMirrored = false }
         }
 
         let best = dev.activeFormat.supportedDepthDataFormats
@@ -440,8 +466,25 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             dev.activeDepthDataFormat = best
             dev.unlockForConfiguration()
         }
+
+        let sync = AVCaptureDataOutputSynchronizer(dataOutputs: [depthOutput, videoOutput])
+        sync.setDelegate(self, queue: queue)
+        outputSynchronizer = sync
+
         session.commitConfiguration()
         session.startRunning()
+    }
+
+    private func resetTrackingBuffers() {
+        model = [:]
+        model.reserveCapacity(262144)
+        for i in 0..<icpBuckets.count { icpBuckets[i].removeAll(keepingCapacity: true) }
+        icpCount = 0
+        icpSum = SIMD3<Float>()
+        icpOrigin = SIMD3<Float>()
+        icpOriginReady = false
+        icpKeys = []
+        icpKeys.reserveCapacity(65536)
     }
 
     func volumePressed() {
@@ -463,13 +506,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.scanGeneration += 1
             self.currentDepthLimit = chosenDepth
             self.currentPhase = .scanning
-            self.model = [:]
-            self.model.reserveCapacity(262144)
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
-            self.icpKeys = []
-            self.icpKeys.reserveCapacity(65536)
-            self.modelSum = SIMD3<Float>()
+            self.resetTrackingBuffers()
             self.mesher.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
@@ -551,13 +588,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
-            self.model = [:]
-            self.model.reserveCapacity(262144)
-            self.icpCloud = []
-            self.icpCloud.reserveCapacity(self.maxICPPoints)
-            self.icpKeys = []
-            self.icpKeys.reserveCapacity(65536)
-            self.modelSum = SIMD3<Float>()
+            self.resetTrackingBuffers()
             self.mesher.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
@@ -591,8 +622,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
     }
 
-    func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
-                         timestamp: CMTime, connection: AVCaptureConnection) {
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                              didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
+        guard let syncedDepth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
+              !syncedDepth.depthDataWasDropped else { return }
+
+        var videoBuffer: CVPixelBuffer? = nil
+        if let syncedVideo = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+           !syncedVideo.sampleBufferWasDropped {
+            videoBuffer = CMSampleBufferGetImageBuffer(syncedVideo.sampleBuffer)
+        }
+
+        processFrame(depthData: syncedDepth.depthData, videoBuffer: videoBuffer)
+    }
+
+    private func processFrame(depthData: AVDepthData, videoBuffer: CVPixelBuffer?) {
         if currentPhase == .finished { return }
         frame += 1
         let data = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
@@ -603,6 +647,31 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         guard let base = CVPixelBufferGetBaseAddress(map) else { return }
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let row = CVPixelBufferGetBytesPerRow(map)
+
+        var lockedVideo: CVPixelBuffer? = nil
+        var yBase: UnsafePointer<UInt8>? = nil
+        var vw = 0, vh = 0, yRow = 0
+        if let vb = videoBuffer, CVPixelBufferGetPlaneCount(vb) > 0 {
+            CVPixelBufferLockBaseAddress(vb, .readOnly)
+            if let rawY = CVPixelBufferGetBaseAddressOfPlane(vb, 0) {
+                lockedVideo = vb
+                yBase = rawY.assumingMemoryBound(to: UInt8.self)
+                vw = CVPixelBufferGetWidthOfPlane(vb, 0)
+                vh = CVPixelBufferGetHeightOfPlane(vb, 0)
+                yRow = CVPixelBufferGetBytesPerRowOfPlane(vb, 0)
+            } else {
+                CVPixelBufferUnlockBaseAddress(vb, .readOnly)
+            }
+        }
+        defer {
+            if let vb = lockedVideo {
+                CVPixelBufferUnlockBaseAddress(vb, .readOnly)
+            }
+        }
+        let hasGray = (yBase != nil && vw > 4 && vh > 4)
+        let sxStep = hasGray ? max(1, vw / w) : 1
+        let syStep = hasGray ? max(1, vh / h) : 1
+
         let k = cal.intrinsicMatrix
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
@@ -630,23 +699,35 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
-                if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+                if -simd_dot(n, simd_normalize(p)) > 0.34 {
+                    if let yb = yBase, hasGray {
+                        let vx = min(vw - 1 - sxStep, max(sxStep, x * vw / w))
+                        let vy = min(vh - 1 - syStep, max(syStep, y * vh / h))
+                        let rOff = vy * yRow
+                        let gray = Float(yb[rOff + vx]) / 255.0
+                        let gx = (Float(yb[rOff + vx + sxStep]) - Float(yb[rOff + vx - sxStep])) * (0.5 / 255.0)
+                        let gy = (Float(yb[(vy + syStep) * yRow + vx]) - Float(yb[(vy - syStep) * yRow + vx])) * (0.5 / 255.0)
+                        samples.append(Sample(p: p, n: n, gray: gray, gx: gx, gy: gy))
+                    } else {
+                        samples.append(Sample(p: p, n: n))
+                    }
+                }
             }
         }
 
         let thermal = ProcessInfo.processInfo.thermalState
-        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.45 : ((thermal == .serious) ? 0.22 : 0.10)
+        let liveInterval: CFTimeInterval = (thermal == .critical) ? 0.50 : ((thermal == .serious) ? 0.28 : 0.14)
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
 
         var message = currentPhase == .scanning
             ? "Đưa vật vào khung (12–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
-            : (model.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
+            : (icpCount == 0 ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
         if currentPhase == .scanning && samples.count > 200 {
             let qNow = currentQuat()
-            if model.isEmpty {
+            if icpCount == 0 {
                 goodFrameCount = 1
-                fuse(samples)
+                fuse(samples, updateModel: true)
                 mesher.integrate(samples: samples, pose: pose)
                 lastQuat = qNow
                 if !isRelocBusy {
@@ -660,14 +741,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     pred.columns.0.y - pose.columns.0.y,
                     pred.columns.0.z - pose.columns.0.z
                 ))
-                let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
-                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
+                let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, hasGray: hasGray)
+                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, hasGray: hasGray) : nil)
                 if let res {
                     pose = res.pose
                     lastQuat = qNow
                     lostFrames = 0
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
-                    if res.rms < 0.0025 { fuse(samples) }
+                    if res.rms < 0.0025 { fuse(samples, updateModel: frame % 3 == 0) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
                         mesher.integrate(samples: samples, pose: pose)
@@ -683,7 +764,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         let cands = pendingRelocCandidates
                         pendingRelocCandidates.removeAll(keepingCapacity: true)
                         for cand in cands {
-                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, wideCapture: true),
+                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, hasGray: hasGray, wideCapture: true),
                                fit.rms < 0.0020, fit.inlierRatio >= 0.45 {
                                 pose = fit.pose
                                 lastQuat = qNow
@@ -720,7 +801,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let now = CACurrentMediaTime()
         if currentPhase == .scanning && !isMeshing && mesher.hasDirtyChunks && (now - lastMeshFinishTime >= liveInterval) {
-            let dirtyBatch = mesher.popDirtyChunkSnapshots(maxCount: 10)
+            let dirtyBatch = mesher.popDirtyChunkSnapshots(maxCount: 6)
             if !dirtyBatch.isEmpty {
                 isMeshing = true
                 let gen = scanGeneration
@@ -783,7 +864,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     private func predictedPose(qNow: simd_quatf?) -> simd_float4x4 {
-        guard let q0 = lastQuat, let q1 = qNow, !model.isEmpty else { return pose }
+        guard let q0 = lastQuat, let q1 = qNow, icpCount > 0 else { return pose }
         let rDevDelta = simd_float3x3(q0.inverse * q1)
         let rCamDelta = camFromDev * rDevDelta * camFromDev
         let rOld = simd_float3x3(
@@ -792,7 +873,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
         )
         let rNew = rOld * rCamDelta
-        let cWorld = modelSum / Float(model.count)
+        let cWorld = icpSum / Float(icpCount)
         let cCam4 = pose.inverse * SIMD4(cWorld, 1)
         let tNew = cWorld - rNew * SIMD3(cCam4.x, cCam4.y, cCam4.z)
         return simd_float4x4(
@@ -844,24 +925,52 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
     }
 
-    // ICP point-to-plane coarse-to-fine trên tập điểm tham chiếu 3mm
+    // Hybrid ICP (Hình học Point-to-Plane + Quang độ tiếp tuyến Y-plane) trên các khối 3mm O(1)
     private func align(_ samples: [Sample], initPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
-                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float)? {
+                       hasGray: Bool, wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float)? {
         let gw = w / 4, gh = h / 4
-        var ref = [Sample?](repeating: nil, count: gw * gh)
+        var ref = [ICPPoint?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
+
+        let chunkSpan = Float(TSDFMesher.chunkSize) * mesher.voxelSize // 0.048 m
+        let halfSpan = chunkSpan * 0.5
+        let cpa = TSDFMesher.chunksPerAxis
 
         func projectRef(using camPose: simd_float4x4) {
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
-            for m in icpCloud {
-                let q = toCam * SIMD4(m.p, 1)
-                guard q.z > 0.04 else { continue }
-                let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
-                guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
-                let i = v * gw + u
-                if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
+            let camPos = SIMD3<Float>(camPose.columns.3.x, camPose.columns.3.y, camPose.columns.3.z)
+
+            func projectBucket(_ list: [ICPPoint]) {
+                for m in list {
+                    if simd_dot(camPos - m.p, m.n) <= 0 { continue }
+                    let q = toCam * SIMD4(m.p, 1)
+                    guard q.z > 0.04 else { continue }
+                    let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
+                    guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
+                    let i = v * gw + u
+                    if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
+                }
+            }
+
+            for b in 0..<TSDFMesher.totalChunks {
+                let list = icpBuckets[b]
+                if list.isEmpty { continue }
+                let bcx = b % cpa
+                let bcy = (b / cpa) % cpa
+                let bcz = b / (cpa * cpa)
+                let cc = icpOrigin + SIMD3<Float>(Float(bcx) + 0.5, Float(bcy) + 0.5, Float(bcz) + 0.5) * chunkSpan
+                let qc = toCam * SIMD4(cc, 1)
+                if qc.z < -halfSpan * 1.8 { continue }
+                if qc.z > 0.05 {
+                    if abs(qc.x) * fx > (cx + 28) * qc.z + chunkSpan * fx { continue }
+                    if abs(qc.y) * fy > (cy + 28) * qc.z + chunkSpan * fy { continue }
+                }
+                projectBucket(list)
+            }
+            if !icpBuckets[TSDFMesher.totalChunks].isEmpty {
+                projectBucket(icpBuckets[TSDFMesher.totalChunks])
             }
         }
 
@@ -872,6 +981,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let minPairs = wideCapture ? 100 : 80
         let maxRms: Float = wideCapture ? 0.0028 : 0.003
         let checkedCount = max(1, (samples.count + 3) / 4)
+        let wPhoto: Double = 0.00018
+
+        var A = [Double](repeating: 0, count: 42)
+        var J = [Double](repeating: 0, count: 6)
+        var Jp = [Double](repeating: 0, count: 6)
+        var pairs: [(q: SIMD3<Float>, qc: SIMD3<Float>, m: ICPPoint, sampleIdx: Int)] = []
+        pairs.reserveCapacity(checkedCount + 1)
 
         for iter in 0..<totalIters {
             if wideCapture {
@@ -884,28 +1000,33 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 ? (iter < 4 ? 0.045 : 0.014)
                 : (iter < 3 ? 0.035 : 0.012)
 
-            var center = SIMD3<Float>(), pairs: [(SIMD3<Float>, Sample)] = []
-            pairs.reserveCapacity(checkedCount + 1)
+            var center = SIMD3<Float>()
+            pairs.removeAll(keepingCapacity: true)
             for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
-                let qc = toCam * SIMD4(q, 1)
+                let qc4 = toCam * SIMD4(q, 1)
+                let qc = SIMD3(qc4.x, qc4.y, qc4.z)
                 guard qc.z > 0.04 else { continue }
                 let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
                 guard let m = ref[v * gw + u],
                       simd_distance(q, m.p) < maxDist,
                       simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.65 else { continue }
-                pairs.append((q, m))
+                pairs.append((q, qc, m, j))
                 center += q
             }
             count = pairs.count
             guard count > minPairs else { return nil }
             center /= Float(count)
-            var A = [Double](repeating: 0, count: 42)
-            var J = [Double](repeating: 0, count: 6)
+
+            for idx in 0..<42 { A[idx] = 0 }
             var err: Double = 0
-            for (q, m) in pairs {
+            let usePhoto = hasGray && iter >= 2
+
+            for pair in pairs {
+                let q = pair.q
+                let m = pair.m
                 let c = simd_cross(q - center, m.n)
                 J[0] = Double(c.x); J[1] = Double(c.y); J[2] = Double(c.z)
                 J[3] = Double(m.n.x); J[4] = Double(m.n.y); J[5] = Double(m.n.z)
@@ -916,6 +1037,39 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     let rowA = a * 7
                     for b in a..<6 { A[rowA + b] += Ja * J[b] }
                     A[rowA + 6] -= Ja * r
+                }
+
+                if usePhoto && m.gray > 0 {
+                    let s = samples[pair.sampleIdx]
+                    if abs(s.gx) + abs(s.gy) > 0.015 {
+                        let rPhoto = s.gray - m.gray
+                        if abs(rPhoto) < 0.22 {
+                            let invZ = 1.0 / pair.qc.z
+                            let gradCam = SIMD3<Float>(
+                                s.gx * fx * invZ,
+                                s.gy * fy * invZ,
+                                -(s.gx * fx * pair.qc.x + s.gy * fy * pair.qc.y) * (invZ * invZ)
+                            )
+                            let g4 = t * SIMD4(gradCam, 0)
+                            let gw = SIMD3<Float>(g4.x, g4.y, g4.z)
+                            var gTan = gw - simd_dot(gw, m.n) * m.n
+                            let gLen = simd_length(gTan)
+                            if gLen > 1e-4 {
+                                if gLen > 25.0 { gTan *= (25.0 / gLen) }
+                                let negG = -gTan
+                                let cP = simd_cross(q - center, negG)
+                                Jp[0] = Double(cP.x); Jp[1] = Double(cP.y); Jp[2] = Double(cP.z)
+                                Jp[3] = Double(negG.x); Jp[4] = Double(negG.y); Jp[5] = Double(negG.z)
+                                let rp = Double(rPhoto)
+                                for a in 0..<6 {
+                                    let Jpa = Jp[a] * wPhoto
+                                    let rowA = a * 7
+                                    for b in a..<6 { A[rowA + b] += Jpa * Jp[b] }
+                                    A[rowA + 6] -= Jpa * rp
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for a in 0..<6 {
@@ -947,26 +1101,58 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return (rms, t, inlierRatio)
     }
 
-    private func fuse(_ samples: [Sample]) {
-        for s in samples {
-            let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
-            let p = SIMD3(p4.x, p4.y, p4.z)
-            let n = SIMD3(n4.x, n4.y, n4.z)
-            let key = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
-            if var v = model[key] {
-                if v.c < 50 {
-                    v.p += p; v.n += n; v.c += 1
-                    model[key] = v
-                }
-            } else if model.count < maxModelPoints {
-                modelSum += p
-                model[key] = Voxel(p: p, n: n, c: 1)
+    private func fuse(_ samples: [Sample], updateModel: Bool) {
+        if !icpOriginReady && !samples.isEmpty {
+            var sum = SIMD3<Float>()
+            for s in samples {
+                let p4 = pose * SIMD4(s.p, 1)
+                sum += SIMD3(p4.x, p4.y, p4.z)
             }
+            let center = sum / Float(samples.count)
+            icpOrigin = center - SIMD3<Float>(repeating: Float(mesher.n) * mesher.voxelSize * 0.5)
+            icpOriginReady = true
+        }
 
-            if icpCloud.count < maxICPPoints {
+        let chunkSpan = Float(TSDFMesher.chunkSize) * mesher.voxelSize
+        let cpa = TSDFMesher.chunksPerAxis
+        let overflowIdx = TSDFMesher.totalChunks
+
+        if updateModel {
+            for j in stride(from: 0, to: samples.count, by: 2) {
+                let s = samples[j]
+                let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
+                let p = SIMD3(p4.x, p4.y, p4.z)
+                let n = SIMD3(n4.x, n4.y, n4.z)
+                let key = SIMD3<Int32>(Int32(floor(p.x * 1000)), Int32(floor(p.y * 1000)), Int32(floor(p.z * 1000)))
+                if var v = model[key] {
+                    if v.c < 50 {
+                        v.p += p; v.n += n; v.c += 1
+                        model[key] = v
+                    }
+                } else if model.count < maxModelPoints {
+                    model[key] = Voxel(p: p, n: n, c: 1)
+                }
+            }
+        }
+
+        if icpCount < maxICPPoints {
+            for s in samples {
+                if icpCount >= maxICPPoints { break }
+                let p4 = pose * SIMD4(s.p, 1)
+                let p = SIMD3(p4.x, p4.y, p4.z)
                 let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
                 if icpKeys.insert(ik).inserted {
-                    icpCloud.append(Sample(p: p, n: n))
+                    let n4 = pose * SIMD4(s.n, 0)
+                    let n = SIMD3(n4.x, n4.y, n4.z)
+                    let cx = Int(floor((p.x - icpOrigin.x) / chunkSpan))
+                    let cy = Int(floor((p.y - icpOrigin.y) / chunkSpan))
+                    let cz = Int(floor((p.z - icpOrigin.z) / chunkSpan))
+                    let bIdx = (cx >= 0 && cx < cpa && cy >= 0 && cy < cpa && cz >= 0 && cz < cpa)
+                        ? ((cz * cpa + cy) * cpa + cx)
+                        : overflowIdx
+                    icpBuckets[bIdx].append(ICPPoint(p: p, n: n, gray: s.gray))
+                    icpSum += p
+                    icpCount += 1
                 }
             }
         }
