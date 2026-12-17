@@ -823,10 +823,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 mesher.integrate(samples: scanSamples, pose: pose)
                                 skipStreak = 0
                             } else {
+                                if steady && rms < 0.0025 {
+                                    mesher.integrate(samples: scanSamples, pose: pose, onlyNew: true)
+                                }
                                 skipStreak += 1
                                 if !steady && skipStreak >= 6 { frameAlert = .tooFast }
                             }
-                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)% · \(markerTracker.markers.count) marker vàng · trùng \(Int(lastAlignRatio * 100))% · lệch \(String(format: "%.1f", rms * 1000)) mm\(good ? "" : " · KHÔNG GHI")"
+                            message = "Đang quét: \(lastMesh.indices.count / 3) mặt · khóa \(lockPercent)% · \(markerTracker.markers.count) marker vàng · trùng \(Int(lastAlignRatio * 100))% · lệch \(String(format: "%.1f", rms * 1000)) mm\(good ? "" : " · CHỈ LẤP CHỖ TRỐNG")"
                         }
                     } else {
                         lostFrames += 1

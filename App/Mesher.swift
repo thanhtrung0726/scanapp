@@ -92,7 +92,7 @@ final class TSDFMesher {
         maxB = SIMD3<Int>(repeating: 0)
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4) {
+    func integrate(samples: [Sample], pose: simd_float4x4, onlyNew: Bool = false) {
         guard !samples.isEmpty else { return }
 
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
@@ -151,6 +151,8 @@ final class TSDFMesher {
 
                 let st = state[idx]
                 let locked = st & TSDFMesher.lockBit != 0
+                // Khung chưa đủ tin cậy: chỉ lấp chỗ còn trống, không sửa bề mặt đã có
+                if onlyNew && (locked || (st & TSDFMesher.countMask) >= 4) { continue }
 
                 // Khoảng cách có dấu CHÍNH XÁC từ điểm lưới tới mặt phẳng tiếp tuyến (không còn nhiễu do vị trí lấy mẫu)
                 let lattice = SIMD3<Float>(Float(gx), Float(gy), Float(gz)) * voxelSize + origin
