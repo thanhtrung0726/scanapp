@@ -301,15 +301,10 @@ final class TSDFMesher {
         }
 
         var cornerSdf = [Float](repeating: 0, count: 8)
-        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
-        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
-        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
-        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
-
-        for z in qz0..<qz1 {
-            for y in qy0..<qy1 {
+        for z in 1..<(sz - 1) {
+            for y in 1..<(sy - 1) {
                 let rowBase = (z * sy + y) * sx
-                for x in qx0..<qx1 {
+                for x in 1..<(sx - 1) {
                     var valid = true
                     var negCount = 0
                     for c in 0..<8 {
