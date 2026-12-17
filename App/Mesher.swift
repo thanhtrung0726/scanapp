@@ -112,7 +112,7 @@ final class TSDFMesher {
             let dir = delta / len
 
             let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
-            let wAdd = max(Float(1.5), 10.0 * cosTheta * cosTheta)
+            let wAdd = max(Float(1.5), 8.0 * cosTheta * cosTheta)
 
             var d = -truncFront
             while d <= truncBack {
@@ -122,12 +122,22 @@ final class TSDFMesher {
                 let gz = Int(floor((pt.z - origin.z) * invVoxel))
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
-                    let oldW = Float(weight[idx])
+                    let rawW = weight[idx]
+                    if rawW == 255 {
+                        d += step
+                        continue
+                    }
+                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
+                    let oldW = Float(rawW)
                     let totalW = oldW + wAdd
-                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                    weight[idx] = UInt8(min(240.0, totalW))
+                    let newSdf = (sdf[idx] * oldW + tsdf * wAdd) / totalW
+                    sdf[idx] = newSdf
+                    if totalW >= 250.0 && abs(newSdf) < 0.70 {
+                        weight[idx] = 255
+                    } else {
+                        weight[idx] = UInt8(min(249.0, totalW))
+                    }
                     hasPendingMeshUpdate = true
 
                     if gx < minB.x { minB.x = gx }
