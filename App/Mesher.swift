@@ -18,10 +18,6 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    static let chunkSize = 32
-    static let chunksPerAxis = 6
-    static let totalChunks = chunksPerAxis * chunksPerAxis * chunksPerAxis // 216
-
     let n = 192
     let voxelSize: Float = 0.0015 // 1.5 mm -> 28.8 cm cube
     let truncFront: Float = 0.006 // 6 mm free-space carving in front
@@ -29,14 +25,9 @@ final class TSDFMesher {
 
     private var sdf: [Float]
     private var weight: [UInt8]
-    private var firstSeenTick: [UInt16]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var scanStartTime: CFTimeInterval = 0
-    private var hasStartTime = false
     private(set) var hasPendingMeshUpdate = false
-    private let lockDurationTicks: UInt16 = 15 // 1.5 giây ở 0.1s/tick
-    private let lockedSentinel: UInt16 = 65535
     private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
 
@@ -68,7 +59,6 @@ final class TSDFMesher {
         let total = n * n * n
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
-        firstSeenTick = [UInt16](repeating: 0, count: total)
     }
 
     func reset() {
@@ -83,28 +73,19 @@ final class TSDFMesher {
                     for x in x0...x1 {
                         sdf[base + x] = 1.0
                         weight[base + x] = 0
-                        firstSeenTick[base + x] = 0
                     }
                 }
             }
         }
         origin = SIMD3<Float>()
         initialized = false
-        hasStartTime = false
-        scanStartTime = 0
         hasPendingMeshUpdate = false
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4, now: CFTimeInterval) {
+    func integrate(samples: [Sample], pose: simd_float4x4) {
         guard !samples.isEmpty else { return }
-
-        if !hasStartTime {
-            scanStartTime = now
-            hasStartTime = true
-        }
-        let curTick = UInt16(min(65534, max(1, Int((now - scanStartTime) * 10.0) + 1)))
 
         if !initialized {
             var sum = SIMD3<Float>()
@@ -120,14 +101,14 @@ final class TSDFMesher {
         let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0015
+        let step: Float = 0.0012
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
             let pWorld = SIMD3(p4.x, p4.y, p4.z)
             let delta = pWorld - camPos
             let len = simd_length(delta)
-            guard len > 0.04 else { continue }
+            guard len > 0.05 else { continue }
             let dir = delta / len
 
             let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
@@ -141,28 +122,13 @@ final class TSDFMesher {
                 let gz = Int(floor((pt.z - origin.z) * invVoxel))
 
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
-                    let idx = (gz * n + gy) * n + gx
-                    let seen = firstSeenTick[idx]
-                    if seen == lockedSentinel {
-                        d += step
-                        continue
-                    }
-                    let oldW = Float(weight[idx])
-                    if seen > 0 && oldW >= 45.0 && curTick >= seen && (curTick - seen) >= lockDurationTicks {
-                        firstSeenTick[idx] = lockedSentinel
-                        d += step
-                        continue
-                    }
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
+                    let idx = (gz * n + gy) * n + gx
+                    let oldW = Float(weight[idx])
                     let totalW = oldW + wAdd
-                    let newSdf = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                    let newW = min(180.0, totalW)
-                    sdf[idx] = newSdf
-                    weight[idx] = UInt8(newW)
+                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
+                    weight[idx] = UInt8(min(240.0, totalW))
                     hasPendingMeshUpdate = true
-                    if seen == 0 && newW >= 12.0 && abs(newSdf) < 0.85 {
-                        firstSeenTick[idx] = curTick
-                    }
 
                     if gx < minB.x { minB.x = gx }
                     if gy < minB.y { minB.y = gy }
@@ -518,10 +484,24 @@ final class TSDFMesher {
                                   offset: SIMD3<Float> = SIMD3<Float>(),
                                   alpha: CGFloat = 1.0) -> SCNGeometry? {
         guard !mesh.indices.isEmpty else { return nil }
-        let verts = mesh.vertices.map { let p = flip($0) + offset; return SCNVector3(p.x, p.y, p.z) }
-        let norms = mesh.normals.map { let n = flip($0); return SCNVector3(n.x, n.y, n.z) }
-        let vSrc = SCNGeometrySource(vertices: verts)
-        let nSrc = SCNGeometrySource(normals: norms)
+        let vCount = mesh.vertices.count
+        var vBuf = [Float](repeating: 0, count: vCount * 3)
+        var nBuf = [Float](repeating: 0, count: vCount * 3)
+        for i in 0..<vCount {
+            let p = flip(mesh.vertices[i]) + offset
+            let n = flip(mesh.normals[i])
+            let base = i * 3
+            vBuf[base] = p.x; vBuf[base + 1] = p.y; vBuf[base + 2] = p.z
+            nBuf[base] = n.x; nBuf[base + 1] = n.y; nBuf[base + 2] = n.z
+        }
+        let vData = vBuf.withUnsafeBytes { Data($0) }
+        let nData = nBuf.withUnsafeBytes { Data($0) }
+        let vSrc = SCNGeometrySource(data: vData, semantic: .vertex, vectorCount: vCount,
+                                     usesFloatComponents: true, componentsPerVector: 3,
+                                     bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+        let nSrc = SCNGeometrySource(data: nData, semantic: .normal, vectorCount: vCount,
+                                     usesFloatComponents: true, componentsPerVector: 3,
+                                     bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
         let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
 
         let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
