@@ -95,7 +95,7 @@ final class TSDFMesher {
             let pWorld = SIMD3(p4.x, p4.y, p4.z)
             let delta = pWorld - camPos
             let len = simd_length(delta)
-            guard len > 0.05 else { continue }
+            guard len > 0.04 else { continue }
             let dir = delta / len
 
             let cosTheta = max(0.0, -simd_dot(s.n, simd_normalize(s.p)))
@@ -182,12 +182,12 @@ final class TSDFMesher {
     }
 
     static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, smoothPasses: Int = 1) -> MeshData {
-        var scratch: [Int32] = []
-        return extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, cellMap: &scratch)
+        var tmp: [Int32] = []
+        return extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, cellMap: &tmp)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12, smoothPasses: Int = 1,
-                            cellMap: inout [Int32]) -> MeshData {
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12,
+                            smoothPasses: Int = 1, cellMap: inout [Int32]) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
         let sz = snap.z1 - snap.z0
@@ -202,8 +202,8 @@ final class TSDFMesher {
             cellMap = [Int32](repeating: -1, count: cellCount)
         } else {
             cellMap.withUnsafeMutableBufferPointer { buf in
-                if let ptr = buf.baseAddress {
-                    memset(ptr, 0xFF, cellCount * MemoryLayout<Int32>.size)
+                if let base = buf.baseAddress {
+                    memset(base, 0xFF, cellCount * MemoryLayout<Int32>.stride)
                 }
             }
         }

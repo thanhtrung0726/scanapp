@@ -307,6 +307,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private let depthOutput = AVCaptureDepthDataOutput()
     private let queue = DispatchQueue(label: "scan", qos: .userInteractive)
     private let meshQueue = DispatchQueue(label: "mesh", qos: .userInitiated)
+    private let relocQueue = DispatchQueue(label: "reloc", qos: .userInitiated)
     private let motion = CMMotionManager()
 
     private let mesher = TSDFMesher()
@@ -315,6 +316,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var meshCellMap: [Int32] = []
     private var isMeshing = false
     private var lastMeshTime: CFTimeInterval = 0
+    private var hasNewTSDFData = false
     private var scanGeneration = 0
 
     private var model: [SIMD3<Int32>: Voxel] = [:]
@@ -325,8 +327,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var modelSum = SIMD3<Float>()
     private var pose = matrix_identity_float4x4
     private var lastQuat: simd_quatf?
-    private var lastShownMarkerCount = 0
+    private var isRelocBusy = false
+    private var lockedMarkerCount = 0
     private var lostFrames = 0
+    private var pendingRelocCandidates: [simd_float4x4] = []
     private var currentDepthLimit: Float = 450
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
@@ -453,12 +457,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.icpKeys.reserveCapacity(65536)
             self.modelSum = SIMD3<Float>()
             self.mesher.reset()
-            self.relocalizer.reset()
+            self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.lastMeshTime = 0
-            self.lastShownMarkerCount = 0
+            self.hasNewTSDFData = false
+            self.isRelocBusy = false
+            self.lockedMarkerCount = 0
             self.lostFrames = 0
+            self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
 
@@ -529,12 +536,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.icpKeys.reserveCapacity(65536)
             self.modelSum = SIMD3<Float>()
             self.mesher.reset()
-            self.relocalizer.reset()
+            self.relocQueue.async { self.relocalizer.reset() }
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.lastMeshTime = 0
-            self.lastShownMarkerCount = 0
+            self.hasNewTSDFData = false
+            self.isRelocBusy = false
+            self.lockedMarkerCount = 0
             self.lostFrames = 0
+            self.pendingRelocCandidates.removeAll(keepingCapacity: true)
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             DispatchQueue.main.async {
@@ -599,20 +609,19 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         var message = currentPhase == .scanning
-            ? "Đưa vật vào giữa khung (10–\(Int(currentDepthLimit / 10)) cm)"
+            ? "Đưa vật vào khung (6–\(Int(currentDepthLimit / 10)) cm)"
             : (model.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
-        var updateMarkers = false
-        var markerGeo: SCNGeometry?
-
-        if currentPhase == .scanning && samples.count > 120 {
+        if currentPhase == .scanning && samples.count > 150 {
             let qNow = currentQuat()
             if model.isEmpty {
                 fuse(samples)
                 mesher.integrate(samples: samples, pose: pose)
-                relocalizer.updateSurfaceAndAnchors(samples: samples, pose: pose)
+                hasNewTSDFData = true
                 lastQuat = qNow
-                lostFrames = 0
+                if !isRelocBusy {
+                    scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
+                }
                 message = "Đang quét: \(model.count) điểm"
             } else {
                 let pred = predictedPose(qNow: qNow)
@@ -627,47 +636,43 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     pose = res.pose
                     lastQuat = qNow
                     lostFrames = 0
+                    pendingRelocCandidates.removeAll(keepingCapacity: true)
                     if res.rms < 0.0025 { fuse(samples) }
                     if res.rms < 0.0022 {
                         mesher.integrate(samples: samples, pose: pose)
-                        if frame % 3 == 0 {
-                            relocalizer.updateSurfaceAndAnchors(samples: samples, pose: pose)
+                        hasNewTSDFData = true
+                        if frame % 3 == 0 && !isRelocBusy {
+                            scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
                     }
-                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt • \(relocalizer.lockedCount) mốc"
+                    message = "Đang quét: \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc"
                 } else {
                     lostFrames += 1
                     var relocalized = false
-                    if relocalizer.lockedCount >= 6 && (lostFrames == 1 || lostFrames % 2 == 0) {
-                        let candidates = relocalizer.estimatePoses(from: samples)
-                        for cand in candidates {
-                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, wideCapture: true) {
-                                let minRatio: Float = relocalizer.lockedCount >= 20 ? 0.42 : 0.32
-                                let cons = relocalizer.surfaceConsensus(pose: fit.pose, samples: samples)
-                                if cons.ratio >= minRatio {
-                                    pose = fit.pose
-                                    lastQuat = qNow
-                                    lostFrames = 0
-                                    relocalized = true
-                                    message = "Đã tự bám lại! \(lastMesh.indices.count / 3) mặt • \(relocalizer.lockedCount) mốc"
-                                    break
-                                }
+                    if !pendingRelocCandidates.isEmpty {
+                        let cands = pendingRelocCandidates
+                        pendingRelocCandidates.removeAll(keepingCapacity: true)
+                        for cand in cands {
+                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, wideCapture: true),
+                               fit.rms < 0.0028, fit.inlierRatio >= 0.28 {
+                                pose = fit.pose
+                                lastQuat = qNow
+                                lostFrames = 0
+                                relocalized = true
+                                message = "Đã tự bám lại! \(lastMesh.indices.count / 3) mặt • \(lockedMarkerCount) mốc"
+                                break
                             }
                         }
                     }
                     if !relocalized {
-                        message = relocalizer.lockedCount >= 6
-                            ? "Đang tìm lại góc... (\(relocalizer.lockedCount) mốc)"
+                        if !isRelocBusy && lockedMarkerCount >= 6 {
+                            scheduleRelocSearch(samples: samples, gen: scanGeneration)
+                        }
+                        message = lockedMarkerCount >= 6
+                            ? "Đang tìm lại góc... (\(lockedMarkerCount) mốc)"
                             : "MẤT BÁM - đưa về góc đã quét"
                     }
                 }
-            }
-
-            if relocalizer.lockedCount != lastShownMarkerCount {
-                lastShownMarkerCount = relocalizer.lockedCount
-                updateMarkers = true
-                let pts = relocalizer.lockedPositions().map { flip($0) }
-                markerGeo = cloud(pts, UIColor.systemYellow, minRadius: 4, maxRadius: 7)
             }
         }
 
@@ -684,8 +689,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
 
         let now = CACurrentMediaTime()
-        if currentPhase == .scanning && !isMeshing && (now - lastMeshTime >= 0.25), let snap = mesher.makeSnapshot() {
+        if currentPhase == .scanning && !isMeshing && hasNewTSDFData && (now - lastMeshTime >= 0.25),
+           let snap = mesher.makeSnapshot() {
             isMeshing = true
+            hasNewTSDFData = false
             lastMeshTime = now
             let gen = scanGeneration
             meshQueue.async {
@@ -709,13 +716,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         DispatchQueue.main.async {
             self.arEye.camera?.fieldOfView = CGFloat(yfov)
             self.arEye.simdTransform = currentEye
-            if updateMarkers && self.phase == .scanning {
-                self.markerNode.geometry = markerGeo
-            }
             if updateLive {
                 self.liveNode.geometry = liveGeo
                 if self.status != message { self.status = message }
-            } else if frameCopy % 3 == 0 || updateMarkers {
+            } else if frameCopy % 3 == 0 {
                 if self.status != message { self.status = message }
             }
         }
@@ -742,10 +746,51 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         )
     }
 
+    private func scheduleRelocUpdate(samples: [Sample], pose: simd_float4x4, gen: Int) {
+        isRelocBusy = true
+        relocQueue.async { [weak self] in
+            guard let self else { return }
+            self.relocalizer.updateSurfaceAndAnchors(samples: samples, pose: pose)
+            let count = self.relocalizer.lockedCount
+            if let pts = self.relocalizer.consumeMarkerPositionsIfChanged() {
+                let markerGeo = self.cloud(
+                    pts.map { self.flip($0) },
+                    UIColor.systemYellow,
+                    minRadius: 4,
+                    maxRadius: 7
+                )
+                DispatchQueue.main.async {
+                    guard self.phase == .scanning else { return }
+                    self.markerNode.geometry = markerGeo
+                }
+            }
+            self.queue.async {
+                if self.scanGeneration == gen {
+                    self.lockedMarkerCount = count
+                }
+                self.isRelocBusy = false
+            }
+        }
+    }
+
+    private func scheduleRelocSearch(samples: [Sample], gen: Int) {
+        isRelocBusy = true
+        relocQueue.async { [weak self] in
+            guard let self else { return }
+            let cands = self.relocalizer.estimatePoses(from: samples)
+            self.queue.async {
+                if self.scanGeneration == gen && self.currentPhase == .scanning {
+                    self.pendingRelocCandidates = cands
+                }
+                self.isRelocBusy = false
+            }
+        }
+    }
+
     // ICP point-to-plane coarse-to-fine trên tập điểm tham chiếu 3mm
     private func align(_ samples: [Sample], initPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
-                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4)? {
+                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float)? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
@@ -767,7 +812,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         var rms: Float = 1
         var count = 0
         let totalIters = wideCapture ? 10 : 8
-        let minPairs = wideCapture ? 100 : 60
+        let minPairs = wideCapture ? 80 : 50
         let maxRms: Float = wideCapture ? 0.0028 : 0.003
 
         for iter in 0..<totalIters {
@@ -840,7 +885,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             t = d * t
         }
         guard rms < maxRms else { return nil }
-        return (rms, t)
+        let inlierRatio = Float(count) / Float(max(1, samples.count / 4))
+        return (rms, t, inlierRatio)
     }
 
     private func fuse(_ samples: [Sample]) {
