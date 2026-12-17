@@ -55,7 +55,7 @@ struct ContentView: View {
                             .cornerRadius(10)
                             .padding(.top, 12)
                     case .rebalanced:
-                        Text("Đã về vị trí cân bằng — hướng máy khớp khung xanh để quét tiếp")
+                        Text("Mất bám — đã reset về 0, hướng máy vào vật để tự bám lại")
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -64,7 +64,7 @@ struct ContentView: View {
                             .cornerRadius(10)
                             .padding(.top, 12)
                     case .waitingRelock:
-                        Text("Đưa vật khớp vào khung xanh (< 400 mm) để bắt đầu quét mịn")
+                        Text("Đưa vật khớp vào khung xanh (≤ 400 mm) để tự sửa đè mịn")
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -91,7 +91,7 @@ struct ContentView: View {
                         .font(.caption)
                         .monospacedDigit()
                         .frame(width: 112, alignment: .leading)
-                    Slider(value: $s.depth, in: 200...500, step: 10)
+                    Slider(value: $s.depth, in: 200...800, step: 10)
                 }
                 .padding(.horizontal)
 
@@ -106,7 +106,7 @@ struct ContentView: View {
                     .controlSize(.large)
 
             case .coarseReady:
-                Button("Quét Lần 2 (Quét Mịn & Tự Ghép)") { s.startFineScan() }
+                Button("Quét Lần 2 (Quét Mịn & Sửa Đè)") { s.startFineScan() }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
                     .controlSize(.large)
@@ -332,7 +332,7 @@ struct Sample {
 }
 
 final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegate {
-    @Published var depth: Float = 420
+    @Published var depth: Float = 450
     @Published var phase: ScanPhase = .idle
     @Published var status = "Đang mở camera..."
     @Published var alert: ScanAlert = .none
@@ -355,19 +355,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var isMeshing = false
     private var scanGeneration = 0
 
-    // Hệ mốc ICP 3 mm bất biến (immutable) phân khối 2.4 cm không giới hạn điểm -> triệt tiêu drift hoàn toàn
+    // Mốc ICP 3 mm phẳng liên tiếp (tối đa 90,000 điểm bất biến như efd34a0)
+    private let maxICPPoints = 90000
     private var icpCloud: [Sample] = []
-    private var icpBlocks: [SIMD3<Int32>: [Int]] = [:]
     private var icpKeys = Set<SIMD3<Int32>>()
     private var icpSum = SIMD3<Float>()
 
     private var pose = matrix_identity_float4x4
     private var lastQuat: simd_quatf?
+    private var homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
     private var anchorQuat: simd_quatf?
+    private var lastGoodPose = matrix_identity_float4x4
+    private var lastGoodQuat: simd_quatf?
     private var lostFrames = 0
-    private var needsRelock = false
-    private var pendingRelockPose: simd_float4x4?
-    private var currentDepthLimit: Float = 420
+    private var isRelocking = false
+    private var relockWarmup = 0
+    private var currentDepthLimit: Float = 450
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
 
@@ -425,7 +428,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     }
 
     func setDepth(_ v: Float) {
-        let clamped = min(500, max(200, v))
+        let clamped = min(800, max(200, v))
         queue.async { self.currentDepthLimit = clamped }
     }
 
@@ -479,7 +482,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
     func startCoarseScan() {
         guard phase == .idle else { return }
-        let chosenDepth = min(500, max(200, depth))
+        let chosenDepth = min(800, max(200, depth))
         phase = .scanningCoarse
         alert = .none
         file = nil
@@ -489,21 +492,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.currentDepthLimit = chosenDepth
             self.currentPhase = .scanningCoarse
             self.icpCloud = []
-            self.icpCloud.reserveCapacity(131072)
-            self.icpBlocks = [:]
-            self.icpBlocks.reserveCapacity(512)
+            self.icpCloud.reserveCapacity(self.maxICPPoints)
             self.icpKeys = []
-            self.icpKeys.reserveCapacity(131072)
+            self.icpKeys.reserveCapacity(90000)
             self.icpSum = SIMD3<Float>()
             self.mesher.configureCoarse()
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
+            self.homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
             self.anchorQuat = nil
+            self.lastGoodPose = matrix_identity_float4x4
+            self.lastGoodQuat = self.lastQuat
             self.lostFrames = 0
-            self.needsRelock = false
-            self.pendingRelockPose = nil
+            self.isRelocking = false
+            self.relockWarmup = 0
 
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
@@ -532,12 +536,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
 
             self.meshQueue.async {
-                var coarseMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 14, smoothPasses: 2, filterDust: true)
+                let coarseMesh = snap.map {
+                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2, filterDust: true)
                 } ?? MeshData()
-                if coarseMesh.indices.isEmpty, let snap {
-                    coarseMesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, smoothPasses: 2, filterDust: true)
-                }
                 var centerScn = SIMD3<Float>()
                 if !coarseMesh.vertices.isEmpty {
                     var sum = SIMD3<Float>()
@@ -552,7 +553,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     if let geo { self.modelNode.geometry = geo }
                     self.inspectEye.position = SCNVector3(0, 0, 0.35)
                     self.status = triCount > 0
-                        ? "Xong Lần 1: \(triCount) mặt (\(vertCount) điểm) · bấm Quét Lần 2 để làm mịn"
+                        ? "Xong Lần 1: \(triCount) mặt (\(vertCount) điểm) · bấm Quét Lần 2 để sửa đè mịn"
                         : "Chưa thu được đủ điểm Lần 1 — hãy Xóa và quét lại"
                 }
                 self.queue.async {
@@ -578,17 +579,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.alert = .waitingRelock
-                self.status = "Đang phóng lưới mịn & giữ khung Lần 1..."
+                self.status = "Đang chuẩn bị lưới mịn & giữ khung Lần 1..."
             }
 
             let seeded = self.mesher.prepareFineFromCoarse()
-            let eqPose = self.equilibriumPose(dist: 0.30)
-            self.pose = eqPose
+            self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             self.lostFrames = 0
-            self.needsRelock = true
-            self.pendingRelockPose = nil
-            let eqEye = self.flipMat * eqPose * self.flipMat
+            self.isRelocking = true
+            self.relockWarmup = 0
 
             let snap = self.mesher.makeSnapshot()
             let fallbackMesh = self.lastMesh
@@ -603,11 +602,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let triCount = previewMesh.indices.count / 3
                 DispatchQueue.main.async {
                     guard self.phase == .scanningFine else { return }
-                    self.arEye.simdTransform = eqEye
+                    self.arEye.simdTransform = matrix_identity_float4x4
                     if let geo { self.modelNode.geometry = geo }
                     self.alert = .waitingRelock
                     self.status = seeded
-                        ? String(format: "Lần 2 (%.2f mm): đưa máy khớp khung xanh để quét mịn (%d mặt)", fineVoxelMm, triCount)
+                        ? String(format: "Lần 2 (%.2f mm): đưa vật khớp khung xanh để sửa đè mịn (%d mặt)", fineVoxelMm, triCount)
                         : "Lần 2: đưa máy khớp khung xanh để bắt lại vị trí"
                 }
                 self.queue.async {
@@ -631,13 +630,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             let gen = self.scanGeneration
             self.currentPhase = .scanningFine
             self.isMeshing = false
-            let eqPose = self.equilibriumPose(dist: 0.30)
-            self.pose = eqPose
+            self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
             self.lostFrames = 0
-            self.needsRelock = true
-            self.pendingRelockPose = nil
-            let eqEye = self.flipMat * eqPose * self.flipMat
+            self.isRelocking = true
+            self.relockWarmup = 0
 
             let existing = self.lastMesh
             let fineVoxelMm = self.mesher.voxelSize * 1000.0
@@ -646,10 +643,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let triCount = existing.indices.count / 3
                 DispatchQueue.main.async {
                     guard self.phase == .scanningFine, self.scanGeneration == gen else { return }
-                    self.arEye.simdTransform = eqEye
+                    self.arEye.simdTransform = matrix_identity_float4x4
                     if let geo { self.modelNode.geometry = geo }
                     self.alert = .waitingRelock
-                    self.status = String(format: "Bồi mịn (%.2f mm): đưa máy khớp khung xanh (%d mặt)", fineVoxelMm, triCount)
+                    self.status = String(format: "Bồi mịn (%.2f mm): đưa vật khớp khung xanh (%d mặt)", fineVoxelMm, triCount)
                 }
             }
         }
@@ -713,21 +710,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.scanGeneration += 1
             self.currentPhase = .idle
             self.icpCloud = []
-            self.icpCloud.reserveCapacity(131072)
-            self.icpBlocks = [:]
-            self.icpBlocks.reserveCapacity(512)
+            self.icpCloud.reserveCapacity(self.maxICPPoints)
             self.icpKeys = []
-            self.icpKeys.reserveCapacity(131072)
+            self.icpKeys.reserveCapacity(90000)
             self.icpSum = SIMD3<Float>()
             self.mesher.configureCoarse()
             self.lastMesh = MeshData()
             self.isMeshing = false
             self.pose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
+            self.homeFrontCentroid = SIMD3<Float>(0, 0, 0.30)
             self.anchorQuat = nil
+            self.lastGoodPose = matrix_identity_float4x4
+            self.lastGoodQuat = self.lastQuat
             self.lostFrames = 0
-            self.needsRelock = false
-            self.pendingRelockPose = nil
+            self.isRelocking = false
+            self.relockWarmup = 0
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.modelNode.geometry = nil
@@ -763,11 +761,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
         let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
 
-        let lo: Float = 0.15
         let isFine = (currentPhase == .scanningFine)
-        let hiLimitMm: Float = isFine ? min(400, max(200, currentDepthLimit)) : max(400, min(500, currentDepthLimit))
+        let lo: Float = 0.15
+        let hiLimitMm: Float = isFine ? min(400, max(200, currentDepthLimit)) : currentDepthLimit
         let hi: Float = hiLimitMm / 1000.0
-        let xyMax: Float = isFine ? 0.19 : 0.21
+        let xyMax: Float = isFine ? 0.19 : 0.16
 
         @inline(__always)
         func depthAt(_ x: Int, _ y: Int) -> Float {
@@ -778,7 +776,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
         }
 
-        // Lọc 2 px chuẩn efd34a0: scanSamples theo vùng quét hiện tại, trackSamples (<= 65 cm) để giữ bám / bắt lại
+        // Lọc 2 px chuẩn efd34a0: scanSamples theo vùng quét hiện tại, trackSamples giữ bám khi > hi (Lần 2) hoặc khi bắt lại
         var scanSamples: [Sample] = []
         var trackSamples: [Sample] = []
         scanSamples.reserveCapacity(6000)
@@ -787,11 +785,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         for y in stride(from: 2, to: h - 2, by: 2) {
             for x in stride(from: 2, to: w - 2, by: 2) {
                 let z = depthAt(x, y)
-                guard z > lo, z <= 0.65 else { continue }
+                guard z > lo, z <= max(hi, 0.65) else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
                 guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
                 let p = point(x, y, z)
-                guard abs(p.x) < 0.23, abs(p.y) < 0.23 else { continue }
+                guard abs(p.x) < 0.22, abs(p.y) < 0.22 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
@@ -808,70 +806,52 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         var frameAlert: ScanAlert = .none
 
         if currentPhase == .idle {
-            if scanSamples.count >= 300 {
-                message = "Xem trước: \(scanSamples.count) điểm (≤ \(Int(hiLimitMm)) mm)"
-            } else if trackSamples.count >= 300 {
-                message = "Quá xa (> \(Int(hiLimitMm)) mm) — đưa máy lại gần hơn"
-            } else {
-                message = "Đưa vật thể vào khung hình (15–\(Int(hiLimitMm)) mm)"
-            }
+            message = "Xem trước: \(scanSamples.count) điểm"
         } else if currentPhase == .scanningCoarse || currentPhase == .scanningFine {
             let qNow = currentQuat()
 
             if icpCloud.isEmpty {
-                if scanSamples.count >= 300 {
+                if scanSamples.count > 300 {
+                    homeFrontCentroid = sampleCentroid(scanSamples)
                     anchorQuat = qNow
-                    fuseICP(scanSamples, minCos: 0.40)
+                    fuseICP(scanSamples)
                     mesher.integrate(samples: scanSamples, pose: pose)
-                    lostFrames = 0
-                    needsRelock = false
                     lastQuat = qNow
-                    message = "Lần 1: đang khởi tạo..."
+                    lastGoodPose = pose
+                    lastGoodQuat = qNow
+                    lostFrames = 0
+                    isRelocking = false
+                    message = "Quét thô Lần 1: đang khởi tạo..."
                 } else {
-                    frameAlert = .tooFar(Int(hiLimitMm))
-                    message = "Đưa vật vào trong \(Int(hiLimitMm)) mm để bắt đầu quét"
+                    message = "Đưa vật vào trong \(Int(hiLimitMm)) mm để bắt đầu..."
                 }
             } else {
-                let isTooFarNow = scanSamples.count < 260
+                let isTooFarNow = isFine && (scanSamples.count < 260)
                 let alignSamples = isTooFarNow ? trackSamples : scanSamples
 
-                if needsRelock {
-                    // Luôn giữ mô hình ở vị trí cân bằng chính giữa màn hình cho đến khi bắt khớp lại xong 2 frame liên tiếp
-                    let eqDist: Float = alignSamples.isEmpty ? 0.30 : max(0.24, min(0.42, sampleCentroid(alignSamples).z))
-                    pose = equilibriumPose(dist: eqDist)
+                if isRelocking {
+                    // Đang ở trạng thái reset về vị trí 0: giữ pose = identity và tự bắt bám ngay khi khớp (không chờ 2 frame)
+                    pose = matrix_identity_float4x4
                     frameAlert = isFine ? .waitingRelock : .rebalanced
 
-                    if !alignSamples.isEmpty && alignSamples.count > 220 {
-                        if let (matched, _) = tryRelocalize(alignSamples, qNow: qNow, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
-                            if let prev = pendingRelockPose,
-                               rotationAngle(prev, matched) < 0.10,
-                               simd_distance(SIMD3(prev.columns.3.x, prev.columns.3.y, prev.columns.3.z),
-                                             SIMD3(matched.columns.3.x, matched.columns.3.y, matched.columns.3.z)) < 0.018 {
-                                pose = matched
-                                needsRelock = false
-                                pendingRelockPose = nil
-                                lostFrames = 0
-                                lastQuat = qNow
-                                frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
-                                message = isFine ? "Đã khớp Lần 2 — đang quét mịn!" : "Đã bắt bám lại — tiếp tục quét!"
-                            } else {
-                                pendingRelockPose = matched
-                                message = isFine ? "Đang căn khớp khung xanh..." : "Đang bắt bám lại tại vị trí cân bằng..."
-                            }
-                        } else {
-                            pendingRelockPose = nil
-                            message = isFine
-                                ? "Đưa vật khớp vào khung xanh (< \(Int(hiLimitMm)) mm)"
-                                : "Đã về vị trí cân bằng — hướng máy khớp vào khung xanh"
-                        }
+                    if alignSamples.count >= 180,
+                       let (matchedPose, _) = tryRelocalize(alignSamples, qNow: qNow, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
+                        pose = matchedPose
+                        lastGoodPose = matchedPose
+                        lastQuat = qNow
+                        lastGoodQuat = qNow
+                        isRelocking = false
+                        lostFrames = 0
+                        relockWarmup = 1
+                        frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
+                        message = isFine ? "Đã bắt khớp Lần 2 — đang sửa đè mịn!" : "Đã bắt bám lại — tiếp tục quét!"
                     } else {
-                        pendingRelockPose = nil
-                        message = isTooFarNow
-                            ? "Quá xa (> \(Int(hiLimitMm)) mm) — đưa máy lại gần khớp khung xanh"
-                            : "Đã về vị trí cân bằng — hướng máy vào vật thể"
+                        message = isFine
+                            ? "Đưa vật khớp vào khung xanh (≤ \(Int(hiLimitMm)) mm)"
+                            : "Đã reset về 0 — hướng máy vào vật để tự bám lại"
                     }
                 } else if alignSamples.count > 250 {
-                    let pred = predictedPose(qNow: qNow)
+                    let pred = predictedPoseFrom(basePose: pose, baseQuat: lastQuat, qNow: qNow)
                     let rotDiff = simd_length(SIMD3(
                         pred.columns.0.x - pose.columns.0.x,
                         pred.columns.0.y - pose.columns.0.y,
@@ -884,31 +864,36 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
                     if let rms {
                         lastQuat = qNow
+                        lastGoodPose = pose
+                        lastGoodQuat = qNow
                         lostFrames = 0
-                        if isTooFarNow {
+                        if relockWarmup > 0 {
+                            relockWarmup -= 1
+                            frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
+                            message = isFine ? "Đã khớp Lần 2..." : "Đã bám lại..."
+                        } else if isTooFarNow {
                             frameAlert = .tooFar(Int(hiLimitMm))
                             message = "Quá xa (> \(Int(hiLimitMm)) mm) · \(lastMesh.indices.count / 3) mặt"
                         } else {
                             if isFine {
-                                if rms < 0.0018 { fuseICP(scanSamples, minCos: 0.55) }
+                                // Lần 2 bám theo khung Lần 1 là chính; chỉ bổ sung thêm điểm chưa từng quét nếu còn chỗ
+                                if rms < 0.0018 { fuseICP(scanSamples) }
                                 if rms < 0.0020 { mesher.integrate(samples: scanSamples, pose: pose) }
-                                message = "Quét mịn Lần 2: \(lastMesh.indices.count / 3) mặt (\(lastMesh.vertices.count) điểm)"
+                                message = "Quét mịn Lần 2 (sửa đè ≥0.5mm): \(lastMesh.indices.count / 3) mặt"
                             } else {
-                                if rms < 0.0025 { fuseICP(scanSamples, minCos: 0.42) }
-                                if rms < 0.0023 { mesher.integrate(samples: scanSamples, pose: pose) }
+                                if rms < 0.0025 { fuseICP(scanSamples) }
+                                if rms < 0.0022 { mesher.integrate(samples: scanSamples, pose: pose) }
                                 message = "Quét thô Lần 1: \(lastMesh.indices.count / 3) mặt (\(lastMesh.vertices.count) điểm)"
                             }
                         }
                     } else {
                         lostFrames += 1
                         if lostFrames >= 3 {
-                            // Khi mất bám -> tự động đưa mô hình về vị trí cân bằng ngay lập tức
-                            needsRelock = true
-                            pendingRelockPose = nil
-                            let eqDist = max(0.24, min(0.42, sampleCentroid(alignSamples).z))
-                            pose = equilibriumPose(dist: eqDist)
+                            // Mất bám >= 3 frame -> reset hiển thị về 0 nhưng vẫn lưu lastGoodPose để bắt lại ngay
+                            isRelocking = true
+                            pose = matrix_identity_float4x4
                             frameAlert = .rebalanced
-                            message = "Mất bám — đã về vị trí cân bằng, hướng máy khớp khung xanh"
+                            message = "Mất bám — đã reset về 0, hướng máy vào vật"
                         } else {
                             frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
                             message = isFine
@@ -919,14 +904,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 } else {
                     lostFrames += 1
                     if lostFrames >= 3 {
-                        needsRelock = true
-                        pendingRelockPose = nil
-                        pose = equilibriumPose(dist: 0.30)
+                        isRelocking = true
+                        pose = matrix_identity_float4x4
                         frameAlert = .rebalanced
-                        message = "Đã về vị trí cân bằng — đưa vật vào trong \(Int(hiLimitMm)) mm"
+                        message = "Đã reset về 0 — hướng máy vào vật"
                     } else {
-                        frameAlert = .tooFar(Int(hiLimitMm))
-                        message = "Quá xa (> \(Int(hiLimitMm)) mm) — đưa máy lại gần"
+                        frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
+                        message = isTooFarNow
+                            ? "Quá xa (> \(Int(hiLimitMm)) mm) — đưa máy lại gần"
+                            : "Đưa vật vào gần khung hình"
                     }
                 }
             }
@@ -934,9 +920,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let currentEye = flipMat * pose * flipMat
 
-        // Điểm xanh lá chỉ hiện lúc xem trước hoặc 0.5 giây đầu Lần 1 trước khi có lưới thô
         let showLivePoints = (frame % 3 == 0) &&
-            (currentPhase == .idle || (currentPhase == .scanningCoarse && lastMesh.indices.isEmpty && !needsRelock))
+            (currentPhase == .idle || (currentPhase == .scanningCoarse && lastMesh.indices.isEmpty && !isRelocking))
         var liveGeo: SCNGeometry?
         if showLivePoints {
             let ptsSource = scanSamples
@@ -955,7 +940,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         if isActiveScan && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
-            let liveMinW: UInt8 = isFine ? 16 : 14
+            let liveMinW: UInt8 = isFine ? 16 : 12
             let targetPhase = currentPhase
             meshQueue.async {
                 let mesh = TSDFMesher.extractMesh(from: snap, minWeight: liveMinW, smoothPasses: 1, filterDust: false)
@@ -1003,27 +988,18 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return sum / Float(samples.count)
     }
 
-    // Đặt camera thẳng đứng nhìn chính diện vào tâm vật thể -> đưa mesh về giữa màn hình cân bằng
-    private func equilibriumPose(dist: Float) -> simd_float4x4 {
-        guard !icpCloud.isEmpty else { return matrix_identity_float4x4 }
-        let cWorld = icpSum / Float(icpCloud.count)
-        var m = matrix_identity_float4x4
-        m.columns.3 = SIMD4(cWorld.x, cWorld.y, cWorld.z - dist, 1)
-        return m
-    }
-
-    private func predictedPose(qNow: simd_quatf?) -> simd_float4x4 {
-        guard let q0 = lastQuat, let q1 = qNow, !icpCloud.isEmpty else { return pose }
+    private func predictedPoseFrom(basePose: simd_float4x4, baseQuat: simd_quatf?, qNow: simd_quatf?) -> simd_float4x4 {
+        guard let q0 = baseQuat, let q1 = qNow, !icpCloud.isEmpty else { return basePose }
         let rDevDelta = simd_float3x3(q0.inverse * q1)
         let rCamDelta = camFromDev * rDevDelta * camFromDev
         let rOld = simd_float3x3(
-            SIMD3(pose.columns.0.x, pose.columns.0.y, pose.columns.0.z),
-            SIMD3(pose.columns.1.x, pose.columns.1.y, pose.columns.1.z),
-            SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
+            SIMD3(basePose.columns.0.x, basePose.columns.0.y, basePose.columns.0.z),
+            SIMD3(basePose.columns.1.x, basePose.columns.1.y, basePose.columns.1.z),
+            SIMD3(basePose.columns.2.x, basePose.columns.2.y, basePose.columns.2.z)
         )
         let rNew = rOld * rCamDelta
         let cWorld = icpSum / Float(icpCloud.count)
-        let cCam4 = pose.inverse * SIMD4(cWorld, 1)
+        let cCam4 = basePose.inverse * SIMD4(cWorld, 1)
         let tNew = cWorld - rNew * SIMD3(cCam4.x, cCam4.y, cCam4.z)
         return simd_float4x4(
             SIMD4(rNew.columns.0, 0),
@@ -1040,8 +1016,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5)))
     }
 
-    private func makePose(rot: simd_float3x3, cWorld: SIMD3<Float>, cCam: SIMD3<Float>) -> simd_float4x4 {
-        let t = cWorld - rot * cCam
+    private func makePose(rot: simd_float3x3, targetWorld: SIMD3<Float>, cCam: SIMD3<Float>) -> simd_float4x4 {
+        let t = targetWorld - rot * cCam
         return simd_float4x4(
             SIMD4(rot.columns.0, 0),
             SIMD4(rot.columns.1, 0),
@@ -1055,28 +1031,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let gw = w / 4, gh = h / 4
         for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
         let toCam = camPose.inverse
-        let tanHalfX = Float(w) / (2.0 * fx) + 0.16
-        let tanHalfY = Float(h) / (2.0 * fy) + 0.16
-
-        for (bk, idxs) in icpBlocks {
-            let bc = SIMD3<Float>(Float(bk.x * 8 + 4), Float(bk.y * 8 + 4), Float(bk.z * 8 + 4)) / 333.0
-            let qbc = toCam * SIMD4(bc, 1)
-            guard qbc.z > 0.01,
-                  abs(qbc.x) < qbc.z * tanHalfX + 0.06,
-                  abs(qbc.y) < qbc.z * tanHalfY + 0.06 else { continue }
-            for idx in idxs {
-                let m = icpCloud[idx]
-                let q = toCam * SIMD4(m.p, 1)
-                guard q.z > 0.05 else { continue }
-                let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
-                guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
-                let i = v * gw + u
-                if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
-            }
+        for m in icpCloud {
+            let q = toCam * SIMD4(m.p, 1)
+            guard q.z > 0.05 else { continue }
+            let u = Int((q.x * fx / q.z + cx) / 4), v = Int((q.y * fy / q.z + cy) / 4)
+            guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
+            let i = v * gw + u
+            if q.z < zbuf[i] { zbuf[i] = q.z; ref[i] = m }
         }
     }
 
-    // Tự động bắt lại vị trí 360° kết hợp con quay CoreMotion khi vừa mất bám hoặc bước sang Lần 2
+    // Tự bắt lại tức thì từ vị trí 0 / lastGoodPose / CoreMotion 360° theo đúng tọa độ bề mặt trước (không bị đẩy sâu 6 cm)
     private func tryRelocalize(_ samples: [Sample], qNow: simd_quatf?,
                                fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> (simd_float4x4, Float)? {
         guard !icpCloud.isEmpty else { return nil }
@@ -1084,31 +1049,40 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let cCam = sampleCentroid(samples)
 
         var candidates: [simd_float4x4] = []
-        candidates.reserveCapacity(9)
-        candidates.append(equilibriumPose(dist: max(0.22, min(0.45, cCam.z))))
+        candidates.reserveCapacity(11)
 
-        var absRot: simd_float3x3?
+        // 0: Khớp mặt trước trực diện tại vị trí 0 (hoạt động ở mọi khoảng cách 18-50 cm)
+        let idRot = simd_float3x3(diagonal: SIMD3<Float>(repeating: 1))
+        candidates.append(makePose(rot: idRot, targetWorld: homeFrontCentroid, cCam: cCam))
+
+        // 1: Dự đoán con quay CoreMotion từ vị trí bám tốt gần nhất
+        candidates.append(predictedPoseFrom(basePose: lastGoodPose, baseQuat: lastGoodQuat, qNow: qNow))
+
+        // 2: Chính vị trí bám tốt gần nhất (nếu người dùng quay lại đúng chỗ cũ)
+        candidates.append(lastGoodPose)
+
+        // 3..10: Xoay 360° quanh tâm vật có bù độ dày từ tâm -> mặt trước (thickness)
+        let thickness = max(0.02, min(0.12, simd_length(cWorld - homeFrontCentroid)))
+        let baseRot: simd_float3x3
         if let q0 = anchorQuat, let q1 = qNow {
-            let rDev = simd_float3x3(q0.inverse * q1)
-            let rAbs = camFromDev * rDev * camFromDev
-            absRot = rAbs
-            candidates.append(makePose(rot: rAbs, cWorld: cWorld, cCam: cCam))
+            baseRot = camFromDev * simd_float3x3(q0.inverse * q1) * camFromDev
+        } else {
+            baseRot = idRot
         }
-
-        let baseRot = absRot ?? matrix_identity_float3x3
-        let yawAngles: [Float] = [0.785, -0.785, 1.571, -1.571, 2.356, -2.356, 3.1416]
+        let yawAngles: [Float] = [0, 0.785, -0.785, 1.571, -1.571, 2.356, -2.356, 3.1416]
         for ang in yawAngles {
             let rYaw = simd_float3x3(simd_quatf(angle: ang, axis: SIMD3(0, 1, 0))) * baseRot
-            candidates.append(makePose(rot: rYaw, cWorld: cWorld, cCam: cCam))
+            let frontTarget = cWorld - rYaw.columns.2 * thickness
+            candidates.append(makePose(rot: rYaw, targetWorld: frontTarget, cCam: cCam))
         }
 
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
 
-        var bestYawIdx = -1
-        var bestYawScore: Float = -1
-        for ci in 0..<candidates.count {
+        var orbitRanked: [(idx: Int, score: Float)] = []
+        orbitRanked.reserveCapacity(8)
+        for ci in 3..<candidates.count {
             let cand = candidates[ci]
             projectICP(using: cand, ref: &ref, zbuf: &zbuf, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
             let toCam = cand.inverse
@@ -1122,30 +1096,28 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
                 guard let m = ref[v * gw + u],
-                      simd_distance(q, m.p) < 0.045,
-                      simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.58 else { continue }
+                      simd_distance(q, m.p) < 0.08,
+                      simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.50 else { continue }
                 hits += 1
                 absSum += abs(simd_dot(q - m.p, m.n))
             }
-            if hits >= 45 {
+            if hits >= 30 {
                 let meanErr = absSum / Float(hits)
-                let score = Float(hits) / max(0.002, meanErr)
-                if ci >= 2 && score > bestYawScore {
-                    bestYawScore = score
-                    bestYawIdx = ci
-                }
+                orbitRanked.append((ci, Float(hits) / max(0.003, meanErr)))
             }
         }
+        orbitRanked.sort { $0.score > $1.score }
 
-        var shortlist: [simd_float4x4] = [candidates[0]]
-        if absRot != nil && candidates.count > 1 { shortlist.append(candidates[1]) }
-        if bestYawIdx >= 0 { shortlist.append(candidates[bestYawIdx]) }
+        var shortlist: [simd_float4x4] = [candidates[0], candidates[1], candidates[2]]
+        for item in orbitRanked.prefix(2) {
+            shortlist.append(candidates[item.idx])
+        }
 
         let savedPose = pose
         var bestMatch: (simd_float4x4, Float)?
         for cand in shortlist {
             if let rms = align(samples, initPose: cand, prevPose: cand, checkMotionGate: false,
-                               fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h), rms < 0.0025 {
+                               fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) {
                 if bestMatch == nil || rms < bestMatch!.1 {
                     bestMatch = (pose, rms)
                 }
@@ -1155,7 +1127,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return bestMatch
     }
 
-    // ICP point-to-plane chuẩn efd34a0 trên hệ mốc bất biến phân khối không giới hạn điểm
+    // ICP point-to-plane chuẩn efd34a0 (với chế độ bắt lại rộng khi checkMotionGate == false)
     private func align(_ samples: [Sample], initPose: simd_float4x4, prevPose: simd_float4x4, checkMotionGate: Bool,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int) -> Float? {
         let gw = w / 4, gh = h / 4
@@ -1171,7 +1143,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 projectICP(using: t, ref: &ref, zbuf: &zbuf, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
             }
             let toCam = t.inverse
-            let maxDist: Float = iter < 3 ? (checkMotionGate ? 0.035 : 0.050) : 0.012
+            let maxDist: Float
+            if checkMotionGate {
+                maxDist = iter < 3 ? 0.035 : 0.012
+            } else {
+                maxDist = iter < 3 ? 0.075 : (iter < 5 ? 0.035 : 0.014)
+            }
 
             var center = SIMD3<Float>()
             var pairs: [(SIMD3<Float>, Sample)] = []
@@ -1192,7 +1169,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             }
 
             count = pairs.count
-            guard count > 100 else { return nil }
+            guard count >= (checkMotionGate ? 101 : 90) else { return nil }
             center /= Float(count)
 
             var A = [[Double]](repeating: [Double](repeating: 0, count: 7), count: 6)
@@ -1233,26 +1210,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 SIMD3(prevPose.columns.3.x, prevPose.columns.3.y, prevPose.columns.3.z),
                 SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
             )
-            guard dAngle <= 0.16 && dTrans <= 0.025 else { return nil }
+            guard dAngle <= 0.35 && dTrans <= 0.06 else { return nil }
         }
 
         pose = t
         return rms
     }
 
-    // Mốc ICP 3 mm bất biến: chỉ thêm ô chưa có, tuyệt đối không sửa các mốc cũ -> không trôi khung
-    private func fuseICP(_ samples: [Sample], minCos: Float) {
+    private func fuseICP(_ samples: [Sample]) {
+        guard icpCloud.count < maxICPPoints else { return }
         for s in samples {
-            guard -simd_dot(s.n, simd_normalize(s.p)) >= minCos else { continue }
+            if icpCloud.count >= maxICPPoints { break }
             let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
             let p = SIMD3(p4.x, p4.y, p4.z)
             let n = SIMD3(n4.x, n4.y, n4.z)
             let ik = SIMD3<Int32>(Int32(floor(p.x * 333)), Int32(floor(p.y * 333)), Int32(floor(p.z * 333)))
             if icpKeys.insert(ik).inserted {
-                let bk = SIMD3<Int32>(ik.x >> 3, ik.y >> 3, ik.z >> 3)
-                let idx = icpCloud.count
                 icpCloud.append(Sample(p: p, n: n))
-                icpBlocks[bk, default: []].append(idx)
                 icpSum += p
             }
         }
@@ -1266,7 +1240,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let el = SCNGeometryElement(indices: (0..<Int32(pts.count)).map { $0 }, primitiveType: .point)
         el.pointSize = 0.001
         el.minimumPointScreenSpaceRadius = 1
-        el.maximumPointScreenSpaceRadius = 3
+        el.maximumPointScreenSpaceRadius = 4
         let g = SCNGeometry(sources: [src], elements: [el])
         g.firstMaterial?.lightingModel = .constant
         g.firstMaterial?.diffuse.contents = color
@@ -1277,7 +1251,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            let mw: UInt8 = (currentPhase == .scanningCoarse || currentPhase == .coarseReady) ? 14 : 16
+            let mw: UInt8 = (currentPhase == .scanningCoarse || currentPhase == .coarseReady) ? 12 : 16
             lastMesh = mesher.extractMesh(minWeight: mw, smoothPasses: 2, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {

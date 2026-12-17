@@ -20,15 +20,21 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    // Một bộ đệm tái sử dụng tối đa 232^3 (~62 MB RAM) cho cả Lần 1 (thô 192^3) và Lần 2 (mịn 232^3)
+    // Bộ đệm tái sử dụng tối đa 232^3 (~100 MB RAM): chứa Lần 1 (192^3) và Lần 2 (232^3 tách riêng để so lệch >= 0.5 mm)
     let maxN = 232
+    private(set) var isFineMode = false
     private(set) var n = 192
-    private(set) var voxelSize: Float = 0.0016
-    private(set) var truncFront: Float = 0.0064
-    private(set) var truncBack: Float = 0.0032
+    private(set) var voxelSize: Float = 0.0015
+    private(set) var truncFront: Float = 0.006
+    private(set) var truncBack: Float = 0.003
+
+    private static let fineScale: Float = 32767.0
+    private static let invFineScale: Float = 1.0 / 32767.0
 
     private var sdf: [Float]
     private var weight: [UInt8]
+    private var fineSdf: [Int16]
+    private var fineWeight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
     private var minB = SIMD3<Int>(repeating: 192)
@@ -49,6 +55,8 @@ final class TSDFMesher {
         let total = maxN * maxN * maxN
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
+        fineSdf = [Int16](repeating: 32767, count: total)
+        fineWeight = [UInt8](repeating: 0, count: total)
     }
 
     func reset() {
@@ -61,8 +69,13 @@ final class TSDFMesher {
                 for y in y0...y1 {
                     let base = (zBase + y) * n
                     for x in x0...x1 {
-                        sdf[base + x] = 1.0
-                        weight[base + x] = 0
+                        let i = base + x
+                        sdf[i] = 1.0
+                        weight[i] = 0
+                        if isFineMode {
+                            fineSdf[i] = 32767
+                            fineWeight[i] = 0
+                        }
                     }
                 }
             }
@@ -73,17 +86,19 @@ final class TSDFMesher {
         maxB = SIMD3<Int>(repeating: 0)
     }
 
+    // Lần 1 dùng đúng cấu hình chuẩn bản mượt nhất efd34a0 (192^3 x 1.5 mm = 28.8 cm)
     func configureCoarse() {
         reset()
+        isFineMode = false
         n = 192
-        voxelSize = 0.0016     // 1.6 mm -> 30.7 cm cube cho Lần 1 quét toàn khối nhanh & chắc
-        truncFront = 0.0064
-        truncBack = 0.0032
+        voxelSize = 0.0015
+        truncFront = 0.006
+        truncBack = 0.003
         minB = SIMD3<Int>(repeating: n)
         maxB = SIMD3<Int>(repeating: 0)
     }
 
-    // Tự động lấy khung Lần 1, phóng mượt lên lưới mịn 232^3 (0.95-1.25 mm) làm nền để Lần 2 bồi chi tiết
+    // Chuẩn bị Lần 2: giữ nguyên bản thô làm nền (weight=18), dọn sạch bộ tích lũy Lần 2 để đè vùng lệch >= 0.5 mm
     func prepareFineFromCoarse() -> Bool {
         guard let coarseSnap = makeSnapshot() else { return false }
         let oldTruncFront = truncFront
@@ -101,7 +116,7 @@ final class TSDFMesher {
                 let rowOff = (zOff + y) * csx
                 for x in 0..<csx {
                     let ci = rowOff + x
-                    if coarseSnap.weight[ci] >= 14 && abs(coarseSnap.sdf[ci]) < 0.85 {
+                    if coarseSnap.weight[ci] >= 12 && abs(coarseSnap.sdf[ci]) < 0.85 {
                         let wp = coarseSnap.origin + SIMD3<Float>(
                             Float(coarseSnap.x0 + x),
                             Float(coarseSnap.y0 + y),
@@ -120,7 +135,13 @@ final class TSDFMesher {
         let maxSpan = max(wMax.x - wMin.x, max(wMax.y - wMin.y, wMax.z - wMin.z)) + 0.050
 
         reset()
+        let total = maxN * maxN * maxN
+        for i in 0..<total {
+            fineSdf[i] = 32767
+            fineWeight[i] = 0
+        }
 
+        isFineMode = true
         n = maxN
         voxelSize = max(0.00095, min(0.00125, maxSpan / Float(maxN)))
         truncFront = 4.0 * voxelSize
@@ -197,7 +218,6 @@ final class TSDFMesher {
 
                     let fIdx = rowBase + fx
                     sdf[fIdx] = max(-1.0, min(1.0, interp))
-                    // Trọng số hạt giống mềm (18): vùng chưa quét lại giữ nguyên bản thô, vùng Lần 2 quét tới sẽ đè chi tiết mịn áp đảo
                     weight[fIdx] = 18
 
                     if fx < minB.x { minB.x = fx }
@@ -216,23 +236,21 @@ final class TSDFMesher {
     func integrate(samples: [Sample], pose: simd_float4x4) {
         guard !samples.isEmpty else { return }
 
-        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
-        let camFwd = SIMD3<Float>(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
-
         if !initialized {
             var sum = SIMD3<Float>()
             for s in samples {
                 let p4 = pose * SIMD4(s.p, 1)
                 sum += SIMD3(p4.x, p4.y, p4.z)
             }
-            let center = sum / Float(samples.count) + camFwd * 0.045
+            let center = sum / Float(samples.count)
             origin = center - SIMD3<Float>(repeating: Float(n) * voxelSize * 0.5)
             initialized = true
         }
 
+        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.78 * voxelSize
+        let step: Float = isFineMode ? (0.78 * voxelSize) : 0.0012
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -255,10 +273,19 @@ final class TSDFMesher {
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
                     let tsdf = max(-1.0, min(1.0, -d / truncFront))
                     let idx = (gz * n + gy) * n + gx
-                    let oldW = Float(weight[idx])
-                    let totalW = oldW + wAdd
-                    sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
-                    weight[idx] = UInt8(min(240.0, totalW))
+                    if isFineMode {
+                        let oldFW = Float(fineWeight[idx])
+                        let totalFW = oldFW + wAdd
+                        let oldFSdf = Float(fineSdf[idx]) * Self.invFineScale
+                        let mergedF = max(-1.0, min(1.0, (oldFSdf * oldFW + tsdf * wAdd) / totalFW))
+                        fineSdf[idx] = Int16(mergedF * Self.fineScale)
+                        fineWeight[idx] = UInt8(min(240.0, totalFW))
+                    } else {
+                        let oldW = Float(weight[idx])
+                        let totalW = oldW + wAdd
+                        sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / totalW
+                        weight[idx] = UInt8(min(240.0, totalW))
+                    }
 
                     if gx < minB.x { minB.x = gx }
                     if gy < minB.y { minB.y = gy }
@@ -272,6 +299,7 @@ final class TSDFMesher {
         }
     }
 
+    // Tự động ghép Lần 1 + Lần 2: nơi nào Lần 2 đo lệch >= 0.5 mm (0.0005 m) sẽ SỬA ĐÈ hoàn toàn mesh cũ
     func makeSnapshot() -> TSDFSnapshot? {
         guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else {
             return nil
@@ -292,9 +320,41 @@ final class TSDFMesher {
             for y in y0..<y1 {
                 let dBase = (dzBase + (y - y0)) * sx
                 let sBase = (szBase + y) * n + x0
-                for dx in 0..<sx {
-                    subSdf[dBase + dx] = sdf[sBase + dx]
-                    subWeight[dBase + dx] = weight[sBase + dx]
+                if !isFineMode {
+                    for dx in 0..<sx {
+                        subSdf[dBase + dx] = sdf[sBase + dx]
+                        subWeight[dBase + dx] = weight[sBase + dx]
+                    }
+                } else {
+                    for dx in 0..<sx {
+                        let sIdx = sBase + dx
+                        let dIdx = dBase + dx
+                        let cw = weight[sIdx]
+                        let cs = sdf[sIdx]
+                        let fw = fineWeight[sIdx]
+                        if fw >= 20 {
+                            let fs = Float(fineSdf[sIdx]) * Self.invFineScale
+                            if cw == 0 {
+                                subSdf[dIdx] = fs
+                                subWeight[dIdx] = fw
+                            } else {
+                                let diff = abs(fs - cs) * truncFront
+                                if diff >= 0.0005 {
+                                    // Lệch >= 0.5 mm: sửa đè trực tiếp bằng dữ liệu Lần 2
+                                    subSdf[dIdx] = fs
+                                } else if diff >= 0.00025 {
+                                    let t = (diff - 0.00025) / 0.00025
+                                    subSdf[dIdx] = cs * (1.0 - t) + fs * t
+                                } else {
+                                    subSdf[dIdx] = (cs * Float(cw) + fs * Float(fw)) / Float(Int(cw) + Int(fw))
+                                }
+                                subWeight[dIdx] = max(cw, fw)
+                            }
+                        } else {
+                            subSdf[dIdx] = cs
+                            subWeight[dIdx] = cw
+                        }
+                    }
                 }
             }
         }
@@ -310,12 +370,12 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 16, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 16,
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 12,
                             smoothPasses: Int = 1, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
