@@ -338,6 +338,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
     private var currentDepthLimit: Float = 450
     private var currentPhase: ScanPhase = .idle
     private var frame = 0
+    private var rayLUTX: [Float] = []
+    private var rayLUTY: [Float] = []
+    private var rayLUTW = 0
+    private var rayLUTH = 0
+    private var filtDepth: [Float] = []
+    private var filtW = 0
+    private var filtH = 0
 
     // Chuyển đổi giữa hệ tọa độ camera (+X phải, +Y xuống, +Z tới) và SceneKit (+X phải, +Y lên, -Z tới)
     private let flipMat = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
@@ -577,6 +584,65 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
     }
 
+    private func ensureRayLUT(w: Int, h: Int, cal: AVCameraCalibrationData) {
+        if rayLUTW == w && rayLUTH == h && rayLUTX.count == w * h { return }
+        let refW = Float(cal.intrinsicMatrixReferenceDimensions.width)
+        let refH = Float(cal.intrinsicMatrixReferenceDimensions.height)
+        guard refW > 0, refH > 0 else { return }
+
+        let k = cal.intrinsicMatrix
+        let fxRef = k[0][0], fyRef = k[1][1], cxRef = k[2][0], cyRef = k[2][1]
+        let sx = Float(w) / refW
+        let sy = Float(h) / refH
+
+        var invTable: [Float] = []
+        if let data = cal.inverseLensDistortionLookupTable {
+            invTable = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        }
+        let distCenter = SIMD2<Float>(Float(cal.lensDistortionCenter.x), Float(cal.lensDistortionCenter.y))
+        let dxMax = max(distCenter.x, refW - distCenter.x)
+        let dyMax = max(distCenter.y, refH - distCenter.y)
+        let maxRadius = sqrt(dxMax * dxMax + dyMax * dyMax)
+
+        let total = w * h
+        rayLUTX = [Float](repeating: 0, count: total)
+        rayLUTY = [Float](repeating: 0, count: total)
+
+        let hasTable = invTable.count > 1 && maxRadius > 1e-3
+        let countMinus1 = Float(invTable.count - 1)
+
+        for y in 0..<h {
+            let pyRef = (Float(y) + 0.5) / sy
+            let rowBase = y * w
+            for x in 0..<w {
+                let pxRef = (Float(x) + 0.5) / sx
+                var rx = pxRef
+                var ry = pyRef
+                if hasTable {
+                    let vx = pxRef - distCenter.x
+                    let vy = pyRef - distCenter.y
+                    let r = sqrt(vx * vx + vy * vy)
+                    let mag: Float
+                    if r < maxRadius {
+                        let scaled = r * countMinus1 / maxRadius
+                        let idx = min(invTable.count - 2, max(0, Int(floor(scaled))))
+                        let frac = scaled - Float(idx)
+                        mag = (1.0 - frac) * invTable[idx] + frac * invTable[idx + 1]
+                    } else {
+                        mag = invTable[invTable.count - 1]
+                    }
+                    let safeMag = abs(mag) < 0.35 ? mag : 0
+                    rx = distCenter.x + vx * (1.0 + safeMag)
+                    ry = distCenter.y + vy * (1.0 + safeMag)
+                }
+                rayLUTX[rowBase + x] = (rx - cxRef) / fxRef
+                rayLUTY[rowBase + x] = (ry - cyRef) / fyRef
+            }
+        }
+        rayLUTW = w
+        rayLUTH = h
+    }
+
     func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
                          timestamp: CMTime, connection: AVCaptureConnection) {
         if currentPhase == .finished { return }
@@ -590,6 +656,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let row = CVPixelBufferGetBytesPerRow(map)
 
+        ensureRayLUT(w: w, h: h, cal: cal)
+
         let k = cal.intrinsicMatrix
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
@@ -597,27 +665,87 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let lo: Float = 0.14
         let hi = currentDepthLimit / 1000
 
+        @inline(__always)
         func depthAt(_ x: Int, _ y: Int) -> Float {
             base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)[x]
         }
+        @inline(__always)
         func point(_ x: Int, _ y: Int, _ z: Float) -> SIMD3<Float> {
-            SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
+            let idx = y * w + x
+            return SIMD3(rayLUTX[idx] * z, rayLUTY[idx] * z, z)
+        }
+
+        let hw = w / 2, hh = h / 2
+        if filtW != hw || filtH != hh || filtDepth.count != hw * hh {
+            filtDepth = [Float](repeating: 0, count: hw * hh)
+            filtW = hw
+            filtH = hh
+        }
+        if hw > 2 && hh > 2 {
+            for hx in 0..<hw {
+                filtDepth[hx] = 0
+                filtDepth[(hh - 1) * hw + hx] = 0
+            }
+            for hy in 0..<hh {
+                filtDepth[hy * hw] = 0
+                filtDepth[hy * hw + (hw - 1)] = 0
+            }
+            for hy in 1..<(hh - 1) {
+                let y = hy * 2
+                let fRow = hy * hw
+                for hx in 1..<(hw - 1) {
+                    let x = hx * 2
+                    let zc = depthAt(x, y)
+                    guard zc > lo, zc < hi else {
+                        filtDepth[fRow + hx] = 0
+                        continue
+                    }
+                    var sumZ: Float = 0
+                    var sumW: Float = 0
+                    for dy in -1...1 {
+                        let wy: Float = (dy == 0) ? 2.0 : 1.0
+                        let yy = y + dy
+                        for dx in -1...1 {
+                            let wx: Float = (dx == 0) ? 2.0 : 1.0
+                            let zn = depthAt(x + dx, yy)
+                            guard zn > lo, zn < hi else { continue }
+                            let dz = zn - zc
+                            if abs(dz) < 0.003 {
+                                let wgt = wx * wy / (1.0 + dz * dz * 250000.0)
+                                sumZ += zn * wgt
+                                sumW += wgt
+                            }
+                        }
+                    }
+                    filtDepth[fRow + hx] = sumW > 0 ? (sumZ / sumW) : zc
+                }
+            }
         }
 
         var samples: [Sample] = []
         samples.reserveCapacity(20000)
-        for y in stride(from: 2, to: h - 2, by: 2) {
-            for x in stride(from: 2, to: w - 2, by: 2) {
-                let z = depthAt(x, y)
-                guard z > lo, z < hi else { continue }
-                let p = point(x, y, z)
-                guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
-                let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
-                var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
-                                                  point(x, y + 2, d) - point(x, y - 2, c)))
-                if simd_dot(n, p) > 0 { n = -n }
-                if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+        if hw > 2 && hh > 2 {
+            for hy in 1..<(hh - 1) {
+                let y = hy * 2
+                let fRow = hy * hw
+                for hx in 1..<(hw - 1) {
+                    let x = hx * 2
+                    let z = filtDepth[fRow + hx]
+                    guard z > lo, z < hi else { continue }
+                    let p = point(x, y, z)
+                    guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
+                    let a = filtDepth[fRow + hx - 1]
+                    let b = filtDepth[fRow + hx + 1]
+                    let c = filtDepth[fRow - hw + hx]
+                    let d = filtDepth[fRow + hw + hx]
+                    guard a > lo, b > lo, c > lo, d > lo,
+                          abs(a - z) < 0.005, abs(b - z) < 0.005,
+                          abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
+                    var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
+                                                      point(x, y + 2, d) - point(x, y - 2, c)))
+                    if simd_dot(n, p) > 0 { n = -n }
+                    if -simd_dot(n, simd_normalize(p)) > 0.34 { samples.append(Sample(p: p, n: n)) }
+                }
             }
         }
 
@@ -650,8 +778,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     pred.columns.0.y - pose.columns.0.y,
                     pred.columns.0.z - pose.columns.0.z
                 ))
-                let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
-                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h) : nil)
+                let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi)
+                    ?? (rotDiff > 0.02 ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi) : nil)
                 if let res {
                     pose = res.pose
                     lastQuat = qNow
@@ -672,7 +800,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     var recovered = false
                     if let verify = pendingVerifyPose {
                         pendingVerifyPose = nil
-                        if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h),
+                        if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi),
                            confirmed.rms < 0.0018, confirmed.inlierRatio >= 0.58, confirmed.count >= 220 {
                             pose = confirmed.pose
                             lastQuat = qNow
@@ -688,7 +816,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         var bestRatio: Float = 0
                         var bestRms: Float = .greatestFiniteMagnitude
                         for cand in cands {
-                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, wideCapture: true),
+                            if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi, wideCapture: true),
                                fit.rms < 0.0017, fit.inlierRatio >= 0.60, fit.count >= 250 {
                                 if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
                                     bestPose = fit.pose
@@ -829,15 +957,22 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         }
     }
 
-    // ICP point-to-plane coarse-to-fine chuẩn efd34a0 trên tập điểm 3.5mm (tối đa 28k điểm)
+    // ICP point-to-plane Frame-to-Model TSDF Raycast (có fallback icpCloud khi khởi tạo / wideCapture)
     private func align(_ samples: [Sample], initPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
+                       maxDepth: Float,
                        wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, count: Int)? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
 
         func projectRef(using camPose: simd_float4x4) {
+            if !wideCapture {
+                let hits = mesher.raycast(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
+                                          gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
+                                          outRef: &ref)
+                if hits >= 150 { return }
+            }
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
             let camPos = SIMD3<Float>(camPose.columns.3.x, camPose.columns.3.y, camPose.columns.3.z)

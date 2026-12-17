@@ -152,6 +152,185 @@ final class TSDFMesher {
         }
     }
 
+    /// Frame-to-Model TSDF Raycasting (chuẩn KinectFusion): bắn tia xuyên khối TSDF tạo bản đồ đỉnh + pháp tuyến tham chiếu sạch nhiễu.
+    @discardableResult
+    func raycast(camPose: simd_float4x4,
+                 fx: Float, fy: Float, cx: Float, cy: Float,
+                 gw: Int, gh: Int,
+                 minDepth: Float, maxDepth: Float,
+                 outRef: inout [Sample?]) -> Int {
+        let totalPixels = gw * gh
+        if outRef.count != totalPixels {
+            outRef = [Sample?](repeating: nil, count: totalPixels)
+        } else {
+            for i in 0..<totalPixels { outRef[i] = nil }
+        }
+        guard initialized, minB.x < maxB.x, minB.y < maxB.y, minB.z < maxB.z else { return 0 }
+
+        let n1 = n - 1
+        let n2 = n - 2
+        let strideZ = n * n
+        let invVoxel = 1.0 / voxelSize
+        let stepFine = voxelSize * 0.8
+        let stepEmpty = voxelSize * 2.0
+
+        let boxMin = origin + SIMD3<Float>(Float(max(1, minB.x)), Float(max(1, minB.y)), Float(max(1, minB.z))) * voxelSize
+        let boxMax = origin + SIMD3<Float>(Float(min(n2, maxB.x)), Float(min(n2, maxB.y)), Float(min(n2, maxB.z))) * voxelSize
+
+        let camPos = SIMD3<Float>(camPose.columns.3.x, camPose.columns.3.y, camPose.columns.3.z)
+        let r0 = SIMD3<Float>(camPose.columns.0.x, camPose.columns.0.y, camPose.columns.0.z)
+        let r1 = SIMD3<Float>(camPose.columns.1.x, camPose.columns.1.y, camPose.columns.1.z)
+        let r2 = SIMD3<Float>(camPose.columns.2.x, camPose.columns.2.y, camPose.columns.2.z)
+
+        var hits = 0
+        sdf.withUnsafeBufferPointer { sdfBuf in
+            weight.withUnsafeBufferPointer { wBuf in
+                guard let sPtr = sdfBuf.baseAddress, let wPtr = wBuf.baseAddress else { return }
+
+                @inline(__always)
+                func sampleTrilinear(_ fxv: Float, _ fyv: Float, _ fzv: Float) -> Float? {
+                    let ix = Int(floor(fxv)), iy = Int(floor(fyv)), iz = Int(floor(fzv))
+                    guard ix >= 1, ix < n2, iy >= 1, iy < n2, iz >= 1, iz < n2 else { return nil }
+                    let tx = fxv - Float(ix), ty = fyv - Float(iy), tz = fzv - Float(iz)
+                    let i000 = iz * strideZ + iy * n + ix
+                    let i100 = i000 + 1
+                    let i010 = i000 + n
+                    let i110 = i010 + 1
+                    let i001 = i000 + strideZ
+                    let i101 = i001 + 1
+                    let i011 = i010 + strideZ
+                    let i111 = i011 + 1
+                    guard wPtr[i000] >= 4, wPtr[i100] >= 4, wPtr[i010] >= 4, wPtr[i110] >= 4,
+                          wPtr[i001] >= 4, wPtr[i101] >= 4, wPtr[i011] >= 4, wPtr[i111] >= 4 else {
+                        return nil
+                    }
+                    let c00 = sPtr[i000] * (1 - tx) + sPtr[i100] * tx
+                    let c10 = sPtr[i010] * (1 - tx) + sPtr[i110] * tx
+                    let c01 = sPtr[i001] * (1 - tx) + sPtr[i101] * tx
+                    let c11 = sPtr[i011] * (1 - tx) + sPtr[i111] * tx
+                    let c0 = c00 * (1 - ty) + c10 * ty
+                    let c1 = c01 * (1 - ty) + c11 * ty
+                    return c0 * (1 - tz) + c1 * tz
+                }
+
+                for v in 0..<gh {
+                    let py = Float(v) * 4.0 + 2.0
+                    let nyCam = (py - cy) / fy
+                    let rowOut = v * gw
+                    for u in 0..<gw {
+                        let px = Float(u) * 4.0 + 2.0
+                        let dCam = simd_normalize(SIMD3<Float>((px - cx) / fx, nyCam, 1.0))
+                        let dWorld = r0 * dCam.x + r1 * dCam.y + r2 * dCam.z
+
+                        var tEnter = minDepth
+                        var tExit = maxDepth
+
+                        if abs(dWorld.x) < 1e-7 {
+                            if camPos.x < boxMin.x || camPos.x > boxMax.x { continue }
+                        } else {
+                            let invD = 1.0 / dWorld.x
+                            let t0 = (boxMin.x - camPos.x) * invD
+                            let t1 = (boxMax.x - camPos.x) * invD
+                            tEnter = max(tEnter, min(t0, t1))
+                            tExit = min(tExit, max(t0, t1))
+                        }
+
+                        if abs(dWorld.y) < 1e-7 {
+                            if camPos.y < boxMin.y || camPos.y > boxMax.y { continue }
+                        } else {
+                            let invD = 1.0 / dWorld.y
+                            let t0 = (boxMin.y - camPos.y) * invD
+                            let t1 = (boxMax.y - camPos.y) * invD
+                            tEnter = max(tEnter, min(t0, t1))
+                            tExit = min(tExit, max(t0, t1))
+                        }
+
+                        if abs(dWorld.z) < 1e-7 {
+                            if camPos.z < boxMin.z || camPos.z > boxMax.z { continue }
+                        } else {
+                            let invD = 1.0 / dWorld.z
+                            let t0 = (boxMin.z - camPos.z) * invD
+                            let t1 = (boxMax.z - camPos.z) * invD
+                            tEnter = max(tEnter, min(t0, t1))
+                            tExit = min(tExit, max(t0, t1))
+                        }
+
+                        guard tEnter < tExit else { continue }
+
+                        var t = tEnter
+                        var prevValid = false
+                        var prevS: Float = 1.0
+                        var prevT: Float = tEnter
+
+                        while t < tExit {
+                            let pt = camPos + dWorld * t
+                            let gx = Int(floor((pt.x - origin.x) * invVoxel))
+                            let gy = Int(floor((pt.y - origin.y) * invVoxel))
+                            let gz = Int(floor((pt.z - origin.z) * invVoxel))
+
+                            if gx < 1 || gx >= n1 || gy < 1 || gy >= n1 || gz < 1 || gz >= n1 {
+                                prevValid = false
+                                t += stepEmpty
+                                continue
+                            }
+
+                            let idx = gz * strideZ + gy * n + gx
+                            if wPtr[idx] < 4 {
+                                prevValid = false
+                                t += stepEmpty
+                                continue
+                            }
+
+                            let s = sPtr[idx]
+                            if s <= 0 {
+                                if prevValid && prevS > 0 {
+                                    let tHit = prevT + (prevS / (prevS - s)) * (t - prevT)
+                                    let pHit = camPos + dWorld * tHit
+                                    let hx = (pHit.x - origin.x) * invVoxel
+                                    let hy = (pHit.y - origin.y) * invVoxel
+                                    let hz = (pHit.z - origin.z) * invVoxel
+
+                                    var grad: SIMD3<Float>?
+                                    if let sxP = sampleTrilinear(hx + 1.0, hy, hz),
+                                       let sxM = sampleTrilinear(hx - 1.0, hy, hz),
+                                       let syP = sampleTrilinear(hx, hy + 1.0, hz),
+                                       let syM = sampleTrilinear(hx, hy - 1.0, hz),
+                                       let szP = sampleTrilinear(hx, hy, hz + 1.0),
+                                       let szM = sampleTrilinear(hx, hy, hz - 1.0) {
+                                        grad = SIMD3<Float>(sxP - sxM, syP - syM, szP - szM)
+                                    } else if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
+                                        grad = SIMD3<Float>(
+                                            sPtr[idx + 1] - sPtr[idx - 1],
+                                            sPtr[idx + n] - sPtr[idx - n],
+                                            sPtr[idx + strideZ] - sPtr[idx - strideZ]
+                                        )
+                                    }
+
+                                    if let g = grad {
+                                        let gLen = simd_length(g)
+                                        if gLen > 1e-5 {
+                                            var nrm = g / gLen
+                                            if simd_dot(nrm, dWorld) > 0 { nrm = -nrm }
+                                            outRef[rowOut + u] = Sample(p: pHit, n: nrm)
+                                            hits += 1
+                                        }
+                                    }
+                                }
+                                break
+                            } else {
+                                prevS = s
+                                prevT = t
+                                prevValid = true
+                                t += (s > 0.5) ? max(stepFine, s * truncFront * 0.65) : stepFine
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return hits
+    }
+
     private func copySubVolume(x0: Int, x1: Int, y0: Int, y1: Int, z0: Int, z1: Int) -> TSDFSnapshot? {
         let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
         guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
