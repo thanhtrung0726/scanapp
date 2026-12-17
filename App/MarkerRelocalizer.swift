@@ -394,7 +394,7 @@ final class MarkerRelocalizer {
                 for dy: Int32 in -1...1 {
                     for dx: Int32 in -1...1 {
                         if let rn = relocGrid[SIMD3<Int32>(rk.x + dx, rk.y + dy, rk.z + dz)],
-                           simd_dot(nw, rn) > 0.50 {
+                           simd_dot(nw, rn) > 0.68 {
                             matched = true
                             break outer
                         }
@@ -590,7 +590,7 @@ final class MarkerRelocalizer {
                                 SIMD4(t, 1)
                             ))
                             let cons = surfaceConsensus(pose: mat, samples: samples)
-                            if cons.ratio >= 0.20 {
+                            if cons.ratio >= 0.35 {
                                 candidates.append((mat, cons.hits))
                             }
                         }
@@ -629,7 +629,7 @@ final class MarkerRelocalizer {
                             SIMD4(t, 1)
                         ))
                         let cons = surfaceConsensus(pose: mat, samples: samples)
-                        if cons.ratio >= 0.25 {
+                        if cons.ratio >= 0.38 {
                             candidates.append((mat, cons.hits))
                         }
                     }
