@@ -513,9 +513,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             self.meshQueue.async {
                 var finalCellMap: [Int32] = []
-                let finalMesh = snap.map {
+                let rawMesh = snap.map {
                     TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2, cellMap: &finalCellMap)
                 } ?? MeshData()
+                let finalMesh = TSDFMesher.removeSmallIslands(rawMesh)
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
                     var sum = SIMD3<Float>()
@@ -606,7 +607,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
         let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
-        let lo: Float = 0.08
+        let lo: Float = 0.12
         let hi = currentDepthLimit / 1000
 
         func depthAt(_ x: Int, _ y: Int) -> Float {
@@ -638,7 +639,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
 
         var message = currentPhase == .scanning
-            ? "Đưa vật vào khung (8–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
+            ? "Đưa vật vào khung (12–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
             : (model.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
         if currentPhase == .scanning && samples.count > 200 {
@@ -719,7 +720,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let now = CACurrentMediaTime()
         if currentPhase == .scanning && !isMeshing && mesher.hasDirtyChunks && (now - lastMeshFinishTime >= liveInterval) {
-            let dirtyBatch = mesher.popDirtyChunkSnapshots(maxCount: 6)
+            let dirtyBatch = mesher.popDirtyChunkSnapshots(maxCount: 10)
             if !dirtyBatch.isEmpty {
                 isMeshing = true
                 let gen = scanGeneration
@@ -992,7 +993,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 2)
+                lastMesh = TSDFMesher.removeSmallIslands(mesher.extractMesh(minWeight: 12, smoothPasses: 2))
             }
             guard !lastMesh.indices.isEmpty else {
                 if !silent {

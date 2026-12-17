@@ -139,22 +139,25 @@ final class TSDFMesher {
                 if gx >= 1 && gx < n1 && gy >= 1 && gy < n1 && gz >= 1 && gz < n1 {
                     let idx = (gz * n + gy) * n + gx
                     let oldW = Float(weight[idx])
-                    if oldW < 240.0 {
-                        let tsdf = max(-1.0, min(1.0, -d / truncFront))
-                        let newW = min(240.0, oldW + wAdd)
-                        sdf[idx] = (sdf[idx] * oldW + tsdf * wAdd) / newW
-                        weight[idx] = UInt8(newW)
+                    let oldSdf = sdf[idx]
+                    let tsdf = max(-1.0, min(1.0, -d / truncFront))
+                    let totalW = oldW + wAdd
+                    let newSdf = (oldSdf * oldW + tsdf * wAdd) / totalW
+                    let newW = min(180.0, totalW)
+                    sdf[idx] = newSdf
+                    weight[idx] = UInt8(newW)
 
-                        if gx < minB.x { minB.x = gx }
-                        if gy < minB.y { minB.y = gy }
-                        if gz < minB.z { minB.z = gz }
-                        if gx > maxB.x { maxB.x = gx }
-                        if gy > maxB.y { maxB.y = gy }
-                        if gz > maxB.z { maxB.z = gz }
+                    if gx < minB.x { minB.x = gx }
+                    if gy < minB.y { minB.y = gy }
+                    if gz < minB.z { minB.z = gz }
+                    if gx > maxB.x { maxB.x = gx }
+                    if gy > maxB.y { maxB.y = gy }
+                    if gz > maxB.z { maxB.z = gz }
 
-                        let cx0 = max(0, (gx - 1) >> 5), cx1 = min(cpa - 1, (gx + 2) >> 5)
-                        let cy0 = max(0, (gy - 1) >> 5), cy1 = min(cpa - 1, (gy + 2) >> 5)
-                        let cz0 = max(0, (gz - 1) >> 5), cz1 = min(cpa - 1, (gz + 2) >> 5)
+                    if (oldW < 12.0 && newW >= 12.0) || abs(newSdf - oldSdf) > 0.02 {
+                        let cx0 = max(0, (gx - 3) >> 5), cx1 = min(cpa - 1, (gx + 4) >> 5)
+                        let cy0 = max(0, (gy - 3) >> 5), cy1 = min(cpa - 1, (gy + 4) >> 5)
+                        let cz0 = max(0, (gz - 3) >> 5), cz1 = min(cpa - 1, (gz + 4) >> 5)
                         for cz in cz0...cz1 {
                             let czBase = cz * cpa
                             for cy in cy0...cy1 {
@@ -220,7 +223,7 @@ final class TSDFMesher {
         )
     }
 
-    func popDirtyChunkSnapshots(maxCount: Int = 6) -> [(id: Int, snap: TSDFSnapshot)] {
+    func popDirtyChunkSnapshots(maxCount: Int = 10) -> [(id: Int, snap: TSDFSnapshot)] {
         guard initialized, dirtyCount > 0 else { return [] }
         var result: [(id: Int, snap: TSDFSnapshot)] = []
         result.reserveCapacity(maxCount)
@@ -238,9 +241,9 @@ final class TSDFMesher {
             let cy = (cid / cpa) % cpa
             let cz = cid / (cpa * cpa)
 
-            let x0 = max(0, cx * cs - 2), x1 = min(n, (cx + 1) * cs + 1)
-            let y0 = max(0, cy * cs - 2), y1 = min(n, (cy + 1) * cs + 1)
-            let z0 = max(0, cz * cs - 2), z1 = min(n, (cz + 1) * cs + 1)
+            let x0 = max(0, cx * cs - 4), x1 = min(n, (cx + 1) * cs + 3)
+            let y0 = max(0, cy * cs - 4), y1 = min(n, (cy + 1) * cs + 3)
+            let z0 = max(0, cz * cs - 4), z1 = min(n, (cz + 1) * cs + 3)
             let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
             let qx0 = max(1, cx * cs - x0), qx1 = min(sx - 1, (cx + 1) * cs - x0)
             let qy0 = max(1, cy * cs - y0), qy1 = min(sy - 1, (cy + 1) * cs - y0)
@@ -307,10 +310,6 @@ final class TSDFMesher {
         let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
         guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
 
-        let trackPins = snap.isChunk && smoothPasses > 0
-        var pinned: [Bool] = []
-        if trackPins { pinned.reserveCapacity(32768) }
-
         var cornerSdf = [Float](repeating: 0, count: 8)
         for z in 1..<(sz - 1) {
             for y in 1..<(sy - 1) {
@@ -355,34 +354,51 @@ final class TSDFMesher {
                     cellMap[idx] = Int32(vertices.count)
                     vertices.append(worldPos)
                     normals.append(nrm)
-                    if trackPins {
-                        let isBorder = (x <= qx0 || x >= qx1 - 1 || y <= qy0 || y >= qy1 - 1 || z <= qz0 || z >= qz1 - 1)
-                        pinned.append(isBorder)
-                    }
                 }
             }
         }
 
         if vertices.isEmpty { return MeshData() }
 
-        var indices: [Int32] = []
-        indices.reserveCapacity(vertices.count * 6)
+        var allIndices: [Int32] = []
+        allIndices.reserveCapacity(vertices.count * 6)
+        var ownedIndices: [Int32] = []
+        if snap.isChunk { ownedIndices.reserveCapacity(vertices.count * 4) }
+
         @inline(__always)
-        func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool) {
+        func emitQuad(_ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flipOrder: Bool, owned: Bool) {
             guard a >= 0, b >= 0, c >= 0, d >= 0 else { return }
             if flipOrder {
-                indices.append(a); indices.append(c); indices.append(b)
-                indices.append(a); indices.append(d); indices.append(c)
+                allIndices.append(a); allIndices.append(c); allIndices.append(b)
+                allIndices.append(a); allIndices.append(d); allIndices.append(c)
+                if owned {
+                    ownedIndices.append(a); ownedIndices.append(c); ownedIndices.append(b)
+                    ownedIndices.append(a); ownedIndices.append(d); ownedIndices.append(c)
+                }
             } else {
-                indices.append(a); indices.append(b); indices.append(c)
-                indices.append(a); indices.append(c); indices.append(d)
+                allIndices.append(a); allIndices.append(b); allIndices.append(c)
+                allIndices.append(a); allIndices.append(c); allIndices.append(d)
+                if owned {
+                    ownedIndices.append(a); ownedIndices.append(b); ownedIndices.append(c)
+                    ownedIndices.append(a); ownedIndices.append(c); ownedIndices.append(d)
+                }
             }
         }
 
-        for z in qz0..<qz1 {
-            for y in qy0..<qy1 {
+        let zStart = snap.isChunk ? 1 : qz0
+        let zEnd = snap.isChunk ? (sz - 1) : qz1
+        let yStart = snap.isChunk ? 1 : qy0
+        let yEnd = snap.isChunk ? (sy - 1) : qy1
+        let xStart = snap.isChunk ? 1 : qx0
+        let xEnd = snap.isChunk ? (sx - 1) : qx1
+
+        for z in zStart..<zEnd {
+            let inZ = !snap.isChunk || (z >= qz0 && z < qz1)
+            for y in yStart..<yEnd {
+                let inYZ = inZ && (!snap.isChunk || (y >= qy0 && y < qy1))
                 let rowBase = (z * sy + y) * sx
-                for x in qx0..<qx1 {
+                for x in xStart..<xEnd {
+                    let owned = snap.isChunk && inYZ && (x >= qx0 && x < qx1)
                     let idx = rowBase + x
                     let s0 = snap.sdf[idx]
 
@@ -394,7 +410,8 @@ final class TSDFMesher {
                             cellMap[((z - 1) * sy + y) * sx + x],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[(z * sy + (y - 1)) * sx + x],
-                            flipOrder: s0 >= 0
+                            flipOrder: s0 >= 0,
+                            owned: owned
                         )
                     }
 
@@ -406,7 +423,8 @@ final class TSDFMesher {
                             cellMap[(z * sy + y) * sx + (x - 1)],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[((z - 1) * sy + y) * sx + x],
-                            flipOrder: s0 >= 0
+                            flipOrder: s0 >= 0,
+                            owned: owned
                         )
                     }
 
@@ -418,26 +436,30 @@ final class TSDFMesher {
                             cellMap[(z * sy + (y - 1)) * sx + x],
                             cellMap[(z * sy + y) * sx + x],
                             cellMap[(z * sy + y) * sx + (x - 1)],
-                            flipOrder: s0 >= 0
+                            flipOrder: s0 >= 0,
+                            owned: owned
                         )
                     }
                 }
             }
         }
 
-        if indices.isEmpty { return MeshData() }
+        if allIndices.isEmpty { return MeshData() }
+        if snap.isChunk && ownedIndices.isEmpty { return MeshData() }
 
-        var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
+        var mesh = MeshData(vertices: vertices, normals: normals, indices: allIndices)
         if smoothPasses > 0 {
-            smooth(&mesh, passes: smoothPasses, pinned: pinned)
+            smooth(&mesh, passes: smoothPasses)
         } else {
             recomputeNormals(&mesh)
+        }
+        if snap.isChunk {
+            mesh.indices = ownedIndices
         }
         return mesh
     }
 
     private static func taubinStep(_ mesh: inout MeshData, factor: Float,
-                                   pinned: [Bool],
                                    sum: inout [SIMD3<Float>], cnt: inout [Float]) {
         let vCount = mesh.vertices.count
         for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
@@ -451,7 +473,6 @@ final class TSDFMesher {
             sum[i2] += p0 + p1; cnt[i2] += 2
         }
         for i in 0..<vCount where cnt[i] > 0 {
-            if !pinned.isEmpty && pinned[i] { continue }
             let avg = sum[i] / cnt[i]
             mesh.vertices[i] += factor * (avg - mesh.vertices[i])
         }
@@ -477,17 +498,96 @@ final class TSDFMesher {
         }
     }
 
-    private static func smooth(_ mesh: inout MeshData, passes: Int, pinned: [Bool]) {
+    private static func smooth(_ mesh: inout MeshData, passes: Int) {
         let vCount = mesh.vertices.count
         var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         var cnt = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.40, pinned: pinned, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.42, pinned: pinned, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
         }
 
         recomputeNormals(&mesh)
+    }
+
+    static func removeSmallIslands(_ mesh: MeshData, minRatio: Float = 0.02) -> MeshData {
+        let triCount = mesh.indices.count / 3
+        let vCount = mesh.vertices.count
+        guard triCount > 0, vCount > 0 else { return mesh }
+
+        var parent = Array(0..<vCount)
+        var rank = [UInt8](repeating: 0, count: vCount)
+
+        @inline(__always)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r { r = parent[r] }
+            var cur = x
+            while cur != r {
+                let nxt = parent[cur]
+                parent[cur] = r
+                cur = nxt
+            }
+            return r
+        }
+
+        @inline(__always)
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra == rb { return }
+            if rank[ra] < rank[rb] {
+                parent[ra] = rb
+            } else if rank[ra] > rank[rb] {
+                parent[rb] = ra
+            } else {
+                parent[rb] = ra
+                rank[ra] += 1
+            }
+        }
+
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let i0 = Int(mesh.indices[k])
+            let i1 = Int(mesh.indices[k + 1])
+            let i2 = Int(mesh.indices[k + 2])
+            unite(i0, i1)
+            unite(i0, i2)
+        }
+
+        var compTris = [Int](repeating: 0, count: vCount)
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let root = find(Int(mesh.indices[k]))
+            compTris[root] += 1
+        }
+
+        var maxTris = 0
+        for c in compTris where c > maxTris { maxTris = c }
+        let threshold = min(maxTris, max(100, Int(Float(triCount) * minRatio)))
+
+        var remap = [Int32](repeating: -1, count: vCount)
+        var outVerts: [SIMD3<Float>] = []
+        var outNorms: [SIMD3<Float>] = []
+        var outIdx: [Int32] = []
+        outVerts.reserveCapacity(vCount)
+        outNorms.reserveCapacity(vCount)
+        outIdx.reserveCapacity(mesh.indices.count)
+
+        for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+            let root = find(Int(mesh.indices[k]))
+            guard compTris[root] >= threshold else { continue }
+            for offset in 0..<3 {
+                let vi = Int(mesh.indices[k + offset])
+                if remap[vi] < 0 {
+                    remap[vi] = Int32(outVerts.count)
+                    outVerts.append(mesh.vertices[vi])
+                    outNorms.append(mesh.normals[vi])
+                }
+                outIdx.append(remap[vi])
+            }
+        }
+
+        guard !outIdx.isEmpty else { return mesh }
+        return MeshData(vertices: outVerts, normals: outNorms, indices: outIdx)
     }
 
     static func makeSceneGeometry(_ mesh: MeshData,
