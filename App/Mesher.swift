@@ -20,17 +20,18 @@ struct TSDFSnapshot {
 }
 
 final class TSDFMesher {
-    // 204^3 x 1.5 mm = 30.6 cm cube (~51 MB RAM, khớp mật độ tia TrueDepth stride 2 tới 40 cm, không rỗ)
-    let n = 204
-    let voxelSize: Float = 0.0015
-    let truncFront: Float = 0.006 // 6.0 mm khắc khoảng trống phía trước (mở khe & góc khuất)
-    let truncBack: Float = 0.003  // 3.0 mm phía sau mặt (2.0 x voxelSize, kín 8 góc tuyệt đối)
+    // Một bộ đệm tái sử dụng tối đa 232^3 (~62 MB RAM) cho cả Lần 1 (thô 192^3) và Lần 2 (mịn 232^3)
+    let maxN = 232
+    private(set) var n = 192
+    private(set) var voxelSize: Float = 0.0016
+    private(set) var truncFront: Float = 0.0064
+    private(set) var truncBack: Float = 0.0032
 
     private var sdf: [Float]
     private var weight: [UInt8]
     private var origin = SIMD3<Float>()
     private var initialized = false
-    private var minB = SIMD3<Int>(repeating: 204)
+    private var minB = SIMD3<Int>(repeating: 192)
     private var maxB = SIMD3<Int>(repeating: 0)
 
     private static let cubeEdges: [(Int, Int)] = [
@@ -45,7 +46,7 @@ final class TSDFMesher {
     ]
 
     init() {
-        let total = n * n * n
+        let total = maxN * maxN * maxN
         sdf = [Float](repeating: 1.0, count: total)
         weight = [UInt8](repeating: 0, count: total)
     }
@@ -72,6 +73,146 @@ final class TSDFMesher {
         maxB = SIMD3<Int>(repeating: 0)
     }
 
+    func configureCoarse() {
+        reset()
+        n = 192
+        voxelSize = 0.0016     // 1.6 mm -> 30.7 cm cube cho Lần 1 quét toàn khối nhanh & chắc
+        truncFront = 0.0064
+        truncBack = 0.0032
+        minB = SIMD3<Int>(repeating: n)
+        maxB = SIMD3<Int>(repeating: 0)
+    }
+
+    // Tự động lấy khung Lần 1, phóng mượt lên lưới mịn 232^3 (0.95-1.25 mm) làm nền để Lần 2 bồi chi tiết
+    func prepareFineFromCoarse() -> Bool {
+        guard let coarseSnap = makeSnapshot() else { return false }
+        let oldTruncFront = truncFront
+        let csx = coarseSnap.x1 - coarseSnap.x0
+        let csy = coarseSnap.y1 - coarseSnap.y0
+        let csz = coarseSnap.z1 - coarseSnap.z0
+
+        var wMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var wMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var foundCount = 0
+
+        for z in 0..<csz {
+            let zOff = z * csy
+            for y in 0..<csy {
+                let rowOff = (zOff + y) * csx
+                for x in 0..<csx {
+                    let ci = rowOff + x
+                    if coarseSnap.weight[ci] >= 14 && abs(coarseSnap.sdf[ci]) < 0.85 {
+                        let wp = coarseSnap.origin + SIMD3<Float>(
+                            Float(coarseSnap.x0 + x),
+                            Float(coarseSnap.y0 + y),
+                            Float(coarseSnap.z0 + z)
+                        ) * coarseSnap.voxelSize
+                        wMin = simd_min(wMin, wp)
+                        wMax = simd_max(wMax, wp)
+                        foundCount += 1
+                    }
+                }
+            }
+        }
+        guard foundCount > 50 else { return false }
+
+        let boxCenter = (wMin + wMax) * 0.5
+        let maxSpan = max(wMax.x - wMin.x, max(wMax.y - wMin.y, wMax.z - wMin.z)) + 0.050
+
+        reset()
+
+        n = maxN
+        voxelSize = max(0.00095, min(0.00125, maxSpan / Float(maxN)))
+        truncFront = 4.0 * voxelSize
+        truncBack = 2.0 * voxelSize
+        origin = boxCenter - SIMD3<Float>(repeating: Float(maxN) * voxelSize * 0.5)
+        initialized = true
+        minB = SIMD3<Int>(repeating: maxN)
+        maxB = SIMD3<Int>(repeating: 0)
+
+        let coarseMinW = coarseSnap.origin + SIMD3<Float>(
+            Float(coarseSnap.x0), Float(coarseSnap.y0), Float(coarseSnap.z0)
+        ) * coarseSnap.voxelSize
+        let coarseMaxW = coarseSnap.origin + SIMD3<Float>(
+            Float(coarseSnap.x1 - 1), Float(coarseSnap.y1 - 1), Float(coarseSnap.z1 - 1)
+        ) * coarseSnap.voxelSize
+
+        let invVoxel = 1.0 / voxelSize
+        let fx0 = max(1, Int(floor((coarseMinW.x - origin.x) * invVoxel)))
+        let fx1 = min(n - 2, Int(ceil((coarseMaxW.x - origin.x) * invVoxel)))
+        let fy0 = max(1, Int(floor((coarseMinW.y - origin.y) * invVoxel)))
+        let fy1 = min(n - 2, Int(ceil((coarseMaxW.y - origin.y) * invVoxel)))
+        let fz0 = max(1, Int(floor((coarseMinW.z - origin.z) * invVoxel)))
+        let fz1 = min(n - 2, Int(ceil((coarseMaxW.z - origin.z) * invVoxel)))
+        guard fx0 <= fx1 && fy0 <= fy1 && fz0 <= fz1 else { return false }
+
+        let sdfScale = oldTruncFront / truncFront
+        let invCoarse = 1.0 / coarseSnap.voxelSize
+        let cOff = SIMD3<Float>(Float(coarseSnap.x0), Float(coarseSnap.y0), Float(coarseSnap.z0))
+
+        for fz in fz0...fz1 {
+            let zWorld = origin.z + Float(fz) * voxelSize
+            let czf = (zWorld - coarseSnap.origin.z) * invCoarse - cOff.z
+            let iz = Int(floor(czf))
+            guard iz >= 0 && iz + 1 < csz else { continue }
+            let tz = czf - Float(iz)
+
+            for fy in fy0...fy1 {
+                let yWorld = origin.y + Float(fy) * voxelSize
+                let cyf = (yWorld - coarseSnap.origin.y) * invCoarse - cOff.y
+                let iy = Int(floor(cyf))
+                guard iy >= 0 && iy + 1 < csy else { continue }
+                let ty = cyf - Float(iy)
+
+                let rowBase = (fz * n + fy) * n
+                let c00Base = (iz * csy + iy) * csx
+                let c01Base = (iz * csy + iy + 1) * csx
+                let c10Base = ((iz + 1) * csy + iy) * csx
+                let c11Base = ((iz + 1) * csy + iy + 1) * csx
+
+                for fx in fx0...fx1 {
+                    let xWorld = origin.x + Float(fx) * voxelSize
+                    let cxf = (xWorld - coarseSnap.origin.x) * invCoarse - cOff.x
+                    let ix = Int(floor(cxf))
+                    guard ix >= 0 && ix + 1 < csx else { continue }
+                    let tx = cxf - Float(ix)
+
+                    let i000 = c00Base + ix, i100 = i000 + 1
+                    let i010 = c01Base + ix, i110 = i010 + 1
+                    let i001 = c10Base + ix, i101 = i001 + 1
+                    let i011 = c11Base + ix, i111 = i011 + 1
+
+                    guard coarseSnap.weight[i000] >= 12 && coarseSnap.weight[i100] >= 12 &&
+                          coarseSnap.weight[i010] >= 12 && coarseSnap.weight[i110] >= 12 &&
+                          coarseSnap.weight[i001] >= 12 && coarseSnap.weight[i101] >= 12 &&
+                          coarseSnap.weight[i011] >= 12 && coarseSnap.weight[i111] >= 12 else { continue }
+
+                    let s00 = coarseSnap.sdf[i000] * (1 - tx) + coarseSnap.sdf[i100] * tx
+                    let s10 = coarseSnap.sdf[i010] * (1 - tx) + coarseSnap.sdf[i110] * tx
+                    let s01 = coarseSnap.sdf[i001] * (1 - tx) + coarseSnap.sdf[i101] * tx
+                    let s11 = coarseSnap.sdf[i011] * (1 - tx) + coarseSnap.sdf[i111] * tx
+                    let s0 = s00 * (1 - ty) + s10 * ty
+                    let s1 = s01 * (1 - ty) + s11 * ty
+                    let interp = (s0 * (1 - tz) + s1 * tz) * sdfScale
+
+                    let fIdx = rowBase + fx
+                    sdf[fIdx] = max(-1.0, min(1.0, interp))
+                    // Trọng số hạt giống mềm (18): vùng chưa quét lại giữ nguyên bản thô, vùng Lần 2 quét tới sẽ đè chi tiết mịn áp đảo
+                    weight[fIdx] = 18
+
+                    if fx < minB.x { minB.x = fx }
+                    if fy < minB.y { minB.y = fy }
+                    if fz < minB.z { minB.z = fz }
+                    if fx > maxB.x { maxB.x = fx }
+                    if fy > maxB.y { maxB.y = fy }
+                    if fz > maxB.z { maxB.z = fz }
+                }
+            }
+        }
+
+        return minB.x < maxB.x
+    }
+
     func integrate(samples: [Sample], pose: simd_float4x4) {
         guard !samples.isEmpty else { return }
 
@@ -91,7 +232,7 @@ final class TSDFMesher {
 
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
-        let step: Float = 0.0012
+        let step: Float = 0.78 * voxelSize
 
         for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
@@ -169,12 +310,12 @@ final class TSDFMesher {
         )
     }
 
-    func extractMesh(minWeight: UInt8 = 24, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 16, smoothPasses: Int = 2, filterDust: Bool = true) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses, filterDust: filterDust)
     }
 
-    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 24,
+    static func extractMesh(from snap: TSDFSnapshot, minWeight: UInt8 = 16,
                             smoothPasses: Int = 1, filterDust: Bool = false) -> MeshData {
         let sx = snap.x1 - snap.x0
         let sy = snap.y1 - snap.y0
