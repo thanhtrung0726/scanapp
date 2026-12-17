@@ -655,7 +655,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             CVPixelBufferLockBaseAddress(vb, .readOnly)
             if let rawY = CVPixelBufferGetBaseAddressOfPlane(vb, 0) {
                 lockedVideo = vb
-                yBase = rawY.assumingMemoryBound(to: UInt8.self)
+                yBase = UnsafePointer(rawY.assumingMemoryBound(to: UInt8.self))
                 vw = CVPixelBufferGetWidthOfPlane(vb, 0)
                 vh = CVPixelBufferGetHeightOfPlane(vb, 0)
                 yRow = CVPixelBufferGetBytesPerRowOfPlane(vb, 0)
