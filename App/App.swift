@@ -514,7 +514,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
             self.meshQueue.async {
                 var finalCellMap: [Int32] = []
                 let finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 3, cellMap: &finalCellMap)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 12, smoothPasses: 2, cellMap: &finalCellMap)
                 } ?? MeshData()
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -606,7 +606,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
         let yfov = 2.0 * atan(Double(h) / (2.0 * Double(fy))) * 180.0 / .pi
-        let lo: Float = 0.06
+        let lo: Float = 0.08
         let hi = currentDepthLimit / 1000
 
         func depthAt(_ x: Int, _ y: Int) -> Float {
@@ -623,9 +623,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let z = depthAt(x, y)
                 guard z > lo, z < hi else { continue }
                 let p = point(x, y, z)
-                guard abs(p.x) < 0.16, abs(p.y) < 0.16 else { continue }
+                guard abs(p.x) < 0.145, abs(p.y) < 0.145 else { continue }
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y), c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.008, abs(b - z) < 0.008, abs(c - z) < 0.008, abs(d - z) < 0.008 else { continue }
+                guard abs(a - z) < 0.005, abs(b - z) < 0.005, abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
                 var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
                                                   point(x, y + 2, d) - point(x, y - 2, c)))
                 if simd_dot(n, p) > 0 { n = -n }
@@ -638,15 +638,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let thermalNote = (thermal == .serious || thermal == .critical) ? " • Máy nóng" : ""
 
         var message = currentPhase == .scanning
-            ? "Đưa vật vào khung (6–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
+            ? "Đưa vật vào khung (8–\(Int(currentDepthLimit / 10)) cm)" + thermalNote
             : (model.isEmpty ? "Xem trước: \(samples.count) điểm" : "Đã dừng: \(lastMesh.indices.count / 3) mặt")
 
-        if currentPhase == .scanning && samples.count > 150 {
+        if currentPhase == .scanning && samples.count > 200 {
             let qNow = currentQuat()
             if model.isEmpty {
                 goodFrameCount = 1
-                fuse(samples, offset: 0)
-                mesher.integrate(samples: samples, pose: pose, maxRays: 8000, offset: 0)
+                fuse(samples)
+                mesher.integrate(samples: samples, pose: pose)
                 lastQuat = qNow
                 if !isRelocBusy {
                     scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
@@ -666,10 +666,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     lastQuat = qNow
                     lostFrames = 0
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
-                    if res.rms < 0.0025 { fuse(samples, offset: frame) }
+                    if res.rms < 0.0025 { fuse(samples) }
                     if res.rms < 0.0022 {
                         goodFrameCount += 1
-                        mesher.integrate(samples: samples, pose: pose, maxRays: 8000, offset: goodFrameCount)
+                        mesher.integrate(samples: samples, pose: pose)
                         if goodFrameCount % 10 == 1 && !isRelocBusy {
                             scheduleRelocUpdate(samples: samples, pose: pose, gen: scanGeneration)
                         }
@@ -683,7 +683,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         pendingRelocCandidates.removeAll(keepingCapacity: true)
                         for cand in cands {
                             if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, wideCapture: true),
-                               fit.rms < 0.0028, fit.inlierRatio >= 0.28 {
+                               fit.rms < 0.0020, fit.inlierRatio >= 0.45 {
                                 pose = fit.pose
                                 lastQuat = qNow
                                 lostFrames = 0
@@ -727,8 +727,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                     var built: [(id: Int, geo: SCNGeometry?, triCount: Int)] = []
                     built.reserveCapacity(dirtyBatch.count)
                     for item in dirtyBatch {
-                        let mesh = TSDFMesher.extractMesh(from: item.snap, minWeight: 8, smoothPasses: 0, cellMap: &self.meshCellMap)
-                        let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.92)
+                        let mesh = TSDFMesher.extractMesh(from: item.snap, minWeight: 12, smoothPasses: 1, cellMap: &self.meshCellMap)
+                        let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                         built.append((item.id, geo, mesh.indices.count / 3))
                     }
                     DispatchQueue.main.async {
@@ -868,10 +868,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         var rms: Float = 1
         var count = 0
         let totalIters = wideCapture ? 10 : 8
-        let minPairs = wideCapture ? 80 : 50
+        let minPairs = wideCapture ? 100 : 80
         let maxRms: Float = wideCapture ? 0.0028 : 0.003
-        let sampleStep = max(4, samples.count / 1200)
-        let checkedCount = max(1, (samples.count + sampleStep - 1) / sampleStep)
+        let checkedCount = max(1, (samples.count + 3) / 4)
 
         for iter in 0..<totalIters {
             if wideCapture {
@@ -886,7 +885,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             var center = SIMD3<Float>(), pairs: [(SIMD3<Float>, Sample)] = []
             pairs.reserveCapacity(checkedCount + 1)
-            for j in stride(from: 0, to: samples.count, by: sampleStep) {
+            for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
                 let qc = toCam * SIMD4(q, 1)
@@ -947,12 +946,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         return (rms, t, inlierRatio)
     }
 
-    private func fuse(_ samples: [Sample], offset: Int = 0) {
-        guard !samples.isEmpty else { return }
-        let step = max(1, samples.count / 4000)
-        let start = abs(offset) % step
-        for j in stride(from: start, to: samples.count, by: step) {
-            let s = samples[j]
+    private func fuse(_ samples: [Sample]) {
+        for s in samples {
             let p4 = pose * SIMD4(s.p, 1), n4 = pose * SIMD4(s.n, 0)
             let p = SIMD3(p4.x, p4.y, p4.z)
             let n = SIMD3(n4.x, n4.y, n4.z)
@@ -997,7 +992,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         if f == .stl || f == .obj {
             if lastMesh.indices.isEmpty {
-                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 3)
+                lastMesh = mesher.extractMesh(minWeight: 12, smoothPasses: 2)
             }
             guard !lastMesh.indices.isEmpty else {
                 if !silent {

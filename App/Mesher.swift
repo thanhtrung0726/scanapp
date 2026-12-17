@@ -16,6 +16,7 @@ struct TSDFSnapshot {
     let qx0: Int, qx1: Int
     let qy0: Int, qy1: Int
     let qz0: Int, qz1: Int
+    let isChunk: Bool
     let sdf: [Float]
     let weight: [UInt8]
 }
@@ -42,15 +43,15 @@ final class TSDFMesher {
     private var chunkCursor = 0
     var hasDirtyChunks: Bool { dirtyCount > 0 }
 
-    private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.92)
+    private static let liveMaterial: SCNMaterial = makeMaterial(alpha: 0.90)
     private static let finalMaterial: SCNMaterial = makeMaterial(alpha: 1.0)
 
     private static func makeMaterial(alpha: CGFloat) -> SCNMaterial {
         let mat = SCNMaterial()
-        mat.lightingModel = .blinn
+        mat.lightingModel = .physicallyBased
         mat.diffuse.contents = UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: alpha)
-        mat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
-        mat.shininess = 0.25
+        mat.roughness.contents = 0.40
+        mat.metalness.contents = 0.0
         mat.isDoubleSided = true
         return mat
     }
@@ -97,7 +98,7 @@ final class TSDFMesher {
         chunkCursor = 0
     }
 
-    func integrate(samples: [Sample], pose: simd_float4x4, maxRays: Int = 8000, offset: Int = 0) {
+    func integrate(samples: [Sample], pose: simd_float4x4) {
         guard !samples.isEmpty else { return }
 
         if !initialized {
@@ -115,12 +116,9 @@ final class TSDFMesher {
         let invVoxel = 1.0 / voxelSize
         let n1 = n - 1
         let step: Float = 0.0012
-        let sampleStep = max(1, samples.count / max(1, maxRays))
-        let startIdx = abs(offset) % sampleStep
         let cpa = Self.chunksPerAxis
 
-        for j in stride(from: startIdx, to: samples.count, by: sampleStep) {
-            let s = samples[j]
+        for s in samples {
             let p4 = pose * SIMD4(s.p, 1)
             let pWorld = SIMD3(p4.x, p4.y, p4.z)
             let delta = pWorld - camPos
@@ -178,7 +176,8 @@ final class TSDFMesher {
     }
 
     private func copySubVolume(x0: Int, x1: Int, y0: Int, y1: Int, z0: Int, z1: Int,
-                               qx0: Int, qx1: Int, qy0: Int, qy1: Int, qz0: Int, qz1: Int) -> TSDFSnapshot? {
+                               qx0: Int, qx1: Int, qy0: Int, qy1: Int, qz0: Int, qz1: Int,
+                               isChunk: Bool) -> TSDFSnapshot? {
         let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
         guard sx >= 4, sy >= 4, sz >= 4 else { return nil }
         let count = sx * sy * sz
@@ -215,6 +214,7 @@ final class TSDFMesher {
             qx0: qx0, qx1: qx1,
             qy0: qy0, qy1: qy1,
             qz0: qz0, qz1: qz1,
+            isChunk: isChunk,
             sdf: subSdf,
             weight: subWeight
         )
@@ -248,7 +248,8 @@ final class TSDFMesher {
 
             if qx0 < qx1, qy0 < qy1, qz0 < qz1,
                let snap = copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
-                                        qx0: qx0, qx1: qx1, qy0: qy0, qy1: qy1, qz0: qz0, qz1: qz1) {
+                                        qx0: qx0, qx1: qx1, qy0: qy0, qy1: qy1, qz0: qz0, qz1: qz1,
+                                        isChunk: true) {
                 result.append((cid, snap))
                 if result.count >= maxCount { break }
             }
@@ -265,10 +266,11 @@ final class TSDFMesher {
         let z0 = max(0, minB.z - 1), z1 = min(n, maxB.z + 2)
         let sx = x1 - x0, sy = y1 - y0, sz = z1 - z0
         return copySubVolume(x0: x0, x1: x1, y0: y0, y1: y1, z0: z0, z1: z1,
-                             qx0: 1, qx1: sx - 1, qy0: 1, qy1: sy - 1, qz0: 1, qz1: sz - 1)
+                             qx0: 1, qx1: sx - 1, qy0: 1, qy1: sy - 1, qz0: 1, qz1: sz - 1,
+                             isChunk: false)
     }
 
-    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 3) -> MeshData {
+    func extractMesh(minWeight: UInt8 = 12, smoothPasses: Int = 2) -> MeshData {
         guard let snap = makeSnapshot() else { return MeshData() }
         return Self.extractMesh(from: snap, minWeight: minWeight, smoothPasses: smoothPasses)
     }
@@ -299,6 +301,15 @@ final class TSDFMesher {
                 }
             }
         }
+
+        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
+        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
+        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
+        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
+
+        let trackPins = snap.isChunk && smoothPasses > 0
+        var pinned: [Bool] = []
+        if trackPins { pinned.reserveCapacity(32768) }
 
         var cornerSdf = [Float](repeating: 0, count: 8)
         for z in 1..<(sz - 1) {
@@ -344,6 +355,10 @@ final class TSDFMesher {
                     cellMap[idx] = Int32(vertices.count)
                     vertices.append(worldPos)
                     normals.append(nrm)
+                    if trackPins {
+                        let isBorder = (x <= qx0 || x >= qx1 - 1 || y <= qy0 || y >= qy1 - 1 || z <= qz0 || z >= qz1 - 1)
+                        pinned.append(isBorder)
+                    }
                 }
             }
         }
@@ -363,11 +378,6 @@ final class TSDFMesher {
                 indices.append(a); indices.append(c); indices.append(d)
             }
         }
-
-        let qz0 = max(1, snap.qz0), qz1 = min(sz - 1, snap.qz1)
-        let qy0 = max(1, snap.qy0), qy1 = min(sy - 1, snap.qy1)
-        let qx0 = max(1, snap.qx0), qx1 = min(sx - 1, snap.qx1)
-        guard qz0 < qz1, qy0 < qy1, qx0 < qx1 else { return MeshData() }
 
         for z in qz0..<qz1 {
             for y in qy0..<qy1 {
@@ -419,12 +429,15 @@ final class TSDFMesher {
 
         var mesh = MeshData(vertices: vertices, normals: normals, indices: indices)
         if smoothPasses > 0 {
-            smooth(&mesh, passes: smoothPasses)
+            smooth(&mesh, passes: smoothPasses, pinned: pinned)
+        } else {
+            recomputeNormals(&mesh)
         }
         return mesh
     }
 
     private static func taubinStep(_ mesh: inout MeshData, factor: Float,
+                                   pinned: [Bool],
                                    sum: inout [SIMD3<Float>], cnt: inout [Float]) {
         let vCount = mesh.vertices.count
         for i in 0..<vCount { sum[i] = SIMD3<Float>(); cnt[i] = 0 }
@@ -438,21 +451,14 @@ final class TSDFMesher {
             sum[i2] += p0 + p1; cnt[i2] += 2
         }
         for i in 0..<vCount where cnt[i] > 0 {
+            if !pinned.isEmpty && pinned[i] { continue }
             let avg = sum[i] / cnt[i]
             mesh.vertices[i] += factor * (avg - mesh.vertices[i])
         }
     }
 
-    private static func smooth(_ mesh: inout MeshData, passes: Int) {
+    private static func recomputeNormals(_ mesh: inout MeshData) {
         let vCount = mesh.vertices.count
-        var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
-        var cnt = [Float](repeating: 0, count: vCount)
-
-        for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.42, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.44, sum: &sum, cnt: &cnt)
-        }
-
         var nSum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
         for k in stride(from: 0, to: mesh.indices.count, by: 3) {
             let i0 = Int(mesh.indices[k])
@@ -469,6 +475,19 @@ final class TSDFMesher {
                 mesh.normals[i] = nSum[i] / len
             }
         }
+    }
+
+    private static func smooth(_ mesh: inout MeshData, passes: Int, pinned: [Bool]) {
+        let vCount = mesh.vertices.count
+        var sum = [SIMD3<Float>](repeating: SIMD3<Float>(), count: vCount)
+        var cnt = [Float](repeating: 0, count: vCount)
+
+        for _ in 0..<passes {
+            taubinStep(&mesh, factor: 0.40, pinned: pinned, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.42, pinned: pinned, sum: &sum, cnt: &cnt)
+        }
+
+        recomputeNormals(&mesh)
     }
 
     static func makeSceneGeometry(_ mesh: MeshData,
