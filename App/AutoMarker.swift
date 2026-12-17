@@ -104,10 +104,11 @@ final class AutoMarkerTracker {
                       let nU = normalAt(x, y - 2, viewDir: pC),
                       let nD = normalAt(x, y + 2, viewDir: pC) else { continue }
 
-                let meanRing = (point(x - 4, y, zl4) + point(x + 4, y, zr4)
-                              + point(x, y - 4, zu4) + point(x, y + 4, zd4)
-                              + point(x - 3, y - 3, zul3) + point(x + 3, y - 3, zur3)
-                              + point(x - 3, y + 3, zdl3) + point(x + 3, y + 3, zdr3)) * 0.125
+                let ringHV: SIMD3<Float> = point(x - 4, y, zl4) + point(x + 4, y, zr4)
+                                         + point(x, y - 4, zu4) + point(x, y + 4, zd4)
+                let ringDiag: SIMD3<Float> = point(x - 3, y - 3, zul3) + point(x + 3, y - 3, zur3)
+                                           + point(x - 3, y + 3, zdl3) + point(x + 3, y + 3, zdr3)
+                let meanRing: SIMD3<Float> = (ringHV + ringDiag) * 0.125
 
                 let curvMm = simd_dot(meanRing - pC, nC) * 1000.0
                 let dotSum = simd_dot(nC, nL) + simd_dot(nC, nR) + simd_dot(nC, nU) + simd_dot(nC, nD)
@@ -326,10 +327,10 @@ final class AutoMarkerTracker {
             let p = cand.pose
             var isDup = false
             for u in unique {
-                let trace = p.columns.0.x * u.columns.0.x + p.columns.0.y * u.columns.0.y + p.columns.0.z * u.columns.0.z
-                          + p.columns.1.x * u.columns.1.x + p.columns.1.y * u.columns.1.y + p.columns.1.z * u.columns.1.z
-                          + p.columns.2.x * u.columns.2.x + p.columns.2.y * u.columns.2.y + p.columns.2.z * u.columns.2.z
-                let ang = acos(max(-1.0, min(1.0, (trace - 1.0) * 0.5)))
+                let t0: Float = p.columns.0.x * u.columns.0.x + p.columns.0.y * u.columns.0.y + p.columns.0.z * u.columns.0.z
+                let t1: Float = p.columns.1.x * u.columns.1.x + p.columns.1.y * u.columns.1.y + p.columns.1.z * u.columns.1.z
+                let t2: Float = p.columns.2.x * u.columns.2.x + p.columns.2.y * u.columns.2.y + p.columns.2.z * u.columns.2.z
+                let ang = acos(max(Float(-1.0), min(Float(1.0), ((t0 + t1 + t2) - 1.0) * 0.5)))
                 let dist = simd_distance(SIMD3(p.columns.3.x, p.columns.3.y, p.columns.3.z),
                                          SIMD3(u.columns.3.x, u.columns.3.y, u.columns.3.z))
                 if ang < 0.15 && dist < 0.02 {
