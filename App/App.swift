@@ -515,10 +515,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minWeight: 12, minObs: 2, smoothPasses: 3, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minWeight: 12, minObs: 2, smoothPasses: 8, filterDust: true)
                 } ?? MeshData()
                 if finalMesh.indices.isEmpty, let snap {
-                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, minObs: 1, smoothPasses: 3, filterDust: true)
+                    finalMesh = TSDFMesher.extractMesh(from: snap, minWeight: 6, minObs: 1, smoothPasses: 8, filterDust: true)
                 }
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -642,9 +642,33 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let xyMax: Float = 0.19
 
         @inline(__always)
-        func depthAt(_ x: Int, _ y: Int) -> Float {
+        func rawDepth(_ x: Int, _ y: Int) -> Float {
             base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)[x]
         }
+        // Lọc song phương 5x5 (chỉ tại pixel chẵn): khử gợn mà không làm nhòe cạnh
+        var smoothDepth = [Float](repeating: 0, count: w * h)
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in stride(from: 0, to: w, by: 2) {
+                let z = rawDepth(x, y)
+                guard z.isFinite, z > 0 else { continue }
+                var sum: Float = 0, total: Float = 0
+                for dy in -2...2 {
+                    for dx in -2...2 {
+                        let u = x + dx, v = y + dy
+                        guard u >= 0, v >= 0, u < w, v < h else { continue }
+                        let q = rawDepth(u, v)
+                        let diff = (q - z) / 0.0025      // chênh > vài mm coi là cạnh
+                        guard q.isFinite, abs(diff) < 2 else { continue }
+                        let weight = (1 - diff * diff / 4) / Float(1 + dx * dx + dy * dy)
+                        sum += q * weight
+                        total += weight
+                    }
+                }
+                smoothDepth[y * w + x] = sum / total
+            }
+        }
+        @inline(__always)
+        func depthAt(_ x: Int, _ y: Int) -> Float { smoothDepth[y * w + x] }
         @inline(__always)
         func point(_ x: Int, _ y: Int, _ z: Float) -> SIMD3<Float> {
             SIMD3((Float(x) - cx) * z / fx, (Float(y) - cy) * z / fy, z)
@@ -726,7 +750,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                         isRelocking = false
                         lostFrames = 0
                         skipStreak = 0
-                        relockWarmup = 1
+                        relockWarmup = 3
                         frameAlert = isTooFarNow ? .tooFar(Int(hiLimitMm)) : .none
                         message = "Đã tự khớp lại bằng marker — tiếp tục quét!"
                     } else {
@@ -762,6 +786,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                                 pose = rp
                                 rms = rr
                                 prevFramePose = rp
+                                relockWarmup = 3
                             } else {
                                 pose = savedPose
                             }
@@ -791,7 +816,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                             message = "Quá xa (> \(Int(hiLimitMm)) mm) · khóa \(lockPercent)%"
                         } else {
                             // Chỉ tích hợp khung CHẤT LƯỢNG CAO: bám sát mô hình, ít sai số, di chuyển đủ chậm
-                            let good = steady && rms < 0.0020 && lastAlignRatio >= 0.15
+                            let good = steady && rms < 0.0018 && lastAlignRatio >= 0.45
                             if good {
                                 fuseICP(scanSamples)
                                 markerTracker.integrate(live: liveMarkers, pose: pose)
@@ -1186,7 +1211,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            lastMesh = mesher.extractMesh(minWeight: 12, minObs: 2, smoothPasses: 3, filterDust: true)
+            lastMesh = mesher.extractMesh(minWeight: 12, minObs: 2, smoothPasses: 8, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
             if !silent {

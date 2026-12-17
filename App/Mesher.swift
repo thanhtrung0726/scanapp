@@ -150,8 +150,7 @@ final class TSDFMesher {
                 lastIdx = idx
 
                 let st = state[idx]
-                // Voxel đã khóa: tuyệt đối không bị sửa nữa (không nhòe, không lệch khi xoay/nhắm mắt)
-                if st & TSDFMesher.lockBit != 0 { continue }
+                let locked = st & TSDFMesher.lockBit != 0
 
                 // Khoảng cách có dấu CHÍNH XÁC từ điểm lưới tới mặt phẳng tiếp tuyến (không còn nhiễu do vị trí lấy mẫu)
                 let lattice = SIMD3<Float>(Float(gx), Float(gy), Float(gz)) * voxelSize + origin
@@ -160,13 +159,16 @@ final class TSDFMesher {
                 let tsdf = max(Float(-1), min(Float(1), sdfm * invTrunc))
 
                 let oldW = Float(weight[idx])
-                let totalW = oldW + wAdd
                 let mean = sdf[idx]
                 let dv = tsdf - mean
+                // Khóa mềm: bỏ giá trị lệch > 1.5 mm, giá trị gần đúng chỉ tinh chỉnh rất nhẹ
+                if locked && abs(dv) > 0.25 { continue }
+                let wa = locked ? wAdd * 0.25 : wAdd
+                let totalW = oldW + wa
                 let newMean: Float
                 if oldW > 0 {
-                    newMean = mean + dv * (wAdd / totalW)
-                    m2[idx] += wAdd * dv * (tsdf - newMean)
+                    newMean = mean + dv * (wa / totalW)
+                    m2[idx] += wa * dv * (tsdf - newMean)
                 } else {
                     newMean = tsdf
                 }
@@ -177,14 +179,14 @@ final class TSDFMesher {
                     stamp[idx] = curStamp
                     var k = st & TSDFMesher.countMask
                     if k < 127 { k += 1 }
-                    state[idx] = k
+                    state[idx] = k | (st & TSDFMesher.lockBit)
 
                     // KHÓA THEO ĐỒNG THUẬN: nhiều khung hình độc lập cùng cho một giá trị -> chốt bề mặt
-                    if goodAngle && k >= 4 && abs(newMean) <= 0.5 {
+                    if !locked && goodAngle && k >= 10 && abs(newMean) <= 0.5 {
                         let wv = max(Float(1), min(Float(240), totalW))
                         let variance = max(Float(0), m2[idx]) / wv
                         let sdMm = variance.squareRoot() * truncFront * 1000.0
-                        if (k >= 4 && sdMm <= 0.55) || (k >= 8 && sdMm <= 0.90) || k >= 14 {
+                        if sdMm <= 0.70 || (k >= 24 && sdMm <= 1.0) {
                             state[idx] = k | TSDFMesher.lockBit
                             lockedVoxels += 1
                         }
@@ -503,8 +505,8 @@ final class TSDFMesher {
         var cnt = [Float](repeating: 0, count: vCount)
 
         for _ in 0..<passes {
-            taubinStep(&mesh, factor: 0.40, sum: &sum, cnt: &cnt)
-            taubinStep(&mesh, factor: -0.42, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: 0.50, sum: &sum, cnt: &cnt)
+            taubinStep(&mesh, factor: -0.53, sum: &sum, cnt: &cnt)
         }
 
         recomputeNormals(&mesh)
