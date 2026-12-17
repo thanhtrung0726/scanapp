@@ -483,21 +483,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         queue.async {
             self.currentPhase = .finished
-            let snap = self.mesher.makeSnapshot(downsample: 1)
+            let snap = self.mesher.makeSnapshot()
             let gen = self.scanGeneration
             DispatchQueue.main.async {
                 self.liveNode.geometry = nil
                 self.alert = .none
-                self.status = "Đang hoàn thiện mesh 1 mm..."
+                self.status = "Đang hoàn thiện mesh mịn..."
             }
 
             self.meshQueue.async {
                 var finalMesh = snap.map {
-                    TSDFMesher.extractMesh(from: $0, minObs: 4, minWeight: 10, smoothPasses: 3, filterDust: true)
+                    TSDFMesher.extractMesh(from: $0, minObs: 4, minAvgWeight: 10, smoothPasses: 2, filterDust: true)
                 } ?? MeshData()
                 // Dự phòng nếu người dùng bấm dừng quá nhanh (< 1 giây) trước khi đủ 4 lượt quét
                 if finalMesh.indices.isEmpty, let snap {
-                    finalMesh = TSDFMesher.extractMesh(from: snap, minObs: 2, minWeight: 5, smoothPasses: 2, filterDust: true)
+                    finalMesh = TSDFMesher.extractMesh(from: snap, minObs: 2, minAvgWeight: 4, smoothPasses: 2, filterDust: true)
                 }
                 var centerScn = SIMD3<Float>()
                 if !finalMesh.vertices.isEmpty {
@@ -602,24 +602,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
                 let z = depthAt(x, y)
                 guard z > lo, z <= hi else { continue }
 
-                // Lọc nhảy độ sâu 1 pixel (>= 2.0 mm): triệt tiêu điểm bay trên mép khe hở > 2 mm
+                // Lọc điểm bay qua vách sâu nhưng KHÔNG đục lỗ bề mặt cong/nghiêng
                 let zl = depthAt(x - 1, y), zr = depthAt(x + 1, y)
                 let zu = depthAt(x, y - 1), zd = depthAt(x, y + 1)
-                guard abs(zl - z) < 0.0020, abs(zr - z) < 0.0020,
-                      abs(zu - z) < 0.0020, abs(zd - z) < 0.0020 else { continue }
+                guard abs(zl - z) < 0.0028, abs(zr - z) < 0.0028,
+                      abs(zu - z) < 0.0028, abs(zd - z) < 0.0028 else { continue }
 
-                // Tính pháp tuyến bằng khoảng cách 2 pixel (ổn định nhiễu IR)
+                // Tính pháp tuyến bằng khoảng cách 2 pixel (ổn định nhiễu IR như bản efd34a0)
                 let a = depthAt(x - 2, y), b = depthAt(x + 2, y)
                 let c = depthAt(x, y - 2), d = depthAt(x, y + 2)
-                guard abs(a - z) < 0.0036, abs(b - z) < 0.0036,
-                      abs(c - z) < 0.0036, abs(d - z) < 0.0036 else { continue }
+                guard abs(a - z) < 0.0046, abs(b - z) < 0.0046,
+                      abs(c - z) < 0.0046, abs(d - z) < 0.0046 else { continue }
 
-                // Trung bình vi mô cực chặt (< 1.0 mm) để mịn mà không làm tròn góc nhỏ 1.5 mm
+                // Trung bình vi mô đồng phẳng giúp mặt sáp cực mịn
                 var zAvg = z, zW: Float = 1.0
-                if abs(zl - z) < 0.0010 { zAvg += zl; zW += 1.0 }
-                if abs(zr - z) < 0.0010 { zAvg += zr; zW += 1.0 }
-                if abs(zu - z) < 0.0010 { zAvg += zu; zW += 1.0 }
-                if abs(zd - z) < 0.0010 { zAvg += zd; zW += 1.0 }
+                if abs(zl - z) < 0.0018 { zAvg += zl; zW += 1.0 }
+                if abs(zr - z) < 0.0018 { zAvg += zr; zW += 1.0 }
+                if abs(zu - z) < 0.0018 { zAvg += zu; zW += 1.0 }
+                if abs(zd - z) < 0.0018 { zAvg += zd; zW += 1.0 }
 
                 let p = point(x, y, zAvg / zW)
                 guard abs(p.x) < 0.19, abs(p.y) < 0.19 else { continue }
@@ -742,34 +742,35 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
 
         let currentEye = flipMat * pose * flipMat
 
-        // Điểm xanh lá trực tiếp: hiện khi xem trước, và hiện điểm thưa nhẹ khi đang quét để thấy vùng đang gom tia IR
-        let showLivePoints = (frame % 3 == 0) && (currentPhase == .idle || (currentPhase == .scanning && frameAlert == .none))
+        // Điểm xem trước chỉ hiện khi idle (hoặc nửa giây đầu chưa có mesh) để lúc quét chỉ có lớp sáp xanh mịn
+        let showLivePoints = (frame % 3 == 0) && (currentPhase == .idle || (currentPhase == .scanning && lastMesh.indices.isEmpty && frameAlert == .none))
         var liveGeo: SCNGeometry?
         if showLivePoints {
             let ptsSource = scanSamples
             if !ptsSource.isEmpty {
-                let step = currentPhase == .idle ? 1 : max(2, ptsSource.count / 1100)
                 var live: [SIMD3<Float>] = []
-                live.reserveCapacity(ptsSource.count / step + 1)
-                for idx in stride(from: 0, to: ptsSource.count, by: step) {
-                    let p4 = pose * SIMD4(ptsSource[idx].p, 1)
+                live.reserveCapacity(ptsSource.count)
+                for s in ptsSource {
+                    let p4 = pose * SIMD4(s.p, 1)
                     live.append(flip(SIMD3(p4.x, p4.y, p4.z)))
                 }
-                let alpha: CGFloat = currentPhase == .idle ? 0.85 : 0.45
-                liveGeo = cloud(live, UIColor(red: 0.30, green: 0.95, blue: 0.55, alpha: alpha))
+                liveGeo = cloud(live, UIColor(red: 0.22, green: 0.85, blue: 0.45, alpha: 0.85))
             }
         }
 
-        // Dựng lưới sáp live (chỉ nối vùng đã nhận >= 3 lượt IR, hạ mẫu 2 mm để luôn mượt 30 fps)
-        if currentPhase == .scanning && !isMeshing && frame % 6 == 0, let snap = mesher.makeSnapshot(downsample: 2) {
+        // Dựng lưới sáp live nguyên độ phân giải 1:1 (chỉ hiện vùng đã nhận >= 3 lượt IR, mượt liền không vỡ mảng)
+        if currentPhase == .scanning && !isMeshing && frame % 8 == 0, let snap = mesher.makeSnapshot() {
             isMeshing = true
             let gen = scanGeneration
             meshQueue.async {
-                let mesh = TSDFMesher.extractMesh(from: snap, minObs: 3, minWeight: 7, smoothPasses: 1, filterDust: false)
-                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.92)
+                let mesh = TSDFMesher.extractMesh(from: snap, minObs: 3, minAvgWeight: 7, smoothPasses: 1, filterDust: false)
+                let geo = TSDFMesher.makeSceneGeometry(mesh, flip: { self.flip($0) }, alpha: 0.90)
                 DispatchQueue.main.async {
                     guard self.phase == .scanning else { return }
-                    if let geo { self.modelNode.geometry = geo }
+                    if let geo {
+                        self.liveNode.geometry = nil
+                        self.modelNode.geometry = geo
+                    }
                 }
                 self.queue.async {
                     if self.scanGeneration == gen {
@@ -993,7 +994,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDepthDataOutputDelegat
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
         if lastMesh.indices.isEmpty {
-            lastMesh = mesher.extractMesh(minObs: 4, minWeight: 10, smoothPasses: 3, filterDust: true)
+            lastMesh = mesher.extractMesh(minObs: 4, minAvgWeight: 10, smoothPasses: 2, filterDust: true)
         }
         guard !lastMesh.vertices.isEmpty else {
             DispatchQueue.main.async { self.status = "Chưa có dữ liệu để xuất" }
