@@ -24,9 +24,9 @@ struct VisualKeyframe {
 /// Tạo Visual-3D Marker từ ảnh xám thực tế (FAST-9 + Harris + rBRIEF xoay bất biến) và định vị lại 6-DoF
 /// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) khi mất bám.
 final class MarkerRelocalizer {
-    let maxKeyframes = 90
+    let maxKeyframes = 60
     let maxFeaturesPerFrame = 120
-    let maxDisplayedMarkers = 500
+    let maxDisplayedMarkers = 120
 
     private(set) var lockedCount = 0
     private(set) var keyframeCount = 0
@@ -88,22 +88,7 @@ final class MarkerRelocalizer {
 
     func updateKeyframe(frame: VisualDepthFrame, pose: simd_float4x4) {
         if !keyframes.isEmpty {
-            if keyframes.count >= maxKeyframes {
-                // Đầy: bỏ keyframe thừa nhất (gần keyframe khác nhất) để nhường chỗ cho góc mới
-                var worst = 0, worstGap = Float.greatestFiniteMagnitude
-                for i in keyframes.indices {
-                    var gap = Float.greatestFiniteMagnitude
-                    for j in keyframes.indices where j != i {
-                        let a = Self.rotationAngle(keyframes[i].pose, keyframes[j].pose) / 0.17
-                        let d = simd_distance(
-                            SIMD3<Float>(keyframes[i].pose.columns.3.x, keyframes[i].pose.columns.3.y, keyframes[i].pose.columns.3.z),
-                            SIMD3<Float>(keyframes[j].pose.columns.3.x, keyframes[j].pose.columns.3.y, keyframes[j].pose.columns.3.z)) / 0.04
-                        gap = min(gap, a + d)
-                    }
-                    if gap < worstGap { worstGap = gap; worst = i }
-                }
-                keyframes.remove(at: worst)
-            }
+            if keyframes.count >= maxKeyframes { return }
             let tNow = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
             for kf in keyframes {
                 let ang = Self.rotationAngle(kf.pose, pose)

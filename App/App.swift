@@ -1345,7 +1345,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             ? !(idleObjectMode == .staticModel && idleMarkerMode == .noMarker)
             : !(activeObjectMode == .staticModel && activeMarkerMode == .noMarker)
 
-        let detectMarkersThisFrame = shouldRunPhysicalMarkers && ((currentPhase == .idle && frame % 2 == 0) || (currentPhase == .scanning && (lostFrames > 0 || goodFrameCount < 12 || frame % 3 == 0)))
+        let detectMarkersThisFrame = shouldRunPhysicalMarkers && ((currentPhase == .idle && frame % 2 == 0) || currentPhase == .scanning)
         var detectedPhysical: [DetectedPhysicalMarker] = []
         if detectMarkersThisFrame {
             detectedPhysical = physicalTracker.detect(

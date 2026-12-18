@@ -521,7 +521,7 @@ final class PhysicalMarkerTracker {
                     mapVersion += 1
                     triCacheDirty = true
                 }
-            } else if allowAddNew && globalMarkers.count < 150 {
+            } else if allowAddNew && globalMarkers.count < 120 {
                 var minAnyDist = Float.greatestFiniteMagnitude
                 for gm in globalMarkers {
                     let d = simd_distance(gm.pWorld, pW)
@@ -685,11 +685,11 @@ final class PhysicalMarkerTracker {
                         d1: sd.0, d2: sd.1, d3: sd.2,
                         darkBits: mask
                     ))
-                    if triCache.count >= 4000 { break }
+                    if triCache.count >= 1800 { break }
                 }
-                if triCache.count >= 4000 { break }
+                if triCache.count >= 1800 { break }
             }
-            if triCache.count >= 4000 { break }
+            if triCache.count >= 1800 { break }
         }
         triCache.sort { $0.d3 < $1.d3 }
     }
