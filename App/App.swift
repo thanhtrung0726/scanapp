@@ -359,10 +359,10 @@ final class PreviewHostView: UIView {
         if #available(iOS 17.2, *) {
             let inter = AVCaptureEventInteraction(
                 primary: { [weak self] event in
-                    if event.phase == .ended { self?.fireVolumeUp() }
+                    if event.phase == .ended { self?.fireVolumeDown() }
                 },
                 secondary: { [weak self] event in
-                    if event.phase == .ended { self?.fireVolumeDown() }
+                    if event.phase == .ended { self?.fireVolumeUp() }
                 }
             )
             inter.isEnabled = true
@@ -1468,6 +1468,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             ? !(idleObjectMode == .staticModel && idleMarkerMode == .noMarker)
             : !(activeObjectMode == .staticModel && activeMarkerMode == .noMarker)
 
+        let markerPriorityMode: Bool = (currentPhase == .idle)
+            ? (idleMarkerMode == .marker)
+            : (activeMarkerMode == .marker)
+
         let detectMarkersThisFrame = shouldRunPhysicalMarkers && ((currentPhase == .idle && frame % 2 == 0) || currentPhase == .scanning)
         var detectedPhysical: [DetectedPhysicalMarker] = []
         if detectMarkersThisFrame {
@@ -1481,7 +1485,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 lo: lo,
                 hi: hi,
                 rayLUTX: rayLUTX,
-                rayLUTY: rayLUTY
+                rayLUTY: rayLUTY,
+                markerPriorityMode: markerPriorityMode
             )
         }
 
