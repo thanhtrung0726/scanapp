@@ -93,13 +93,21 @@ struct ContentView: View {
                     SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
                 } else {
                     ZStack {
-                        CameraPreviewView(session: s.session) { s.volumePressed() }
+                        CameraPreviewView(
+                            session: s.session,
+                            onVolumeUp: { s.volumeUpPressed() },
+                            onVolumeDown: { s.volumeDownPressed() }
+                        )
+                        .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
+
                         if s.phase == .scanning, let liveImg = s.liveOverlayImage {
                             Image(uiImage: liveImg)
                                 .resizable()
+                                .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
                         }
                         ScanCanvasOverlayView(
                             previewPoints: s.previewDots,
+                            previewIsStandby: s.phase == .scanning && !s.isRecording,
                             yellowMarkers: s.yellowDots,
                             memorizedRedPoints: s.memorizedRedDots,
                             redDots: s.detectedOverlayMarkers
@@ -113,11 +121,21 @@ struct ContentView: View {
             .clipped()
 
             Text(s.status)
-                .font(.caption)
+                .font(.caption.weight(s.phase == .scanning ? .semibold : .regular))
                 .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
                 .padding(.horizontal, 12)
+                .padding(.vertical, s.phase == .scanning ? 4 : 0)
+                .foregroundStyle(s.phase == .scanning ? .white : .primary)
+                .background(
+                    s.phase == .scanning
+                        ? (s.isRecording
+                            ? Color.green.opacity(0.85)
+                            : (!s.hasStartedFirstShot ? Color.blue.opacity(0.85) : (s.isTrackingLocked ? Color.green.opacity(0.80) : Color.orange.opacity(0.90))))
+                        : Color.clear
+                )
+                .clipShape(Capsule())
 
             switch s.phase {
             case .idle:
@@ -128,8 +146,10 @@ struct ContentView: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text("\(s.objectMode.rawValue) • \(s.markerMode.rawValue) • \(s.scaleMode.shortLabel)")
+                            Text("\(s.objectMode.rawValue) • \(s.markerMode.rawValue) • \(s.scaleMode.shortLabel)\(s.mirror45 ? " • Gương 45°" : "")")
                                 .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                             Spacer()
                             Image(systemName: showOptions ? "chevron.down" : "chevron.up")
                                 .font(.caption2.weight(.semibold))
@@ -159,6 +179,9 @@ struct ContentView: View {
                             }
                             .pickerStyle(.segmented)
 
+                            Toggle("Gương 45° (Lật ngang + Gyro)", isOn: $s.mirror45)
+                                .font(.caption)
+
                             Text(s.modeDescription)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -172,7 +195,7 @@ struct ContentView: View {
                             .font(.caption.monospacedDigit())
                             .frame(width: 56, alignment: .leading)
                         Slider(value: $s.depth, in: 120...s.scaleMode.maxDepthMM)
-                        Button("Quét") {
+                        Button("Bắt đầu (+)") {
                             showOptions = false
                             s.startScan()
                         }
@@ -182,10 +205,20 @@ struct ContentView: View {
                 }
 
             case .scanning:
-                Button("Dừng") { s.stopScan() }
+                HStack(spacing: 12) {
+                    Button(s.isRecording ? "Tạm dừng (-)" : "Bắn tia (-)") {
+                        s.toggleRecording()
+                    }
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .tint(s.isRecording ? .orange : (!s.hasStartedFirstShot ? .blue : (s.isTrackingLocked ? .green : .orange)))
                     .controlSize(.large)
+
+                    Button("Hoàn tất (+)") { s.stopScan() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                }
+                .padding(.horizontal)
 
             case .finished:
                 HStack(spacing: 20) {
@@ -210,6 +243,7 @@ struct ContentView: View {
         .onChange(of: s.scanROI) { r in s.setROI(r) }
         .onChange(of: s.objectMode) { m in s.setIdleObjectMode(m) }
         .onChange(of: s.markerMode) { m in s.setIdleMarkerMode(m) }
+        .onChange(of: s.mirror45) { m in s.setMirror45(m) }
         .onChange(of: s.scaleMode) { sc in
             if s.depth > sc.maxDepthMM { s.depth = sc.maxDepthMM }
             s.setIdleScaleMode(sc)
@@ -228,15 +262,19 @@ final class LegacyVolumeButtonHandler: NSObject {
     private weak var volumeView: MPVolumeView?
     private var ignoringNext = false
     private var lastTrigger: TimeInterval = 0
-    private let onTrigger: () -> Void
+    private var lastVolume: Float = 0.5
+    private let onVolumeUp: () -> Void
+    private let onVolumeDown: () -> Void
 
-    init(host: UIView, onTrigger: @escaping () -> Void) {
-        self.onTrigger = onTrigger
+    init(host: UIView, onVolumeUp: @escaping () -> Void, onVolumeDown: @escaping () -> Void) {
+        self.onVolumeUp = onVolumeUp
+        self.onVolumeDown = onVolumeDown
         super.init()
 
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.ambient, options: .mixWithOthers)
         try? audio.setActive(true)
+        lastVolume = audio.outputVolume
 
         let mv = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
         mv.alpha = 0.01
@@ -248,17 +286,26 @@ final class LegacyVolumeButtonHandler: NSObject {
             guard let self, let vol = change.newValue else { return }
             if self.ignoringNext {
                 self.ignoringNext = false
+                self.lastVolume = vol
                 return
             }
+            let prev = self.lastVolume
+            self.lastVolume = vol
             let now = CACurrentMediaTime()
-            if now - self.lastTrigger > 0.45 {
-                self.lastTrigger = now
-                DispatchQueue.main.async { self.onTrigger() }
+            if now - self.lastTrigger > 0.35 {
+                if vol > prev + 0.005 {
+                    self.lastTrigger = now
+                    DispatchQueue.main.async { self.onVolumeUp() }
+                } else if vol < prev - 0.005 {
+                    self.lastTrigger = now
+                    DispatchQueue.main.async { self.onVolumeDown() }
+                }
             }
-            if vol <= 0.05 || vol >= 0.95 {
+            if vol <= 0.08 || vol >= 0.92 {
                 DispatchQueue.main.async {
                     if let slider = self.volumeView?.subviews.compactMap({ $0 as? UISlider }).first {
                         self.ignoringNext = true
+                        self.lastVolume = 0.5
                         slider.value = 0.5
                     }
                 }
@@ -275,11 +322,13 @@ final class LegacyVolumeButtonHandler: NSObject {
 final class PreviewHostView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    var onVolumeTrigger: (() -> Void)?
+    var onVolumeUp: (() -> Void)?
+    var onVolumeDown: (() -> Void)?
 
     private var captureInteraction: AnyObject?
     private var legacyHandler: LegacyVolumeButtonHandler?
-    private var lastTrigger: TimeInterval = 0
+    private var lastTriggerUp: TimeInterval = 0
+    private var lastTriggerDown: TimeInterval = 0
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -310,41 +359,54 @@ final class PreviewHostView: UIView {
         if #available(iOS 17.2, *) {
             let inter = AVCaptureEventInteraction(
                 primary: { [weak self] event in
-                    if event.phase == .ended { self?.fireVolume() }
+                    if event.phase == .ended { self?.fireVolumeUp() }
                 },
                 secondary: { [weak self] event in
-                    if event.phase == .ended { self?.fireVolume() }
+                    if event.phase == .ended { self?.fireVolumeDown() }
                 }
             )
             inter.isEnabled = true
             addInteraction(inter)
             captureInteraction = inter
         } else {
-            legacyHandler = LegacyVolumeButtonHandler(host: self) { [weak self] in
-                self?.fireVolume()
-            }
+            legacyHandler = LegacyVolumeButtonHandler(
+                host: self,
+                onVolumeUp: { [weak self] in self?.fireVolumeUp() },
+                onVolumeDown: { [weak self] in self?.fireVolumeDown() }
+            )
         }
     }
 
-    private func fireVolume() {
+    private func fireVolumeUp() {
         let now = CACurrentMediaTime()
-        guard now - lastTrigger > 0.45 else { return }
-        lastTrigger = now
+        guard now - lastTriggerUp > 0.35 else { return }
+        lastTriggerUp = now
         DispatchQueue.main.async { [weak self] in
-            self?.onVolumeTrigger?()
+            self?.onVolumeUp?()
+        }
+    }
+
+    private func fireVolumeDown() {
+        let now = CACurrentMediaTime()
+        guard now - lastTriggerDown > 0.28 else { return }
+        lastTriggerDown = now
+        DispatchQueue.main.async { [weak self] in
+            self?.onVolumeDown?()
         }
     }
 }
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
-    let onVolumeTrigger: () -> Void
+    let onVolumeUp: () -> Void
+    let onVolumeDown: () -> Void
 
     func makeUIView(context: Context) -> PreviewHostView {
         let v = PreviewHostView()
         v.previewLayer.session = session
         v.previewLayer.videoGravity = .resizeAspect
-        v.onVolumeTrigger = onVolumeTrigger
+        v.onVolumeUp = onVolumeUp
+        v.onVolumeDown = onVolumeDown
         return v
     }
 
@@ -352,12 +414,14 @@ struct CameraPreviewView: UIViewRepresentable {
         if v.previewLayer.session !== session {
             v.previewLayer.session = session
         }
-        v.onVolumeTrigger = onVolumeTrigger
+        v.onVolumeUp = onVolumeUp
+        v.onVolumeDown = onVolumeDown
     }
 }
 
 struct ScanCanvasOverlayView: View {
     let previewPoints: [SIMD2<Float>]
+    let previewIsStandby: Bool
     let yellowMarkers: [SIMD2<Float>]
     let memorizedRedPoints: [SIMD2<Float>]
     let redDots: [OverlayMarkerDot]
@@ -369,12 +433,14 @@ struct ScanCanvasOverlayView: View {
             let minSide = min(w, h)
 
             if !previewPoints.isEmpty {
-                let green = Color(red: 0.22, green: 0.85, blue: 0.45, opacity: 0.85)
+                let ptColor = previewIsStandby
+                    ? Color(red: 0.15, green: 0.90, blue: 0.95, opacity: 0.85)
+                    : Color(red: 0.22, green: 0.85, blue: 0.45, opacity: 0.85)
                 var pPath = Path()
                 for p in previewPoints {
                     pPath.addRect(CGRect(x: CGFloat(p.x) * w - 1.2, y: CGFloat(p.y) * h - 1.2, width: 2.4, height: 2.4))
                 }
-                context.fill(pPath, with: .color(green))
+                context.fill(pPath, with: .color(ptColor))
             }
 
             if !yellowMarkers.isEmpty {
@@ -559,6 +625,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     @Published var objectMode: ScanObjectMode = .staticModel
     @Published var markerMode: ScanMarkerMode = .noMarker
     @Published var scaleMode: ScanScaleMode = .small
+    @Published var mirror45 = false
+    @Published var isRecording = false
+    @Published var isTrackingLocked = false
+    @Published var hasStartedFirstShot = false
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
     @Published var liveOverlayImage: UIImage?
@@ -608,6 +678,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var activeObjectMode: ScanObjectMode = .staticModel
     private var activeMarkerMode: ScanMarkerMode = .noMarker
     private var activeScaleMode: ScanScaleMode = .small
+    private var currentMirror45 = false
+    private var activeMirror45 = false
+    private var isRecordingActive = false
     private var lastDeltaPose = matrix_identity_float4x4
     private var lastIntegratedPose = matrix_identity_float4x4
     private var framesSinceIntegrate = 0
@@ -641,6 +714,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var rayLUTY: [Float] = []
     private var rayLUTW = 0
     private var rayLUTH = 0
+    private var rayLUTMirrored = false
     private var filtDepth: [Float] = []
     private var filtW = 0
     private var filtH = 0
@@ -649,6 +723,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private let flipMat = simd_float4x4(diagonal: SIMD4<Float>(1, -1, -1, 1))
     // Chuyển đổi giữa hệ tọa độ thiết bị CoreMotion (+X phải, +Y lên, +Z ra màn hình) và camera chân dung
     private let camFromDev = simd_float3x3(diagonal: SIMD3<Float>(-1, -1, 1))
+    // Phản xạ + xoay 90° khi gắn gương phẳng 45° trước camera TrueDepth hướng lên đỉnh máy (+Y_dev)
+    private let vcamFromDevMirror45 = simd_float3x3(columns: (
+        SIMD3<Float>(1, 0, 0),
+        SIMD3<Float>(0, 0, 1),
+        SIMD3<Float>(0, -1, 0)
+    ))
 
     override init() {
         super.init()
@@ -693,6 +773,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     func setIdleObjectMode(_ m: ScanObjectMode) { queue.async { self.idleObjectMode = m } }
     func setIdleMarkerMode(_ m: ScanMarkerMode) { queue.async { self.idleMarkerMode = m } }
     func setIdleScaleMode(_ s: ScanScaleMode) { queue.async { self.idleScaleMode = s } }
+    func setMirror45(_ enabled: Bool) { queue.async { self.currentMirror45 = enabled } }
 
     private func thermalTargetFPS() -> Int32 {
         switch ProcessInfo.processInfo.thermalState {
@@ -812,12 +893,32 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         icpKeys.reserveCapacity(32768)
     }
 
-    func volumePressed() {
+    func volumeUpPressed() {
         switch phase {
         case .idle:
             if isCurrentModeReady { startScan() }
-        case .scanning: stopScan()
-        case .finished: break
+        case .scanning:
+            stopScan()
+        case .finished:
+            break
+        }
+    }
+
+    func volumeDownPressed() {
+        if phase == .scanning {
+            toggleRecording()
+        }
+    }
+
+    func toggleRecording() {
+        guard phase == .scanning else { return }
+        let next = !isRecording
+        isRecording = next
+        queue.async {
+            self.isRecordingActive = next
+            if next {
+                self.framesSinceIntegrate = 99
+            }
         }
     }
 
@@ -828,7 +929,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let chosenObjectMode = objectMode
         let chosenMarkerMode = markerMode
         let chosenScaleMode = scaleMode
+        let chosenMirror = mirror45
         phase = .scanning
+        isRecording = false
+        isTrackingLocked = false
+        hasStartedFirstShot = false
         file = nil
 
         queue.async {
@@ -836,10 +941,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.activeObjectMode = chosenObjectMode
             self.activeMarkerMode = chosenMarkerMode
             self.activeScaleMode = chosenScaleMode
+            self.activeMirror45 = chosenMirror
+            self.isRecordingActive = false
             self.currentDepthLimit = chosenDepth
             self.currentROI = chosenROI
             self.currentPhase = .scanning
             self.resetTrackingBuffers()
+            self.meshQueue.sync {}
             self.gpuMesher?.configure(
                 voxelSize: chosenScaleMode.voxelSize,
                 truncFront: chosenScaleMode.truncFront,
@@ -882,7 +990,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 self.yellowDots = []
                 self.memorizedRedDots = []
                 self.detectedOverlayMarkers = []
-                self.status = "Đang khởi tạo quét..."
+                self.status = "Sẵn sàng • Bấm (-) để bắt đầu bắn tia"
             }
         }
     }
@@ -890,12 +998,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     func stopScan() {
         guard phase == .scanning else { return }
         phase = .finished
+        isRecording = false
+        isTrackingLocked = false
         file = nil
 
         queue.async {
             self.currentPhase = .finished
-            let sparseSnap = self.gpuMesher?.makeFinalSparseSnapshot()
-            let denseSnap = (sparseSnap == nil) ? self.fallbackMesher.makeSnapshot() : nil
+            self.isRecordingActive = false
+            let useGPU = (self.gpuMesher != nil)
+            let denseSnap = useGPU ? nil : self.fallbackMesher.makeSnapshot()
             let gen = self.scanGeneration
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -912,8 +1023,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.meshQueue.async {
                 var finalCellMap: [Int32] = []
                 let rawMesh: MeshData
-                if let sSnap = sparseSnap {
-                    rawMesh = TSDFMesher.extractSparseMesh(from: sSnap, minWeight: 12, smoothPasses: 2)
+                if let gpu = self.gpuMesher {
+                    rawMesh = gpu.extractFinalMeshDirect(minWeight: 12, smoothPasses: 2)
                 } else if let dSnap = denseSnap {
                     rawMesh = TSDFMesher.extractMesh(from: dSnap, minWeight: 12, smoothPasses: 2, cellMap: &finalCellMap)
                 } else {
@@ -958,10 +1069,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
     func reset() {
         phase = .idle
+        isRecording = false
+        isTrackingLocked = false
+        hasStartedFirstShot = false
         file = nil
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
+            self.isRecordingActive = false
+            self.meshQueue.sync {}
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
             self.fallbackMesher.reset()
@@ -1012,8 +1128,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         return simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
     }
 
-    private func ensureRayLUT(w: Int, h: Int, cal: AVCameraCalibrationData) {
-        if rayLUTW == w && rayLUTH == h && rayLUTX.count == w * h { return }
+    private func ensureRayLUT(w: Int, h: Int, cal: AVCameraCalibrationData, mirrorX: Bool) {
+        if rayLUTW == w && rayLUTH == h && rayLUTMirrored == mirrorX && rayLUTX.count == w * h { return }
         let refW = Float(cal.intrinsicMatrixReferenceDimensions.width)
         let refH = Float(cal.intrinsicMatrixReferenceDimensions.height)
         guard refW > 0, refH > 0 else { return }
@@ -1022,6 +1138,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let fxRef = k[0][0], fyRef = k[1][1], cxRef = k[2][0], cyRef = k[2][1]
         let sx = Float(w) / refW
         let sy = Float(h) / refH
+        let signX: Float = mirrorX ? -1.0 : 1.0
 
         var invTable: [Float] = []
         if let data = cal.inverseLensDistortionLookupTable {
@@ -1063,12 +1180,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     rx = distCenter.x + vx * (1.0 + safeMag)
                     ry = distCenter.y + vy * (1.0 + safeMag)
                 }
-                rayLUTX[rowBase + x] = (rx - cxRef) / fxRef
+                rayLUTX[rowBase + x] = signX * (rx - cxRef) / fxRef
                 rayLUTY[rowBase + x] = (ry - cyRef) / fyRef
             }
         }
         rayLUTW = w
         rayLUTH = h
+        rayLUTMirrored = mirrorX
         gpuMesher?.uploadRayLUT(x: rayLUTX, y: rayLUTY, w: w, h: h)
     }
 
@@ -1198,11 +1316,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let row = CVPixelBufferGetBytesPerRow(map)
 
-        ensureRayLUT(w: w, h: h, cal: cal)
+        let mirrorNow = (currentPhase == .idle) ? currentMirror45 : activeMirror45
+        ensureRayLUT(w: w, h: h, cal: cal, mirrorX: mirrorNow)
 
         let k = cal.intrinsicMatrix
         let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
         let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
+        let fxSigned: Float = mirrorNow ? -fx : fx
         let lo: Float = 0.14
         let hi = currentDepthLimit / 1000
 
@@ -1216,13 +1336,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             return SIMD3(rayLUTX[idx] * z, rayLUTY[idx] * z, z)
         }
 
-        let roiX0 = max(2, min(w - 5, Int(floor(currentROI.minX * CGFloat(w)))))
-        let roiX1 = max(roiX0 + 2, min(w - 3, Int(ceil(currentROI.maxX * CGFloat(w)))))
+        let effMinX: CGFloat = mirrorNow ? (1.0 - currentROI.maxX) : currentROI.minX
+        let effMaxX: CGFloat = mirrorNow ? (1.0 - currentROI.minX) : currentROI.maxX
+        let roiX0 = max(2, min(w - 5, Int(floor(effMinX * CGFloat(w)))))
+        let roiX1 = max(roiX0 + 2, min(w - 3, Int(ceil(effMaxX * CGFloat(w)))))
         let roiY0 = max(2, min(h - 5, Int(floor(currentROI.minY * CGFloat(h)))))
         let roiY1 = max(roiY0 + 2, min(h - 3, Int(ceil(currentROI.maxY * CGFloat(h)))))
 
+        let recordingNow = (currentPhase == .scanning) && isRecordingActive
         let sampleStride = (currentPhase == .idle) ? idleScaleMode.sampleStride : activeScaleMode.sampleStride
-        let capturePreview = (currentPhase == .idle && frame % 2 == 0)
+        let capturePreview = (currentPhase == .idle && frame % 2 == 0) || (currentPhase == .scanning && !recordingNow)
 
         var samples: [Sample] = []
         samples.reserveCapacity(sampleStride == 3 ? 10000 : 20000)
@@ -1382,40 +1505,51 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var gpuLiveImg: UIImage?
         var integratedThisFrame = false
         var skippedLiveRenderForHold = false
+        var trackingLockedNow = false
+        var hasFirstShotNow = !icpCloud.isEmpty
+        let qNow = currentQuat()
 
-        if currentPhase == .scanning && samples.count > 120 {
-            let qNow = currentQuat()
+        if currentPhase == .scanning {
             if icpCloud.isEmpty {
-                goodFrameCount = 1
-                fuse(samples)
-                if let gpu = gpuMesher {
-                    gpuLiveImg = gpu.integrateAndRenderLive(
-                        samples: samples, pose: pose,
-                        w: w, h: h, cal: cal, lo: lo, hi: hi,
-                        minDepth: 0.08, maxDepth: hi + 0.08,
-                        roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                        renderLive: wantLiveRender, liveDownscale: liveDownscale
-                    )
-                    integratedThisFrame = true
-                    lastIntegratedPose = pose
-                    framesSinceIntegrate = 0
-                } else {
-                    fallbackMesher.integrate(samples: samples, pose: pose)
-                }
-                lastQuat = qNow
-                if shouldRunPhysicalMarkers && !detectedPhysical.isEmpty {
-                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
-                    if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
-                        cachedRedWorldPts = updatedRed
+                if !recordingNow {
+                    message = (shouldRunPhysicalMarkers && !detectedPhysical.isEmpty
+                        ? "Sẵn sàng • \(samples.count) điểm • \(detectedPhysical.count) marker đỏ • Bấm (-)"
+                        : "Sẵn sàng • \(samples.count) điểm • Bấm (-) để bắn tia") + thermalNote
+                } else if samples.count > 120 {
+                    goodFrameCount = 1
+                    fuse(samples)
+                    hasFirstShotNow = true
+                    trackingLockedNow = true
+                    if let gpu = gpuMesher {
+                        gpuLiveImg = gpu.integrateAndRenderLive(
+                            samples: samples, pose: pose,
+                            w: w, h: h, cal: cal, lo: lo, hi: hi,
+                            minDepth: 0.08, maxDepth: hi + 0.08,
+                            roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
+                            renderLive: wantLiveRender, liveDownscale: liveDownscale,
+                            mirrorX: mirrorNow
+                        )
+                        integratedThisFrame = true
+                        lastIntegratedPose = pose
+                        framesSinceIntegrate = 0
+                    } else {
+                        fallbackMesher.integrate(samples: samples, pose: pose)
                     }
+                    lastQuat = qNow
+                    if shouldRunPhysicalMarkers && !detectedPhysical.isEmpty {
+                        physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                        if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                            cachedRedWorldPts = updatedRed
+                        }
+                    }
+                    if !isRelocBusy,
+                       let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                 w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                        scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
+                    }
+                    message = "ĐANG QUÉT • \(blockSummary()) • 0 mốc vàng" + thermalNote
                 }
-                if !isRelocBusy,
-                   let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
-                                             w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
-                    scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
-                }
-                message = "Đang quét: \(blockSummary()) • 0 mốc vàng" + thermalNote
-            } else {
+            } else if samples.count > 120 {
                 let pred = predictedPose(qNow: qNow)
                 let allowGlobalMarker = shouldRunPhysicalMarkers && (lostFrames > 0 || activeMarkerMode == .marker || activeObjectMode == .turntable)
                 let widePredRadius: Float = (activeObjectMode == .turntable) ? 0.032 : 0.020
@@ -1430,7 +1564,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
                 if let mEst = markerEst {
                     let prevPose = pose
-                    let icpRes = align(samples, initPose: mEst.pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                    let icpRes = align(samples, initPose: mEst.pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                        roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
                     var chosenPose = mEst.pose
                     var allowMapAdd = (mEst.meanErr < 0.0022 && mEst.inliers >= 3)
@@ -1452,66 +1586,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     pose = chosenPose
                     lastQuat = qNow
                     lostFrames = 0
+                    trackingLockedNow = true
                     pendingVerifyPose = nil
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
 
-                    let goodFit = (mEst.meanErr < 0.0025) || ((icpRes?.rms ?? 1.0) < 0.0022)
-                    if goodFit {
-                        fuse(samples)
-                        goodFrameCount += 1
-                        let doIntegrate = shouldIntegrateNow(currentPose: pose)
-                        if let gpu = gpuMesher {
-                            if doIntegrate {
-                                gpuLiveImg = gpu.integrateAndRenderLive(
-                                    samples: samples, pose: pose,
-                                    w: w, h: h, cal: cal, lo: lo, hi: hi,
-                                    minDepth: 0.08, maxDepth: hi + 0.08,
-                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                                    renderLive: wantLiveRender, liveDownscale: liveDownscale
-                                )
-                                lastIntegratedPose = pose
-                                framesSinceIntegrate = 0
-                                integratedThisFrame = true
-                            } else {
-                                framesSinceIntegrate += 1
-                                skippedLiveRenderForHold = shouldSkipIdleLiveRaycast(currentPose: pose)
-                            }
-                        } else if doIntegrate {
-                            fallbackMesher.integrate(samples: samples, pose: pose)
-                            lastIntegratedPose = pose
-                            framesSinceIntegrate = 0
-                        } else {
-                            framesSinceIntegrate += 1
-                        }
-                        if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 60,
-                           let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
-                                                     w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
-                            scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
-                        }
-                    }
-                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: allowMapAdd)
-                    if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
-                        cachedRedWorldPts = updatedRed
-                    }
-                    message = "Đang quét (Marker đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)): \(blockSummary())" + thermalNote
-                } else {
-                    let rotDiff = Self.rotationAngle(pred, pose)
-                    let res = align(samples, initPose: pred, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
-                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
-                        ?? ((rotDiff > 0.02 || activeObjectMode == .turntable)
-                            ? align(samples, initPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
-                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
-                            : nil)
-                    if let res {
-                        let prevPose = pose
-                        pose = res.pose
-                        lastDeltaPose = pose * prevPose.inverse
-                        lastQuat = qNow
-                        lostFrames = 0
-                        pendingVerifyPose = nil
-                        pendingRelocCandidates.removeAll(keepingCapacity: true)
-                        if res.rms < 0.0025 { fuse(samples) }
-                        if res.rms < 0.0022 {
+                    if recordingNow {
+                        let goodFit = (mEst.meanErr < 0.0025) || ((icpRes?.rms ?? 1.0) < 0.0022)
+                        if goodFit {
+                            fuse(samples)
                             goodFrameCount += 1
                             let doIntegrate = shouldIntegrateNow(currentPose: pose)
                             if let gpu = gpuMesher {
@@ -1521,7 +1603,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                         w: w, h: h, cal: cal, lo: lo, hi: hi,
                                         minDepth: 0.08, maxDepth: hi + 0.08,
                                         roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
-                                        renderLive: wantLiveRender, liveDownscale: liveDownscale
+                                        renderLive: wantLiveRender, liveDownscale: liveDownscale,
+                                        mirrorX: mirrorNow
                                     )
                                     lastIntegratedPose = pose
                                     framesSinceIntegrate = 0
@@ -1537,24 +1620,88 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             } else {
                                 framesSinceIntegrate += 1
                             }
-                            if shouldRunPhysicalMarkers && res.rms < 0.0020 && !detectedPhysical.isEmpty {
-                                physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
-                                if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
-                                    cachedRedWorldPts = updatedRed
-                                }
-                            }
-                            if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 60,
+                            if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 350,
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                          w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
-                                scheduleRelocUpdate(visualFrame: vf, pose: pose, gen: scanGeneration)
+                                scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
                             }
                         }
-                        let pmCount = physicalTracker.confirmedCount
-                        let markerSuffix = (shouldRunPhysicalMarkers && pmCount > 0) ? "\(pmCount) marker đỏ" : "\(lockedMarkerCount) mốc vàng"
-                        let degNote = res.isDegenerate ? " • Khóa trục" : ""
-                        message = (gpuMesher != nil
-                            ? "Đang quét: \(blockSummary()) • \(markerSuffix)\(degNote)"
-                            : "Đang quét: \(liveTriCount) mặt • \(markerSuffix)\(degNote)") + thermalNote
+                        physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: allowMapAdd)
+                        if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                            cachedRedWorldPts = updatedRed
+                        }
+                        message = "ĐANG QUÉT (Đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)) • \(blockSummary())" + thermalNote
+                    } else {
+                        message = "ĐÃ BÁM (Đỏ \(mEst.inliers)) • Bấm (-) quét tiếp • \(blockSummary())" + thermalNote
+                    }
+                } else {
+                    let rotDiff = Self.rotationAngle(pred, pose)
+                    let res = align(samples, initPose: pred, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
+                        ?? ((rotDiff > 0.02 || activeObjectMode == .turntable)
+                            ? align(samples, initPose: pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
+                            : nil)
+                    if let res {
+                        let prevPose = pose
+                        pose = res.pose
+                        lastDeltaPose = pose * prevPose.inverse
+                        lastQuat = qNow
+                        lostFrames = 0
+                        trackingLockedNow = true
+                        pendingVerifyPose = nil
+                        pendingRelocCandidates.removeAll(keepingCapacity: true)
+                        if recordingNow {
+                            if res.rms < 0.0025 { fuse(samples) }
+                            if res.rms < 0.0022 {
+                                goodFrameCount += 1
+                                let doIntegrate = shouldIntegrateNow(currentPose: pose)
+                                if let gpu = gpuMesher {
+                                    if doIntegrate {
+                                        gpuLiveImg = gpu.integrateAndRenderLive(
+                                            samples: samples, pose: pose,
+                                            w: w, h: h, cal: cal, lo: lo, hi: hi,
+                                            minDepth: 0.08, maxDepth: hi + 0.08,
+                                            roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
+                                            renderLive: wantLiveRender, liveDownscale: liveDownscale,
+                                            mirrorX: mirrorNow
+                                        )
+                                        lastIntegratedPose = pose
+                                        framesSinceIntegrate = 0
+                                        integratedThisFrame = true
+                                    } else {
+                                        framesSinceIntegrate += 1
+                                        skippedLiveRenderForHold = shouldSkipIdleLiveRaycast(currentPose: pose)
+                                    }
+                                } else if doIntegrate {
+                                    fallbackMesher.integrate(samples: samples, pose: pose)
+                                    lastIntegratedPose = pose
+                                    framesSinceIntegrate = 0
+                                } else {
+                                    framesSinceIntegrate += 1
+                                }
+                                if shouldRunPhysicalMarkers && res.rms < 0.0020 && !detectedPhysical.isEmpty {
+                                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                                    if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                                        cachedRedWorldPts = updatedRed
+                                    }
+                                }
+                                if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 350,
+                                   let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                             w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                    scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
+                                }
+                            }
+                            let pmCount = physicalTracker.confirmedCount
+                            let markerSuffix = (shouldRunPhysicalMarkers && pmCount > 0) ? "\(pmCount) đỏ" : "\(storedKeyframeCount) KF"
+                            let degNote = res.isDegenerate ? " • Khóa trục" : ""
+                            message = (gpuMesher != nil
+                                ? "ĐANG QUÉT • \(blockSummary()) • \(markerSuffix)\(degNote)"
+                                : "ĐANG QUÉT • \(liveTriCount) mặt • \(markerSuffix)\(degNote)") + thermalNote
+                        } else {
+                            let degNote = res.isDegenerate ? " • Khóa trục" : ""
+                            message = "ĐÃ BÁM • Bấm (-) quét tiếp • \(blockSummary())\(degNote)" + thermalNote
+                        }
                     } else {
                         lostFrames += 1
                         var recovered = false
@@ -1562,16 +1709,19 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         let minRelocPairs = min(160, max(80, checkedSamples / 3))
                         if let verify = pendingVerifyPose {
                             pendingVerifyPose = nil
-                            if let confirmed = align(samples, initPose: verify, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                            if let confirmed = align(samples, initPose: verify, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                      roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1),
                                confirmed.rms < 0.0021, confirmed.inlierRatio >= 0.44, confirmed.count >= minRelocPairs {
                                 lastDeltaPose = matrix_identity_float4x4
                                 pose = confirmed.pose
                                 lastQuat = qNow
                                 lostFrames = 0
+                                trackingLockedNow = true
                                 pendingRelocCandidates.removeAll(keepingCapacity: true)
                                 recovered = true
-                                message = "Đã tự bám lại (Ảnh+3D)! \(blockSummary()) • \(lockedMarkerCount) mốc vàng" + thermalNote
+                                message = (recordingNow
+                                    ? "ĐÃ BÁM LẠI! • \(blockSummary()) • \(storedKeyframeCount) KF"
+                                    : "ĐÃ BÁM LẠI! • Bấm (-) quét tiếp • \(blockSummary())") + thermalNote
                             }
                         } else if !pendingRelocCandidates.isEmpty {
                             let cands = pendingRelocCandidates
@@ -1580,7 +1730,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             var bestRatio: Float = 0
                             var bestRms: Float = .greatestFiniteMagnitude
                             for cand in cands {
-                                if let fit = align(samples, initPose: cand, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                                if let fit = align(samples, initPose: cand, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1, wideCapture: true),
                                    fit.rms < 0.0022, fit.inlierRatio >= 0.44, fit.count >= minRelocPairs {
                                     if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
@@ -1595,31 +1745,32 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             }
                         }
                         if !recovered {
-                            if pendingVerifyPose == nil && lostFrames >= 3 && !isRelocBusy && storedKeyframeCount >= 1,
+                            if pendingVerifyPose == nil && lostFrames >= 2 && !isRelocBusy && storedKeyframeCount >= 1,
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                          w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
-                                scheduleRelocSearch(visualFrame: vf, gen: scanGeneration)
+                                scheduleRelocSearch(visualFrame: vf, attitude: qNow, gen: scanGeneration)
                             }
                             let pmCount = physicalTracker.confirmedCount
+                            let prefix = recordingNow ? "MẤT BÁM" : "TẠM DỪNG"
                             message = (pendingVerifyPose != nil
-                                ? "Đang xác nhận góc bám lại..."
+                                ? "\(prefix) • Đang xác nhận góc bám..."
                                 : ((shouldRunPhysicalMarkers && pmCount >= 3)
-                                    ? "MẤT BÁM - đưa lại thấy >=3 marker đỏ (\(pmCount) đã nhớ)"
-                                    : (storedKeyframeCount >= 1 && lostFrames >= 3
-                                        ? "Đang tìm lại góc bằng ảnh... (\(lockedMarkerCount) mốc)"
-                                        : "MẤT BÁM - đưa chậm về góc cũ"))) + thermalNote
+                                    ? "\(prefix) • Đưa thấy >=3 marker đỏ (\(pmCount) đã nhớ)"
+                                    : (storedKeyframeCount >= 1
+                                        ? "\(prefix) • Đang tìm góc bám (Gyro+Ảnh \(storedKeyframeCount) KF)"
+                                        : "\(prefix) • Đưa chậm về góc cũ"))) + thermalNote
                         }
                     }
                 }
             }
         }
 
-        if currentPhase == .scanning {
+        if currentPhase == .scanning && hasFirstShotNow {
             if let gpu = gpuMesher {
                 if !integratedThisFrame && wantLiveRender && !skippedLiveRenderForHold {
                     gpuLiveImg = gpu.renderLiveWaxImage(
                         camPose: pose,
-                        fx: fx, fy: fy, cx: cx, cy: cy,
+                        fx: fxSigned, fy: fy, cx: cx, cy: cy,
                         w: w, h: h,
                         minDepth: 0.08, maxDepth: hi + 0.08,
                         roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
@@ -1655,44 +1806,60 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         var previewDotsUpdate: [SIMD2<Float>]? = nil
         if capturePreview {
-            if previewRaw.count <= 2400 {
-                previewDotsUpdate = previewRaw
+            let maxPrev = (currentPhase == .scanning) ? 1800 : 2400
+            var sub: [SIMD2<Float>] = []
+            if previewRaw.count <= maxPrev {
+                sub = mirrorNow ? previewRaw.map { SIMD2<Float>(1.0 - $0.x, $0.y) } : previewRaw
             } else {
-                let step = max(2, previewRaw.count / 2400)
-                var sub: [SIMD2<Float>] = []
-                sub.reserveCapacity(2500)
-                for idx in stride(from: 0, to: previewRaw.count, by: step) { sub.append(previewRaw[idx]) }
-                previewDotsUpdate = sub
+                let step = max(2, previewRaw.count / maxPrev)
+                sub.reserveCapacity(maxPrev + 64)
+                for idx in stride(from: 0, to: previewRaw.count, by: step) {
+                    let pt = previewRaw[idx]
+                    sub.append(mirrorNow ? SIMD2<Float>(1.0 - pt.x, pt.y) : pt)
+                }
             }
-        } else if currentPhase == .scanning && frame == 1 {
+            previewDotsUpdate = sub
+        } else if recordingNow {
             previewDotsUpdate = []
         }
 
-        let overlayDotsUpdate: [OverlayMarkerDot]? = !shouldRunPhysicalMarkers
-            ? []
-            : (detectMarkersThisFrame ? physicalTracker.makeOverlayDots(from: detectedPhysical) : nil)
+        var overlayDotsUpdate: [OverlayMarkerDot]? = nil
+        if !shouldRunPhysicalMarkers {
+            overlayDotsUpdate = []
+        } else if detectMarkersThisFrame {
+            let rawDots = physicalTracker.makeOverlayDots(from: detectedPhysical)
+            overlayDotsUpdate = mirrorNow
+                ? rawDots.map { OverlayMarkerDot(id: $0.id, x: 1.0 - $0.x, y: $0.y, radius: $0.radius, confirmed: $0.confirmed) }
+                : rawDots
+        }
 
-        let yellowUpdate: [SIMD2<Float>] = (currentPhase == .scanning)
-            ? projectWorldPointsToNorm(cachedYellowWorldPts, camPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
+        var yellowUpdate: [SIMD2<Float>] = (currentPhase == .scanning && hasFirstShotNow)
+            ? projectWorldPointsToNorm(cachedYellowWorldPts, camPose: pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h)
             : []
-        let redMemUpdate: [SIMD2<Float>] = (currentPhase == .scanning && shouldRunPhysicalMarkers)
-            ? projectWorldPointsToNorm(cachedRedWorldPts, camPose: pose, fx: fx, fy: fy, cx: cx, cy: cy, w: w, h: h)
+        var redMemUpdate: [SIMD2<Float>] = (currentPhase == .scanning && hasFirstShotNow && shouldRunPhysicalMarkers)
+            ? projectWorldPointsToNorm(cachedRedWorldPts, camPose: pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h)
             : []
+        if mirrorNow {
+            for i in 0..<yellowUpdate.count { yellowUpdate[i].x = 1.0 - yellowUpdate[i].x }
+            for i in 0..<redMemUpdate.count { redMemUpdate[i].x = 1.0 - redMemUpdate[i].x }
+        }
 
         let frameCopy = frame
+        let lockedCopy = trackingLockedNow
+        let firstShotCopy = hasFirstShotNow
         DispatchQueue.main.async {
             if let previewDotsUpdate {
                 self.previewDots = previewDotsUpdate
-            } else if self.phase == .scanning && !self.previewDots.isEmpty {
-                self.previewDots = []
             }
             if let overlayDotsUpdate {
                 self.detectedOverlayMarkers = overlayDotsUpdate
             }
             self.yellowDots = yellowUpdate
             self.memorizedRedDots = redMemUpdate
-            if self.phase == .scanning, let gpuLiveImg {
-                self.liveOverlayImage = gpuLiveImg
+            if self.phase == .scanning {
+                if self.isTrackingLocked != lockedCopy { self.isTrackingLocked = lockedCopy }
+                if self.hasStartedFirstShot != firstShotCopy { self.hasStartedFirstShot = firstShotCopy }
+                if let gpuLiveImg { self.liveOverlayImage = gpuLiveImg }
             }
             if frameCopy % 2 == 0 || self.phase == .scanning {
                 if self.status != message { self.status = message }
@@ -1711,7 +1878,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
         guard let q0 = lastQuat, let q1 = qNow, !icpCloud.isEmpty else { return pose }
         let rDevDelta = simd_float3x3(q0.inverse * q1)
-        let rCamDelta = camFromDev * rDevDelta * camFromDev
+        let cFromD = activeMirror45 ? vcamFromDevMirror45 : camFromDev
+        let rCamDelta = cFromD * rDevDelta * cFromD.transpose
         let rOld = simd_float3x3(
             SIMD3(pose.columns.0.x, pose.columns.0.y, pose.columns.0.z),
             SIMD3(pose.columns.1.x, pose.columns.1.y, pose.columns.1.z),
@@ -1736,11 +1904,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
     }
 
-    private func scheduleRelocUpdate(visualFrame: VisualDepthFrame, pose: simd_float4x4, gen: Int) {
+    private func scheduleRelocUpdate(visualFrame: VisualDepthFrame, pose: simd_float4x4, attitude: simd_quatf?, gen: Int) {
         isRelocBusy = true
         relocQueue.async { [weak self] in
             guard let self else { return }
-            self.relocalizer.updateKeyframe(frame: visualFrame, pose: pose)
+            self.relocalizer.updateKeyframe(frame: visualFrame, pose: pose, attitude: attitude)
             let count = self.relocalizer.lockedCount
             let kfCount = self.relocalizer.keyframeCount
             let updatedPts = self.relocalizer.consumeMarkerPositionsIfChanged()
@@ -1757,11 +1925,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
     }
 
-    private func scheduleRelocSearch(visualFrame: VisualDepthFrame, gen: Int) {
+    private func scheduleRelocSearch(visualFrame: VisualDepthFrame, attitude: simd_quatf?, gen: Int) {
         isRelocBusy = true
         relocQueue.async { [weak self] in
             guard let self else { return }
-            let cands = self.relocalizer.estimatePoses(from: visualFrame)
+            let cands = self.relocalizer.estimatePoses(from: visualFrame, currentAttitude: attitude)
             self.queue.async {
                 if self.scanGeneration == gen && self.currentPhase == .scanning {
                     self.pendingRelocCandidates = cands
@@ -2001,8 +2169,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
     private func ensureFinalMeshForExport() {
         guard lastMesh.vertices.isEmpty else { return }
-        if let sSnap = gpuMesher?.makeFinalSparseSnapshot() {
-            lastMesh = TSDFMesher.removeSmallIslands(TSDFMesher.extractSparseMesh(from: sSnap, minWeight: 12, smoothPasses: 2))
+        if let gpu = gpuMesher {
+            let m = gpu.extractFinalMeshDirect(minWeight: 12, smoothPasses: 2)
+            if !m.vertices.isEmpty {
+                lastMesh = TSDFMesher.removeSmallIslands(m)
+            }
         } else if let dSnap = fallbackMesher.makeSnapshot() {
             lastMesh = TSDFMesher.removeSmallIslands(TSDFMesher.extractMesh(from: dSnap, minWeight: 12, smoothPasses: 2))
         }

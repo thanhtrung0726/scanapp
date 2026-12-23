@@ -18,15 +18,16 @@ struct VisualFeature {
 
 struct VisualKeyframe {
     let pose: simd_float4x4
+    let attitude: simd_quatf?
     let features: [VisualFeature]
 }
 
 /// Tạo Visual-3D Marker từ ảnh xám thực tế (FAST-9 + Harris + rBRIEF xoay bất biến) và định vị lại 6-DoF
-/// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) khi mất bám.
+/// bằng 3-Point Rigid-Triangle Kabsch RANSAC + tinh chỉnh SE(3) có lọc ưu tiên theo Gyro khi mất bám.
 final class MarkerRelocalizer {
-    let maxKeyframes = 60
+    let maxKeyframes = 350
     let maxFeaturesPerFrame = 120
-    let maxDisplayedMarkers = 120
+    let maxDisplayedMarkers = 300
 
     private(set) var lockedCount = 0
     private(set) var keyframeCount = 0
@@ -86,7 +87,7 @@ final class MarkerRelocalizer {
         return displayedMarkers
     }
 
-    func updateKeyframe(frame: VisualDepthFrame, pose: simd_float4x4) {
+    func updateKeyframe(frame: VisualDepthFrame, pose: simd_float4x4, attitude: simd_quatf? = nil) {
         if !keyframes.isEmpty {
             if keyframes.count >= maxKeyframes { return }
             let tNow = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
@@ -96,7 +97,7 @@ final class MarkerRelocalizer {
                     SIMD3<Float>(kf.pose.columns.3.x, kf.pose.columns.3.y, kf.pose.columns.3.z),
                     tNow
                 )
-                if ang < 0.17 && dist < 0.04 {
+                if ang < 0.22 && dist < 0.055 {
                     return
                 }
             }
@@ -113,7 +114,7 @@ final class MarkerRelocalizer {
             let pw = SIMD3<Float>(pw4.x, pw4.y, pw4.z)
             worldFeats.append(VisualFeature(p: pw, d0: f.d0, d1: f.d1, d2: f.d2, d3: f.d3))
 
-            if addedThisKF < 10 && displayedMarkers.count < maxDisplayedMarkers {
+            if addedThisKF < 8 && displayedMarkers.count < maxDisplayedMarkers {
                 let gk = SIMD3<Int32>(Int32(floor(pw.x * 33.3)), Int32(floor(pw.y * 33.3)), Int32(floor(pw.z * 33.3)))
                 if markerGrid.insert(gk).inserted {
                     displayedMarkers.append(pw)
@@ -122,12 +123,12 @@ final class MarkerRelocalizer {
             }
         }
 
-        keyframes.append(VisualKeyframe(pose: pose, features: worldFeats))
+        keyframes.append(VisualKeyframe(pose: pose, attitude: attitude, features: worldFeats))
         keyframeCount = keyframes.count
         lockedCount = displayedMarkers.count
     }
 
-    func estimatePoses(from frame: VisualDepthFrame) -> [simd_float4x4] {
+    func estimatePoses(from frame: VisualDepthFrame, currentAttitude: simd_quatf? = nil) -> [simd_float4x4] {
         guard !keyframes.isEmpty else { return [] }
         let liveFeats = extractFeatures(from: frame)
         guard liveFeats.count >= 8 else { return [] }
@@ -138,44 +139,51 @@ final class MarkerRelocalizer {
             var dist: Int
         }
 
-        var perKF: [(idx: Int, matches: [Match])] = []
-        perKF.reserveCapacity(keyframes.count)
-
-        for (kIdx, kf) in keyframes.enumerated() {
-            let wFeats = kf.features
-            guard wFeats.count >= 4 else { continue }
-            var matches: [Match] = []
-            matches.reserveCapacity(min(liveFeats.count, wFeats.count))
-
-            for lf in liveFeats {
-                var best1 = Int.max
-                var best2 = Int.max
-                var bestWIdx = -1
-                for (wi, wf) in wFeats.enumerated() {
-                    let hd = (lf.d0 ^ wf.d0).nonzeroBitCount
-                        + (lf.d1 ^ wf.d1).nonzeroBitCount
-                        + (lf.d2 ^ wf.d2).nonzeroBitCount
-                        + (lf.d3 ^ wf.d3).nonzeroBitCount
-                    if hd < best1 {
-                        best2 = best1
-                        best1 = hd
-                        bestWIdx = wi
-                    } else if hd < best2 {
-                        best2 = hd
-                    }
-                }
-                if bestWIdx >= 0 && best1 <= 58 && (best1 * 100 < best2 * 84) {
-                    matches.append(Match(cam: lf.p, world: wFeats[bestWIdx].p, dist: best1))
-                }
-            }
-            if matches.count >= 6 {
-                matches.sort { $0.dist < $1.dist }
-                perKF.append((kIdx, matches))
+        var orderedIndices = Array(0..<keyframes.count)
+        if let curAtt = currentAttitude, orderedIndices.count > 1 {
+            orderedIndices.sort {
+                Self.gyroAngle(keyframes[$0].attitude, curAtt) < Self.gyroAngle(keyframes[$1].attitude, curAtt)
             }
         }
 
-        guard !perKF.isEmpty else { return [] }
-        perKF.sort { $0.matches.count > $1.matches.count }
+        func matchSubset(_ subset: [Int]) -> [(idx: Int, matches: [Match])] {
+            var perKF: [(idx: Int, matches: [Match])] = []
+            perKF.reserveCapacity(subset.count)
+            for kIdx in subset {
+                let wFeats = keyframes[kIdx].features
+                guard wFeats.count >= 4 else { continue }
+                var matches: [Match] = []
+                matches.reserveCapacity(min(liveFeats.count, wFeats.count))
+
+                for lf in liveFeats {
+                    var best1 = Int.max
+                    var best2 = Int.max
+                    var bestWIdx = -1
+                    for (wi, wf) in wFeats.enumerated() {
+                        let hd = (lf.d0 ^ wf.d0).nonzeroBitCount
+                            + (lf.d1 ^ wf.d1).nonzeroBitCount
+                            + (lf.d2 ^ wf.d2).nonzeroBitCount
+                            + (lf.d3 ^ wf.d3).nonzeroBitCount
+                        if hd < best1 {
+                            best2 = best1
+                            best1 = hd
+                            bestWIdx = wi
+                        } else if hd < best2 {
+                            best2 = hd
+                        }
+                    }
+                    if bestWIdx >= 0 && best1 <= 58 && (best1 * 100 < best2 * 84) {
+                        matches.append(Match(cam: lf.p, world: wFeats[bestWIdx].p, dist: best1))
+                    }
+                }
+                if matches.count >= 6 {
+                    matches.sort { $0.dist < $1.dist }
+                    perKF.append((kIdx, matches))
+                }
+            }
+            perKF.sort { $0.matches.count > $1.matches.count }
+            return perKF
+        }
 
         var rng: UInt64 = 0x1234_5678_9ABC_DEF0
         @inline(__always)
@@ -334,51 +342,73 @@ final class MarkerRelocalizer {
             return refineSE3(initPose: winPose, inliers: inliers)
         }
 
-        var results: [(pose: simd_float4x4, inliers: Int, meanErr: Float)] = []
-        let topLimit = min(4, perKF.count)
-        for idx in 0..<topLimit {
-            if let r = runRansac(on: perKF[idx].matches) {
-                results.append(r)
-            }
-        }
-
-        if perKF.count >= 2 {
-            var pooled: [Match] = []
-            for idx in 0..<min(3, perKF.count) {
-                pooled.append(contentsOf: perKF[idx].matches.prefix(40))
-            }
-            if pooled.count >= 8, let r = runRansac(on: pooled) {
-                results.append(r)
-            }
-        }
-
-        guard !results.isEmpty else { return [] }
-        results.sort {
-            if $0.inliers != $1.inliers { return $0.inliers > $1.inliers }
-            return $0.meanErr < $1.meanErr
-        }
-
-        var unique: [simd_float4x4] = []
-        unique.reserveCapacity(3)
-        for cand in results {
-            let p = cand.pose
-            var isDup = false
-            for u in unique {
-                let ang = Self.rotationAngle(p, u)
-                let dist = simd_distance(
-                    SIMD3<Float>(p.columns.3.x, p.columns.3.y, p.columns.3.z),
-                    SIMD3<Float>(u.columns.3.x, u.columns.3.y, u.columns.3.z)
-                )
-                if ang < 0.15 && dist < 0.02 {
-                    isDup = true; break
+        func solveFromPerKF(_ perKF: [(idx: Int, matches: [Match])]) -> [simd_float4x4] {
+            guard !perKF.isEmpty else { return [] }
+            var results: [(pose: simd_float4x4, inliers: Int, meanErr: Float)] = []
+            let topLimit = min(4, perKF.count)
+            for idx in 0..<topLimit {
+                if let r = runRansac(on: perKF[idx].matches) {
+                    results.append(r)
                 }
             }
-            if !isDup {
-                unique.append(p)
-                if unique.count >= 3 { break }
+
+            if perKF.count >= 2 {
+                var pooled: [Match] = []
+                for idx in 0..<min(3, perKF.count) {
+                    pooled.append(contentsOf: perKF[idx].matches.prefix(40))
+                }
+                if pooled.count >= 8, let r = runRansac(on: pooled) {
+                    results.append(r)
+                }
             }
+
+            guard !results.isEmpty else { return [] }
+            results.sort {
+                if $0.inliers != $1.inliers { return $0.inliers > $1.inliers }
+                return $0.meanErr < $1.meanErr
+            }
+
+            var unique: [simd_float4x4] = []
+            unique.reserveCapacity(3)
+            for cand in results {
+                let p = cand.pose
+                var isDup = false
+                for u in unique {
+                    let ang = Self.rotationAngle(p, u)
+                    let dist = simd_distance(
+                        SIMD3<Float>(p.columns.3.x, p.columns.3.y, p.columns.3.z),
+                        SIMD3<Float>(u.columns.3.x, u.columns.3.y, u.columns.3.z)
+                    )
+                    if ang < 0.15 && dist < 0.02 {
+                        isDup = true; break
+                    }
+                }
+                if !isDup {
+                    unique.append(p)
+                    if unique.count >= 3 { break }
+                }
+            }
+            return unique
         }
-        return unique
+
+        // Pass 1: Ưu tiên 24 keyframe có góc Gyro gần nhất (cực nhanh)
+        let firstBatch = Array(orderedIndices.prefix(24))
+        let fastCands = solveFromPerKF(matchSubset(firstBatch))
+        if !fastCands.isEmpty { return fastCands }
+
+        // Pass 2: Fallback mở rộng tối đa 48 keyframe còn lại (giãn đều)
+        if orderedIndices.count > 24 {
+            let remCount = orderedIndices.count - 24
+            let step = max(1, (remCount + 47) / 48)
+            var fallbackBatch: [Int] = []
+            fallbackBatch.reserveCapacity(min(48, remCount))
+            for i in stride(from: 24, to: orderedIndices.count, by: step) {
+                fallbackBatch.append(orderedIndices[i])
+                if fallbackBatch.count >= 48 { break }
+            }
+            return solveFromPerKF(matchSubset(fallbackBatch))
+        }
+        return []
     }
 
     private func extractFeatures(from frame: VisualDepthFrame) -> [VisualFeature] {
@@ -552,6 +582,12 @@ final class MarkerRelocalizer {
             features.append(VisualFeature(p: s.p, d0: d0, d1: d1, d2: d2, d3: d3))
         }
         return features
+    }
+
+    private static func gyroAngle(_ a: simd_quatf?, _ b: simd_quatf) -> Float {
+        guard let a else { return .pi }
+        let d = min(Float(1.0), max(Float(0.0), abs(simd_dot(a.vector, b.vector))))
+        return 2.0 * acos(d)
     }
 
     private static func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {

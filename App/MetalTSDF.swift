@@ -58,11 +58,11 @@ private struct GPUSample {
 }
 
 final class MetalTSDFEngine {
-    static let hashBuckets = 131072
-    static let hashMask = 131071
+    static let hashBuckets = 262144
+    static let hashMask = 262143
     static let blockSize = 8
     static let voxelsPerBlock = 512
-    static let maxBlocks = 40960
+    static let maxBlocks = 81920
 
     private(set) var voxelSize: Float = 0.0010
     private(set) var truncFront: Float = 0.0045
@@ -306,7 +306,8 @@ final class MetalTSDFEngine {
                                 minDepth: Float, maxDepth: Float,
                                 roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int,
                                 renderLive: Bool = true,
-                                liveDownscale: Int = 2) -> UIImage? {
+                                liveDownscale: Int = 2,
+                                mirrorX: Bool = false) -> UIImage? {
         guard !samples.isEmpty,
               let filtBuf = filtDepthBuffer,
               let lutXBuf = rayLUTXBuffer,
@@ -394,9 +395,10 @@ final class MetalTSDFEngine {
         guard let cb = cmdQueue.makeCommandBuffer() else { return nil }
 
         if visibleCount > 0, let encInt = cb.makeComputeCommandEncoder() {
+            let fxRefSigned: Float = mirrorX ? -k[0][0] : k[0][0]
             var iParams = IntegrateSparseParamsGPU(
                 toCam: pose.inverse,
-                intrinsics: SIMD4(k[0][0], k[1][1], k[2][0], k[2][1]),
+                intrinsics: SIMD4(fxRefSigned, k[1][1], k[2][0], k[2][1]),
                 refAndDistCenter: SIMD4(refW, refH, distCenter.x, distCenter.y),
                 limits: SIMD4(lo, hi, truncFront, truncBack),
                 scaleAndRadius: SIMD4(Float(w) / refW, Float(h) / refH, maxRadius, voxelSize),
@@ -429,9 +431,10 @@ final class MetalTSDFEngine {
             let hasLUT = (rayLUTW == w && rayLUTH == h)
             let sx = Float(w) / refW
             let sy = Float(h) / refH
+            let fxLiveSigned: Float = (mirrorX ? -Float(k[0][0]) : Float(k[0][0])) * sx
             var rParams = buildRaycastParams(
                 camPose: pose,
-                fx: Float(k[0][0]) * sx, fy: Float(k[1][1]) * sy,
+                fx: fxLiveSigned, fy: Float(k[1][1]) * sy,
                 cx: Float(k[2][0]) * sx, cy: Float(k[2][1]) * sy,
                 outW: outW, outH: outH,
                 minDepth: minDepth, maxDepth: maxDepth,
@@ -624,6 +627,25 @@ final class MetalTSDFEngine {
             intent: .defaultIntent
         ) else { return nil }
         return UIImage(cgImage: cgImg)
+    }
+
+    func extractFinalMeshDirect(minWeight: UInt8 = 12, smoothPasses: Int = 2) -> MeshData {
+        let count = allocatedBlockCount
+        guard count > 0 else { return MeshData() }
+        let hPtr = UnsafePointer(hashTableBuffer.contents().assumingMemoryBound(to: SIMD4<Int32>.self))
+        let cPtr = UnsafePointer(blockCoordsBuffer.contents().assumingMemoryBound(to: SIMD4<Int32>.self))
+        let sPtr = UnsafePointer(sdfPoolBuffer.contents().assumingMemoryBound(to: Int16.self))
+        let wPtr = UnsafePointer(weightPoolBuffer.contents().assumingMemoryBound(to: UInt8.self))
+        return TSDFMesher.extractSparseMesh(
+            voxelSize: voxelSize,
+            blockCount: count,
+            hashPtr: hPtr,
+            coordsPtr: cPtr,
+            sdfPtr: sPtr,
+            weightPtr: wPtr,
+            minWeight: minWeight,
+            smoothPasses: smoothPasses
+        )
     }
 
     func makeFinalSparseSnapshot() -> SparseTSDFSnapshot? {

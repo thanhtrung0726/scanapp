@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constant uint HASH_MASK = 131071u;
+constant uint HASH_MASK = 262143u;
 constant float INV_INT16_MAX = 1.0f / 32767.0f;
 
 struct BilateralParams {

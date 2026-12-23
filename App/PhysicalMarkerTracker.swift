@@ -521,7 +521,7 @@ final class PhysicalMarkerTracker {
                     mapVersion += 1
                     triCacheDirty = true
                 }
-            } else if allowAddNew && globalMarkers.count < 120 {
+            } else if allowAddNew && globalMarkers.count < 300 {
                 var minAnyDist = Float.greatestFiniteMagnitude
                 for gm in globalMarkers {
                     let d = simd_distance(gm.pWorld, pW)
