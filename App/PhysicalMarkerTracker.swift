@@ -207,9 +207,9 @@ final class PhysicalMarkerTracker {
 
         let margin = 10
         var results: [DetectedPhysicalMarker] = []
-        results.reserveCapacity(48)
+        results.reserveCapacity(36)
 
-        // Quét cả chấm tối (dark = true) lẫn chấm sáng phản quang (dark = false)
+        // Quét cả chấm tối (dark = true) lẫn chấm sáng/xám trong vòng đen (dark = false)
         let darkPasses = [true, false]
         let ringAngles: [(Float, Float)] = [
             (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
@@ -218,14 +218,14 @@ final class PhysicalMarkerTracker {
 
         for isDark in darkPasses {
             let visitTag: UInt8 = isDark ? 1 : 2
-            let threshDelta = markerPriorityMode ? (isDark ? 24 : 22) : (isDark ? 34 : 36)
-            let bfsMinDiff = markerPriorityMode ? (isDark ? 14 : 12) : 22
-            let minArea = markerPriorityMode ? 4 : 8
-            let minPeakDiff = markerPriorityMode ? (isDark ? 26 : 24) : 38
-            let maxAspect: Float = markerPriorityMode ? 2.35 : 2.2
-            let minFill: Float = markerPriorityMode ? (isDark ? 0.34 : 0.44) : 0.46
-            let maxFill: Float = markerPriorityMode ? 0.97 : 0.96
-            let maxAxisRatio: Double = markerPriorityMode ? 2.35 : 2.25
+            let threshDelta = isDark ? 40 : (markerPriorityMode ? 28 : 36)
+            let bfsMinDiff = isDark ? 24 : (markerPriorityMode ? 18 : 22)
+            let minArea = isDark ? 10 : (markerPriorityMode ? 6 : 8)
+            let minPeakDiff = isDark ? 44 : (markerPriorityMode ? 32 : 38)
+            let maxAspect: Float = isDark ? 1.75 : 1.85
+            let minFill: Float = isDark ? 0.60 : 0.55
+            let maxFill: Float = 0.96
+            let maxAxisRatio: Double = isDark ? 1.80 : 1.85
 
             for sy in margin..<(hh - margin) {
                 let rowOff = sy * hw
@@ -234,9 +234,8 @@ final class PhysicalMarkerTracker {
                     if (visited[sIdx] & visitTag) != 0 { continue }
 
                     let g0 = Int(grayHalf[sIdx])
-                    let lm0 = markerPriorityMode
-                        ? (isDark ? max(localMean19(sx, sy), localMean11(sx, sy))
-                                  : min(localMean19(sx, sy), localMean11(sx, sy)))
+                    let lm0 = (!isDark && markerPriorityMode)
+                        ? min(localMean19(sx, sy), localMean11(sx, sy))
                         : localMean19(sx, sy)
                     let diff0 = isDark ? (lm0 - g0) : (g0 - lm0)
                     guard diff0 >= threshDelta else { continue }
@@ -251,6 +250,7 @@ final class PhysicalMarkerTracker {
                     var sumX: Double = 0, sumY: Double = 0
                     var sumXX: Double = 0, sumYY: Double = 0, sumXY: Double = 0
                     var blobSum = 0
+                    var blobSumSq = 0
                     var blobPeakDiff = diff0
                     var touchedBorder = false
 
@@ -275,7 +275,9 @@ final class PhysicalMarkerTracker {
                         sumXX += fx * fx
                         sumYY += fy * fy
                         sumXY += fx * fy
-                        blobSum += Int(grayHalf[cur])
+                        let gv = Int(grayHalf[cur])
+                        blobSum += gv
+                        blobSumSq += gv * gv
 
                         if bfsQueue.count >= 460 { continue }
 
@@ -286,9 +288,8 @@ final class PhysicalMarkerTracker {
                             if nx < margin || nx >= hw - margin || ny < margin || ny >= hh - margin { continue }
                             if (visited[nb] & visitTag) != 0 { continue }
                             let gn = Int(grayHalf[nb])
-                            let lmn = markerPriorityMode
-                                ? (isDark ? max(localMean19(nx, ny), localMean11(nx, ny))
-                                          : min(localMean19(nx, ny), localMean11(nx, ny)))
+                            let lmn = (!isDark && markerPriorityMode)
+                                ? min(localMean19(nx, ny), localMean11(nx, ny))
                                 : localMean19(nx, ny)
                             let dn = isDark ? (lmn - gn) : (gn - lmn)
                             if dn >= bfsMinDiff {
@@ -327,11 +328,13 @@ final class PhysicalMarkerTracker {
 
                     // 4. Kiểm tra vành nền bao quanh (dual-radius cho chấm sáng trong vòng đen mỏng)
                     let blobMean = Float(blobSum) / Float(area)
+                    let blobVar = max(0.0, Float(blobSumSq) / Float(area) - blobMean * blobMean)
+                    let blobStd = sqrt(blobVar)
                     let rHalf = max(2.2, sqrt(Float(area) / .pi))
                     let r1 = max(rHalf + 1.0, rHalf * 1.32 + 0.3)
-                    let r2 = rHalf * 1.70 + 0.8
-                    let candidateRadii = (markerPriorityMode || !isDark) ? [r1, r2] : [r2]
-                    let ringDiffMin: Float = markerPriorityMode ? 18.0 : (isDark ? 28.0 : 30.0)
+                    let r2 = rHalf * 1.65 + 0.7
+                    let candidateRadii = !isDark ? [r1, r2] : [r2]
+                    let ringDiffMin: Float = isDark ? 36.0 : 30.0
 
                     var bestRingCount = 0
                     var bestRingPass = -1
@@ -378,13 +381,24 @@ final class PhysicalMarkerTracker {
                         }
                     }
 
-                    let minRingPass = markerPriorityMode ? 6 : 7
-                    let minContrast: Float = markerPriorityMode ? (isDark ? 22.0 : 20.0) : 34.0
-                    let stdFactor: Float = markerPriorityMode ? 0.82 : 0.72
+                    let minRingPass = 7
+                    let minContrast: Float = isDark ? 44.0 : 36.0
+                    let stdFactor: Float = isDark ? 0.52 : 0.55
                     guard bestRingCount == 8,
                           bestRingPass >= minRingPass,
                           bestContrast >= minContrast,
-                          bestRStd < max(26.0, bestContrast * stdFactor) else { continue }
+                          bestRStd < max(22.0, bestContrast * stdFactor) else { continue }
+
+                    // Cổng độ sáng tuyệt đối & độ đồng nhất bên trong chấm để loại bóng đổ / họa tiết nhiễu
+                    if isDark {
+                        guard blobMean <= 105.0,
+                              bestRMean >= 125.0,
+                              blobStd < max(22.0, bestContrast * 0.45) else { continue }
+                    } else {
+                        guard blobMean >= 95.0,
+                              bestRMean <= 130.0,
+                              blobStd < max(24.0, bestContrast * 0.50) else { continue }
+                    }
                     let rMean = bestRMean
                     let contrastStrength = bestContrast
 
@@ -436,34 +450,27 @@ final class PhysicalMarkerTracker {
                     }
 
                     let zFinal: Float
-                    if ringDepths.count >= 6 {
-                        ringDepths.sort()
-                        let mid = ringDepths.count / 2
-                        let zMedian = ringDepths[mid]
-                        let q25 = ringDepths[ringDepths.count / 4]
-                        let q75 = ringDepths[(ringDepths.count * 3) / 4]
-                        // Mặt vành quanh marker phải tương đối liên tục
-                        let maxRingSpread: Float = markerPriorityMode ? 0.014 : 0.012
-                        guard (q75 - q25) < maxRingSpread else { continue }
+                    guard ringDepths.count >= 8 else { continue }
+                    ringDepths.sort()
+                    let mid = ringDepths.count / 2
+                    let zMedian = ringDepths[mid]
+                    let q25 = ringDepths[ringDepths.count / 4]
+                    let q75 = ringDepths[(ringDepths.count * 3) / 4]
+                    // Mặt vành quanh marker phải phẳng & liên tục (< 10 mm)
+                    guard (q75 - q25) < 0.010 else { continue }
 
-                        if zCenter > lo && zCenter < hi {
-                            // Nếu tâm tụt/lồi quá ngưỡng so với vành -> đây là hốc/cạnh vật, không phải sticker phẳng
-                            let maxCenterOffset: Float = markerPriorityMode ? 0.006 : 0.005
-                            guard abs(zCenter - zMedian) <= maxCenterOffset else { continue }
-                            zFinal = 0.5 * (zCenter + zMedian)
-                        } else {
-                            // Chấm đen/bóng làm rớt depth ở tâm -> dùng nội suy độ sâu vành xung quanh
-                            zFinal = zMedian
-                        }
-                    } else if zCenter > lo && zCenter < hi {
-                        zFinal = zCenter
+                    if zCenter > lo && zCenter < hi {
+                        // Nếu tâm tụt/lồi quá 4.5 mm so với vành -> đây là hốc/cạnh vật, không phải sticker phẳng
+                        guard abs(zCenter - zMedian) <= 0.0045 else { continue }
+                        zFinal = 0.5 * (zCenter + zMedian)
                     } else {
-                        continue
+                        // Chấm đen/bóng làm rớt depth ở tâm -> dùng nội suy độ sâu vành xung quanh
+                        zFinal = zMedian
                     }
 
                     guard zFinal > lo && zFinal < hi else { continue }
 
-                    // Kiểm kích thước vật lý thực tế của chấm marker
+                    // Kiểm kích thước vật lý thực tế của chấm marker (2.8 mm .. 22 mm)
                     let x0LUT = max(0, min(w - 2, Int(floor(ux))))
                     let y0LUT = max(0, min(h - 2, Int(floor(uy))))
                     let idx00 = y0LUT * w + x0LUT
@@ -472,9 +479,7 @@ final class PhysicalMarkerTracker {
                     let avgRayStep = max(1e-4, 0.5 * (dxStep + dyStep))
                     let diamPxFull = sqrt(Float(area) * 4.0 / .pi) * 2.0
                     let physDiam = diamPxFull * zFinal * avgRayStep
-                    let minPhysDiam: Float = markerPriorityMode ? 0.0018 : 0.003
-                    let maxPhysDiam: Float = markerPriorityMode ? 0.028 : 0.024
-                    guard physDiam >= minPhysDiam && physDiam <= maxPhysDiam else { continue }
+                    guard physDiam >= 0.0028 && physDiam <= 0.022 else { continue }
 
                     // Nội suy song tuyến tia chiếu từ LUT
                     let tx = ux - Float(x0LUT)
@@ -488,7 +493,7 @@ final class PhysicalMarkerTracker {
                     let pCam = SIMD3<Float>(rayX * zFinal, rayY * zFinal, zFinal)
 
                     var score = contrastStrength * min(1.5, Float(bestRingPass) / 6.0) / Float(axisRatio)
-                    if !isDark && bestRMean < 145.0 && (blobMean - bestRMean) >= 24.0 && bestRingPass >= 7 {
+                    if !isDark && bestRMean < 120.0 && (blobMean - bestRMean) >= 38.0 && bestRingPass == 8 {
                         score *= 1.8
                     }
                     let cand = DetectedPhysicalMarker(
@@ -520,9 +525,9 @@ final class PhysicalMarkerTracker {
             }
         }
 
-        if results.count > 48 {
+        if results.count > 36 {
             results.sort { $0.score > $1.score }
-            results.removeSubrange(48..<results.count)
+            results.removeSubrange(36..<results.count)
         }
         return results
     }
