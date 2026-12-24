@@ -80,13 +80,206 @@ enum ScanScaleMode: String, CaseIterable {
     }
 }
 
+enum AppScreen {
+    case home
+    case scan
+    case local
+}
+
+struct HomeView: View {
+    let savedCount: Int
+    let onScan: () -> Void
+    let onLocal: () -> Void
+
+    var body: some View {
+        VStack(spacing: 28) {
+            Spacer()
+
+            VStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.green.opacity(0.85), Color.teal.opacity(0.85)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 84, height: 84)
+                    Image(systemName: "cube.transparent.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(.white)
+                }
+                Text("Scan3D")
+                    .font(.largeTitle.bold())
+                Text("TrueDepth 3D Scanner")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 14) {
+                Button(action: onScan) {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.white.opacity(0.22))
+                                .frame(width: 52, height: 52)
+                            Image(systemName: "camera.viewfinder")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Scan")
+                                .font(.title3.bold())
+                                .foregroundStyle(.white)
+                            Text("Mở camera TrueDepth để quét vật thể 3D")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    .padding(18)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.green, Color(red: 0.12, green: 0.62, blue: 0.42)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onLocal) {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.blue.opacity(0.15))
+                                .frame(width: 52, height: 52)
+                            Image(systemName: "folder.fill")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.blue)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("Local")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.primary)
+                                if savedCount > 0 {
+                                    Text("\(savedCount)")
+                                        .font(.caption.bold().monospacedDigit())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(Color.blue.opacity(0.16))
+                                        .foregroundStyle(.blue)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            Text("Xem lại, đổi tên, xuất file & chia sẻ mô hình đã lưu")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(18)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+
+            Spacer()
+        }
+        .background(Color(.systemBackground))
+    }
+}
+
 struct ContentView: View {
     @StateObject private var s = Scanner()
+    @ObservedObject private var library = ScanLibraryStore.shared
+    @State private var screen: AppScreen = .home
     @State private var confirmDelete = false
     @State private var showOptions = false
 
     var body: some View {
+        Group {
+            switch screen {
+            case .home:
+                HomeView(
+                    savedCount: library.records.count,
+                    onScan: { screen = .scan },
+                    onLocal: { screen = .local }
+                )
+
+            case .local:
+                LocalLibraryView(
+                    store: library,
+                    onGoHome: { screen = .home },
+                    onGoScan: { screen = .scan }
+                )
+
+            case .scan:
+                scannerView
+            }
+        }
+        .onChange(of: screen) { next in
+            UIApplication.shared.isIdleTimerDisabled = (next == .scan)
+            if next == .scan {
+                s.enterScanner()
+            } else {
+                s.leaveScanner()
+            }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = (screen == .scan)
+            if screen == .scan {
+                s.enterScanner()
+            }
+        }
+    }
+
+    private var scannerView: some View {
         VStack(spacing: 8) {
+            if s.phase == .idle || s.phase == .finished {
+                HStack {
+                    Button {
+                        screen = .home
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
+                            Text("Home")
+                        }
+                    }
+                    Spacer()
+                    Text(s.phase == .idle ? "Quét 3D" : (s.currentSavedRecordName ?? "Kết quả quét"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        screen = .local
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                            if library.records.count > 0 {
+                                Text("\(library.records.count)")
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                    }
+                    .accessibilityLabel("Local")
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+            }
+
             ZStack {
                 Color.black
                 if s.phase == .finished {
@@ -221,7 +414,7 @@ struct ContentView: View {
                 .padding(.horizontal)
 
             case .finished:
-                HStack(spacing: 20) {
+                HStack(spacing: 12) {
                     Menu("Xuất file") {
                         ForEach(Format.allCases, id: \.self) { f in
                             Button(f.rawValue) { s.export(f) }
@@ -229,16 +422,22 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
 
+                    Button("Quét mới") { s.reset() }
+                        .buttonStyle(.bordered)
+
                     Button("Xóa", role: .destructive) { confirmDelete = true }
                         .buttonStyle(.bordered)
                 }
                 if let url = s.file {
                     ShareLink("Gửi \(url.lastPathComponent)", item: url)
+                        .font(.caption)
                 }
             }
         }
         .padding(.bottom, 8)
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true; s.start() }
+        .sheet(item: $s.shareItem) { item in
+            ActivityShareSheet(url: item.url)
+        }
         .onChange(of: s.depth) { v in s.setDepth(v) }
         .onChange(of: s.scanROI) { r in s.setROI(r) }
         .onChange(of: s.objectMode) { m in s.setIdleObjectMode(m) }
@@ -249,10 +448,10 @@ struct ContentView: View {
             s.setIdleScaleMode(sc)
         }
         .alert("Xóa bản quét này?", isPresented: $confirmDelete) {
-            Button("Xóa", role: .destructive) { s.reset() }
+            Button("Xóa", role: .destructive) { s.deleteCurrentAndReset() }
             Button("Không", role: .cancel) {}
         } message: {
-            Text("Dữ liệu vừa quét sẽ bị xóa để quét lại từ đầu.")
+            Text("Dữ liệu vừa quét sẽ bị xóa khỏi Local để quét lại từ đầu.")
         }
     }
 }
@@ -631,6 +830,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     @Published var hasStartedFirstShot = false
     @Published var status = "Đang mở camera..."
     @Published var file: URL?
+    @Published var shareItem: ExportedShareItem?
+    @Published var currentSavedRecordName: String?
     @Published var liveOverlayImage: UIImage?
     @Published var previewDots: [SIMD2<Float>] = []
     @Published var yellowDots: [SIMD2<Float>] = []
@@ -703,6 +904,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var isRelocBusy = false
     private var lockedMarkerCount = 0
     private var storedKeyframeCount = 0
+    private var storedBranchCount = 0
+    private var lastRelocPose = matrix_identity_float4x4
+    private var hasLastRelocPose = false
+    private var isCameraDesired = false
+    private var currentSavedScanID: String?
     private var lostFrames = 0
     private var pendingRelocCandidates: [simd_float4x4] = []
     private var pendingVerifyPose: simd_float4x4?
@@ -763,8 +969,46 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     func start() {
+        enterScanner()
+    }
+
+    func enterScanner() {
+        queue.async {
+            self.isCameraDesired = true
+        }
         AVCaptureDevice.requestAccess(for: .video) { ok in
-            if ok { self.queue.async { self.setup() } }
+            guard ok else {
+                DispatchQueue.main.async { self.status = "Cần cấp quyền Camera để quét 3D" }
+                return
+            }
+            self.queue.async {
+                guard self.isCameraDesired else { return }
+                if self.captureDevice == nil {
+                    self.setup()
+                } else {
+                    if self.motion.isDeviceMotionAvailable && !self.motion.isDeviceMotionActive {
+                        self.motion.deviceMotionUpdateInterval = 1.0 / 60.0
+                        self.motion.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+                    }
+                    if self.currentPhase != .finished && !self.session.isRunning {
+                        self.activeTargetFPS = 0
+                        self.applyCaptureFPS(self.thermalTargetFPS())
+                        self.session.startRunning()
+                    }
+                }
+            }
+        }
+    }
+
+    func leaveScanner() {
+        queue.async {
+            self.isCameraDesired = false
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            if self.motion.isDeviceMotionActive {
+                self.motion.stopDeviceMotionUpdates()
+            }
         }
     }
 
@@ -880,6 +1124,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         outputSynchronizer = sync
 
         session.commitConfiguration()
+        guard isCameraDesired else { return }
         activeTargetFPS = 0
         applyCaptureFPS(thermalTargetFPS())
         session.startRunning()
@@ -935,6 +1180,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         isTrackingLocked = false
         hasStartedFirstShot = false
         file = nil
+        shareItem = nil
+        currentSavedRecordName = nil
 
         queue.async {
             self.scanGeneration += 1
@@ -943,6 +1190,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.activeScaleMode = chosenScaleMode
             self.activeMirror45 = chosenMirror
             self.isRecordingActive = false
+            self.currentSavedScanID = nil
             self.currentDepthLimit = chosenDepth
             self.currentROI = chosenROI
             self.currentPhase = .scanning
@@ -966,6 +1214,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
             self.storedKeyframeCount = 0
+            self.storedBranchCount = 0
+            self.hasLastRelocPose = false
+            self.lastRelocPose = matrix_identity_float4x4
             self.lostFrames = 0
             self.framesSinceIntegrate = 0
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
@@ -975,11 +1226,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.lastIntegratedPose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
 
-            if !self.session.isRunning {
+            if self.isCameraDesired && !self.session.isRunning {
                 self.activeTargetFPS = 0
                 self.applyCaptureFPS(self.thermalTargetFPS())
                 self.session.startRunning()
-            } else {
+            } else if self.isCameraDesired {
                 self.applyCaptureFPS(self.thermalTargetFPS())
             }
 
@@ -1001,6 +1252,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         isRecording = false
         isTrackingLocked = false
         file = nil
+        shareItem = nil
 
         queue.async {
             self.currentPhase = .finished
@@ -1008,9 +1260,24 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             let useGPU = (self.gpuMesher != nil)
             let denseSnap = useGPU ? nil : self.fallbackMesher.makeSnapshot()
             let gen = self.scanGeneration
+            let modeSummary = "\(self.activeObjectMode.rawValue) • \(self.activeMarkerMode.rawValue) • \(self.activeScaleMode.shortLabel)"
             if self.session.isRunning {
                 self.session.stopRunning()
             }
+            // Giải phóng ngay toàn bộ RAM cây nhánh & mốc tracking trước đỉnh Marching Cubes
+            self.resetTrackingBuffers()
+            self.physicalTracker.reset()
+            self.relocQueue.async { self.relocalizer.reset() }
+            self.cachedYellowWorldPts.removeAll(keepingCapacity: false)
+            self.cachedRedWorldPts.removeAll(keepingCapacity: false)
+            self.pendingRelocCandidates.removeAll(keepingCapacity: false)
+            self.pendingVerifyPose = nil
+            self.lockedMarkerCount = 0
+            self.storedKeyframeCount = 0
+            self.storedBranchCount = 0
+            self.hasLastRelocPose = false
+            self.lastRelocPose = matrix_identity_float4x4
+
             DispatchQueue.main.async {
                 self.liveOverlayImage = nil
                 self.previewDots = []
@@ -1058,11 +1325,38 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt (\(finalMesh.vertices.count) đỉnh)" : "Chưa thu được bề mặt"
                 }
                 self.queue.async {
-                    if self.scanGeneration == gen {
-                        self.lastMesh = finalMesh
-                        self.write(.plyBinary, name: "goc", silent: true)
+                    guard self.scanGeneration == gen else { return }
+                    self.lastMesh = finalMesh
+                    guard !finalMesh.vertices.isEmpty else { return }
+                    Task { @MainActor in
+                        ScanLibraryStore.shared.saveScan(mesh: finalMesh, modeSummary: modeSummary) { record in
+                            guard let record else { return }
+                            self.queue.async {
+                                guard self.scanGeneration == gen else { return }
+                                self.currentSavedScanID = record.id
+                                DispatchQueue.main.async {
+                                    if self.phase == .finished {
+                                        self.currentSavedRecordName = record.name
+                                        self.status = "Đã lưu Local • \(triCount) mặt (\(finalMesh.vertices.count) đỉnh)"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    func deleteCurrentAndReset() {
+        queue.async {
+            let idToDelete = self.currentSavedScanID
+            self.currentSavedScanID = nil
+            DispatchQueue.main.async {
+                if let idToDelete {
+                    ScanLibraryStore.shared.delete(id: idToDelete)
+                }
+                self.reset()
             }
         }
     }
@@ -1073,10 +1367,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         isTrackingLocked = false
         hasStartedFirstShot = false
         file = nil
+        shareItem = nil
+        currentSavedRecordName = nil
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
             self.isRecordingActive = false
+            self.currentSavedScanID = nil
             self.meshQueue.sync {}
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
@@ -1093,6 +1390,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.isRelocBusy = false
             self.lockedMarkerCount = 0
             self.storedKeyframeCount = 0
+            self.storedBranchCount = 0
+            self.hasLastRelocPose = false
+            self.lastRelocPose = matrix_identity_float4x4
             self.lostFrames = 0
             self.framesSinceIntegrate = 0
             self.pendingRelocCandidates.removeAll(keepingCapacity: true)
@@ -1102,10 +1402,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.lastIntegratedPose = matrix_identity_float4x4
             self.lastQuat = self.currentQuat()
 
-            self.activeTargetFPS = 0
-            self.applyCaptureFPS(self.thermalTargetFPS())
-            if !self.session.isRunning {
-                self.session.startRunning()
+            if self.isCameraDesired {
+                self.activeTargetFPS = 0
+                self.applyCaptureFPS(self.thermalTargetFPS())
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
             }
 
             DispatchQueue.main.async {
@@ -1121,7 +1423,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
     }
 
-    func export(_ f: Format) { queue.async { self.write(f, name: "scan") } }
+    func export(_ f: Format) {
+        let baseName = currentSavedRecordName ?? "scan"
+        queue.async { self.write(f, name: baseName, silent: false) }
+    }
 
     private func currentQuat() -> simd_quatf? {
         guard let q = motion.deviceMotion?.attitude.quaternion else { return nil }
@@ -1550,6 +1855,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     if !isRelocBusy,
                        let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                  w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                        lastRelocPose = pose
+                        hasLastRelocPose = true
                         scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
                     }
                     message = "ĐANG QUÉT • \(blockSummary()) • 0 mốc vàng" + thermalNote
@@ -1625,9 +1932,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             } else {
                                 framesSinceIntegrate += 1
                             }
-                            if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 350,
+                            if !isRelocBusy && shouldCaptureRelocKeyframe(currentPose: pose),
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                          w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                lastRelocPose = pose
+                                hasLastRelocPose = true
                                 scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
                             }
                         }
@@ -1691,14 +2000,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                         cachedRedWorldPts = updatedRed
                                     }
                                 }
-                                if goodFrameCount % 8 == 1 && !isRelocBusy && storedKeyframeCount < 350,
+                                if !isRelocBusy && shouldCaptureRelocKeyframe(currentPose: pose),
                                    let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
                                                              w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                    lastRelocPose = pose
+                                    hasLastRelocPose = true
                                     scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
                                 }
                             }
                             let pmCount = physicalTracker.confirmedCount
-                            let markerSuffix = (shouldRunPhysicalMarkers && pmCount > 0) ? "\(pmCount) đỏ" : "\(storedKeyframeCount) KF"
+                            let markerSuffix = (shouldRunPhysicalMarkers && pmCount > 0) ? "\(pmCount) đỏ" : "\(storedBranchCount)n/\(storedKeyframeCount)a"
                             let degNote = res.isDegenerate ? " • Khóa trục" : ""
                             message = (gpuMesher != nil
                                 ? "ĐANG QUÉT • \(blockSummary()) • \(markerSuffix)\(degNote)"
@@ -1711,12 +2022,19 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         lostFrames += 1
                         var recovered = false
                         let checkedSamples = max(1, (samples.count + 3) / 4)
-                        let minRelocPairs = min(160, max(80, checkedSamples / 3))
+                        let minRelocPairs = min(150, max(75, checkedSamples / 3))
+                        func isRelocFitValid(rms: Float, inlierRatio: Float, overlapRatio: Float, count: Int, isDegenerate: Bool, rmsFull: Float, rmsPartial: Float) -> Bool {
+                            let fullOK = (rms < rmsFull && inlierRatio >= 0.42 && count >= minRelocPairs)
+                            let partialOK = (rms < rmsPartial && overlapRatio >= 0.58 && count >= 65 && !isDegenerate)
+                            return fullOK || partialOK
+                        }
+
                         if let verify = pendingVerifyPose {
                             pendingVerifyPose = nil
                             if let confirmed = align(samples, initPose: verify, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                      roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1),
-                               confirmed.rms < 0.0021, confirmed.inlierRatio >= 0.44, confirmed.count >= minRelocPairs {
+                               isRelocFitValid(rms: confirmed.rms, inlierRatio: confirmed.inlierRatio, overlapRatio: confirmed.overlapRatio,
+                                               count: confirmed.count, isDegenerate: confirmed.isDegenerate, rmsFull: 0.0021, rmsPartial: 0.0018) {
                                 lastDeltaPose = matrix_identity_float4x4
                                 pose = confirmed.pose
                                 lastQuat = qNow
@@ -1725,22 +2043,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 pendingRelocCandidates.removeAll(keepingCapacity: true)
                                 recovered = true
                                 message = (recordingNow
-                                    ? "ĐÃ BÁM LẠI! • \(blockSummary()) • \(storedKeyframeCount) KF"
+                                    ? "ĐÃ BÁM LẠI! • \(blockSummary()) • \(storedBranchCount)n/\(storedKeyframeCount)a"
                                     : "ĐÃ BÁM LẠI! • Bấm (-) quét tiếp • \(blockSummary())") + thermalNote
                             }
                         } else if !pendingRelocCandidates.isEmpty {
                             let cands = pendingRelocCandidates
                             pendingRelocCandidates.removeAll(keepingCapacity: true)
                             var bestPose: simd_float4x4?
-                            var bestRatio: Float = 0
+                            var bestCount = 0
                             var bestRms: Float = .greatestFiniteMagnitude
                             for cand in cands {
                                 if let fit = align(samples, initPose: cand, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1, wideCapture: true),
-                                   fit.rms < 0.0022, fit.inlierRatio >= 0.44, fit.count >= minRelocPairs {
-                                    if fit.inlierRatio > bestRatio || (fit.inlierRatio == bestRatio && fit.rms < bestRms) {
+                                   isRelocFitValid(rms: fit.rms, inlierRatio: fit.inlierRatio, overlapRatio: fit.overlapRatio,
+                                                   count: fit.count, isDegenerate: fit.isDegenerate, rmsFull: 0.0022, rmsPartial: 0.0019) {
+                                    if fit.count > bestCount || (fit.count == bestCount && fit.rms < bestRms) {
                                         bestPose = fit.pose
-                                        bestRatio = fit.inlierRatio
+                                        bestCount = fit.count
                                         bestRms = fit.rms
                                     }
                                 }
@@ -1762,7 +2081,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 : ((shouldRunPhysicalMarkers && pmCount >= 3)
                                     ? "\(prefix) • Đưa thấy >=3 marker đỏ (\(pmCount) đã nhớ)"
                                     : (storedKeyframeCount >= 1
-                                        ? "\(prefix) • Đang tìm góc bám (Gyro+Ảnh \(storedKeyframeCount) KF)"
+                                        ? "\(prefix) • Tìm nhánh (\(storedBranchCount) nhánh/\(storedKeyframeCount) ảnh)"
                                         : "\(prefix) • Đưa chậm về góc cũ"))) + thermalNote
                         }
                     }
@@ -1909,6 +2228,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
     }
 
+    private func shouldCaptureRelocKeyframe(currentPose: simd_float4x4) -> Bool {
+        if !hasLastRelocPose { return true }
+        if Self.rotationAngle(currentPose, lastRelocPose) >= 0.14 { return true } // ~8°
+        let p0 = SIMD3<Float>(lastRelocPose.columns.3.x, lastRelocPose.columns.3.y, lastRelocPose.columns.3.z)
+        let p1 = SIMD3<Float>(currentPose.columns.3.x, currentPose.columns.3.y, currentPose.columns.3.z)
+        return simd_distance(p0, p1) >= 0.030 // 3 cm
+    }
+
     private func scheduleRelocUpdate(visualFrame: VisualDepthFrame, pose: simd_float4x4, attitude: simd_quatf?, gen: Int) {
         isRelocBusy = true
         relocQueue.async { [weak self] in
@@ -1916,11 +2243,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.relocalizer.updateKeyframe(frame: visualFrame, pose: pose, attitude: attitude)
             let count = self.relocalizer.lockedCount
             let kfCount = self.relocalizer.keyframeCount
+            let bCount = self.relocalizer.branchCount
             let updatedPts = self.relocalizer.consumeMarkerPositionsIfChanged()
             self.queue.async {
                 if self.scanGeneration == gen {
                     self.lockedMarkerCount = count
                     self.storedKeyframeCount = kfCount
+                    self.storedBranchCount = bCount
                     if let updatedPts {
                         self.cachedYellowWorldPts = updatedPts
                     }
@@ -1931,10 +2260,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     private func scheduleRelocSearch(visualFrame: VisualDepthFrame, attitude: simd_quatf?, gen: Int) {
+        let useGyroPrior = (activeObjectMode != .turntable)
+        let cFromD = activeMirror45 ? vcamFromDevMirror45 : camFromDev
         isRelocBusy = true
         relocQueue.async { [weak self] in
             guard let self else { return }
-            let cands = self.relocalizer.estimatePoses(from: visualFrame, currentAttitude: attitude)
+            let cands = self.relocalizer.estimatePoses(
+                from: visualFrame,
+                currentAttitude: attitude,
+                useGyroPrior: useGyroPrior,
+                cFromD: cFromD
+            )
             self.queue.async {
                 if self.scanGeneration == gen && self.currentPhase == .scanning {
                     self.pendingRelocCandidates = cands
@@ -2041,7 +2377,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
                        maxDepth: Float,
                        roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int,
-                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, count: Int, isDegenerate: Bool)? {
+                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, overlapRatio: Float, count: Int, isDegenerate: Bool)? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
@@ -2080,10 +2416,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var t = initPose
         var rms: Float = 1
         var count = 0
+        var overlapCount = 0
         var finalDegenerate = false
         let totalIters = wideCapture ? 10 : 8
         let checkedCount = max(1, (samples.count + 3) / 4)
-        let minPairs = wideCapture ? min(150, max(80, checkedCount / 3)) : min(100, max(60, checkedCount / 4))
+        let minPairs = wideCapture ? min(110, max(55, checkedCount / 8)) : min(100, max(60, checkedCount / 4))
         let maxRms: Float = wideCapture ? 0.0022 : 0.003
 
         var A = [Double](repeating: 0, count: 42)
@@ -2102,6 +2439,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 ? (iter < 4 ? 0.045 : 0.012)
                 : (iter < 3 ? 0.045 : 0.012)
             var center = SIMD3<Float>()
+            overlapCount = 0
             pairs.removeAll(keepingCapacity: true)
             for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
@@ -2110,8 +2448,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 guard qc.z > 0.04 else { continue }
                 let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
-                guard let m = ref[v * gw + u],
-                      simd_distance(q, m.p) < maxDist,
+                guard let m = ref[v * gw + u] else { continue }
+                overlapCount += 1
+                guard simd_distance(q, m.p) < maxDist,
                       simd_dot(SIMD3(n4.x, n4.y, n4.z), m.n) > 0.65 else { continue }
                 pairs.append((q, m))
                 center += q
@@ -2150,7 +2489,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         }
         guard rms < maxRms else { return nil }
         let inlierRatio = Float(count) / Float(checkedCount)
-        return (rms, t, inlierRatio, count, finalDegenerate)
+        let overlapRatio = overlapCount > 0 ? Float(count) / Float(overlapCount) : 0
+        return (rms, t, inlierRatio, overlapRatio, count, finalDegenerate)
     }
 
     private func fuse(_ samples: [Sample]) {
@@ -2185,78 +2525,23 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     private func write(_ f: Format, name: String, silent: Bool = false) {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         ensureFinalMeshForExport()
-
-        if f == .stl || f == .obj {
-            guard !lastMesh.indices.isEmpty else {
-                if !silent {
-                    DispatchQueue.main.async { self.status = "Chưa có mesh để xuất" }
-                }
-                return
-            }
-            let ext = (f == .stl) ? "stl" : "obj"
-            let data = (f == .stl) ? TSDFMesher.encodeSTL(lastMesh) : TSDFMesher.encodeOBJ(lastMesh)
-            let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
-            do {
-                try data.write(to: url)
-                let triCount = lastMesh.indices.count / 3
-                if !silent {
-                    DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(triCount) mặt" }
-                }
-            } catch {
-                if !silent {
-                    DispatchQueue.main.async { self.status = "Lỗi lưu file" }
-                }
-            }
-            return
-        }
-
-        let vCount = lastMesh.vertices.count
-        guard vCount > 0 else {
-            if !silent {
-                DispatchQueue.main.async { self.status = "Chưa có điểm để xuất" }
-            }
-            return
-        }
-        let ext: String
-        switch f {
-        case .plyBinary, .plyText: ext = "ply"
-        case .xyz: ext = "xyz"
-        case .asc: ext = "asc"
-        case .stl, .obj: ext = "obj"
-        }
-        var data = Data()
-        if ext == "ply" {
-            let kind = f == .plyBinary ? "binary_little_endian" : "ascii"
-            let props = ["x", "y", "z", "nx", "ny", "nz"].map { "property float \($0)\n" }.joined()
-            data.append(Data("ply\nformat \(kind) 1.0\nelement vertex \(vCount)\n\(props)end_header\n".utf8))
-        }
-        var text = ""
-        if f != .plyBinary { text.reserveCapacity(vCount * 48) }
-        for i in 0..<vCount {
-            let p = lastMesh.vertices[i] * 1000.0
-            let rawN = (i < lastMesh.normals.count) ? lastMesh.normals[i] : SIMD3<Float>(0, 0, 1)
-            let nLen = simd_length(rawN)
-            let n = nLen > 1e-6 ? (rawN / nLen) : SIMD3<Float>(0, 0, 1)
-            if f == .plyBinary {
-                for var v in [p.x, p.y, p.z, n.x, n.y, n.z] { withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
-            } else if f == .plyText {
-                text += "\(p.x) \(p.y) \(p.z) \(n.x) \(n.y) \(n.z)\n"
-            } else {
-                text += "\(p.x) \(p.y) \(p.z)\n"
-            }
-        }
-        if !text.isEmpty { data.append(Data(text.utf8)) }
-        let url = dir.appendingPathComponent("\(name)_\(Int(Date().timeIntervalSince1970)).\(ext)")
         do {
-            try data.write(to: url)
+            let url = try ScanExportHelper.exportMesh(lastMesh, format: f, baseName: name)
             if !silent {
-                DispatchQueue.main.async { self.file = url; self.status = "Đã lưu \(vCount) điểm" }
+                let isMesh = (f == .stl || f == .obj)
+                let msg = isMesh ? "Đã lưu \(lastMesh.indices.count / 3) mặt" : "Đã lưu \(lastMesh.vertices.count) điểm"
+                DispatchQueue.main.async {
+                    self.file = url
+                    self.shareItem = ExportedShareItem(url: url)
+                    self.status = msg
+                }
             }
         } catch {
             if !silent {
-                DispatchQueue.main.async { self.status = "Lỗi lưu file" }
+                DispatchQueue.main.async {
+                    self.status = error.localizedDescription
+                }
             }
         }
     }
