@@ -1879,16 +1879,14 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     let icpRes = align(samples, initPose: mEst.pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
                                        roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1)
                     var chosenPose = mEst.pose
-                    var allowMapAdd = (mEst.meanErr < 0.0022 && mEst.inliers >= 3)
+                    var allowMapAdd = (mEst.meanErr < 0.0038 && mEst.inliers >= 3)
                     if let icp = icpRes {
                         let tDiff = simd_distance(
                             SIMD3(icp.pose.columns.3.x, icp.pose.columns.3.y, icp.pose.columns.3.z),
                             SIMD3(mEst.pose.columns.3.x, mEst.pose.columns.3.y, mEst.pose.columns.3.z)
                         )
                         let rDiff = Self.rotationAngle(icp.pose, mEst.pose)
-                        let maxT: Float = (activeMarkerMode == .marker) ? 0.0015 : 0.0025
-                        let maxR: Float = (activeMarkerMode == .marker) ? 0.022 : 0.035
-                        if !icp.isDegenerate && icp.rms < 0.0020 && tDiff < maxT && rDiff < maxR {
+                        if !icp.isDegenerate && icp.rms < 0.0022 && tDiff < 0.006 && rDiff < 0.06 {
                             chosenPose = icp.pose
                             allowMapAdd = true
                         }
@@ -1903,7 +1901,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     pendingRelocCandidates.removeAll(keepingCapacity: true)
 
                     if recordingNow {
-                        let goodFit = (mEst.meanErr < 0.0025) || ((icpRes?.rms ?? 1.0) < 0.0022)
+                        let goodFit = (mEst.meanErr < 0.0038) || ((icpRes?.rms ?? 1.0) < 0.0022)
                         if goodFit {
                             fuse(samples)
                             goodFrameCount += 1
@@ -1946,7 +1944,13 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         }
                         message = "ĐANG QUÉT (Đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)) • \(blockSummary())" + thermalNote
                     } else {
-                        message = "ĐÃ BÁM (Đỏ \(mEst.inliers)) • Bấm (-) quét tiếp • \(blockSummary())" + thermalNote
+                        if allowMapAdd && !detectedPhysical.isEmpty {
+                            physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                            if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                                cachedRedWorldPts = updatedRed
+                            }
+                        }
+                        message = "ĐÃ BÁM (Đỏ \(mEst.inliers)/\(physicalTracker.confirmedCount)) • Bấm (-) quét tiếp • \(blockSummary())" + thermalNote
                     }
                 } else {
                     let rotDiff = Self.rotationAngle(pred, pose)
@@ -1994,7 +1998,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 } else {
                                     framesSinceIntegrate += 1
                                 }
-                                if shouldRunPhysicalMarkers && res.rms < 0.0020 && !detectedPhysical.isEmpty {
+                                if shouldRunPhysicalMarkers && res.rms < 0.0022 && !detectedPhysical.isEmpty {
                                     physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
                                     if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
                                         cachedRedWorldPts = updatedRed
@@ -2015,6 +2019,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 ? "ĐANG QUÉT • \(blockSummary()) • \(markerSuffix)\(degNote)"
                                 : "ĐANG QUÉT • \(liveTriCount) mặt • \(markerSuffix)\(degNote)") + thermalNote
                         } else {
+                            if shouldRunPhysicalMarkers && res.rms < 0.0022 && !detectedPhysical.isEmpty {
+                                physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                                if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                                    cachedRedWorldPts = updatedRed
+                                }
+                            }
                             let degNote = res.isDegenerate ? " • Khóa trục" : ""
                             message = "ĐÃ BÁM • Bấm (-) quét tiếp • \(blockSummary())\(degNote)" + thermalNote
                         }

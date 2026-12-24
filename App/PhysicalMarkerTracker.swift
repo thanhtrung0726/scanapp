@@ -15,6 +15,7 @@ struct DetectedPhysicalMarker {
     var screenNorm: SIMD2<Float>
     var radiusNorm: Float
     var pCam: SIMD3<Float>
+    var rayNorm: SIMD2<Float> // (X/Z, Y/Z) đã khử méo thấu kính & gương 45° cho PnP
     var isDark: Bool
     var physRadius: Float
     var score: Float
@@ -37,8 +38,11 @@ struct MarkerPoseEstimate {
     var isGlobalMatch: Bool
 }
 
-/// Bộ nhận diện & ghi nhớ tọa độ 3D thực của các chấm tròn marker (đen/trắng tương phản cao)
-/// trên vật thể hoặc bàn xoay, tự động highlight chấm đỏ và bám chòm sao 3D bất biến xoay.
+/// Bộ nhận diện marker vòng tròn đồng tâm kiểu công nghiệp (WhyCon / Photogrammetry):
+/// 1) Độ phân giải đầy đủ (w × h) với ảnh tích phân kép (25×25 & 15×15)
+/// 2) Kiểm tra cấu trúc topo vòng đen bao kín lõi trắng/xám + đồng tâm + tỉ lệ diện tích bất biến phối cảnh
+/// 3) Tinh chỉnh tâm sub-pixel bằng cực đại gradient trên 16 tia hướng tâm (trung vị 8 cặp đối xứng)
+/// 4) Giải tư thế lai 2D-Ray PnP + mỏ neo 3D mềm, triệt nhiễu chiều sâu Z của TrueDepth
 final class PhysicalMarkerTracker {
     private(set) var globalMarkers: [GlobalPhysicalMarker] = []
 
@@ -53,12 +57,27 @@ final class PhysicalMarkerTracker {
     private var lastEmittedVersion = -1
 
     // Bộ đệm tái sử dụng mỗi frame để tránh cấp phát heap liên tục
-    private var grayHalf: [UInt8] = []
+    private var grayFull: [UInt8] = []
     private var integral: [Int32] = []
     private var visited: [UInt8] = []
+    private var ringVisited: [UInt16] = []
+    private var ringStamp: UInt16 = 0
     private var bfsQueue: [Int] = []
-    private var hwCached = 0
-    private var hhCached = 0
+    private var ringQueue: [Int] = []
+    private var borderDarkSeeds: [Int] = []
+    private var wCached = 0
+    private var hCached = 0
+
+    // 16 hướng tia hướng tâm cho tinh chỉnh sub-pixel
+    private static let rayDirs16: [(Float, Float)] = (0..<16).map { k in
+        let a = Float(k) * (.pi / 8.0)
+        return (cos(a), sin(a))
+    }
+
+    private static let ringAngles8: [(Float, Float)] = [
+        (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
+        (-1.0, 0.0), (-0.7071, -0.7071), (0.0, -1.0), (0.7071, -0.7071)
+    ]
 
     // Cache tam giác chòm sao marker toàn cục để tìm lại góc mất bám trong O(log M)
     private struct GlobalTriangle {
@@ -68,7 +87,6 @@ final class PhysicalMarkerTracker {
         var d1: Float // ngắn nhất
         var d2: Float // trung bình
         var d3: Float // dài nhất
-        var darkBits: UInt8
     }
 
     private var triCache: [GlobalTriangle] = []
@@ -102,7 +120,7 @@ final class PhysicalMarkerTracker {
                 lo: Float, hi: Float,
                 rayLUTX: [Float], rayLUTY: [Float],
                 markerPriorityMode: Bool = false) -> [DetectedPhysicalMarker] {
-        guard w >= 32, h >= 32,
+        guard w >= 48, h >= 48,
               rayLUTX.count == w * h,
               rayLUTY.count == w * h,
               let vb = videoBuffer,
@@ -119,70 +137,83 @@ final class PhysicalMarkerTracker {
         let yRow = CVPixelBufferGetBytesPerRowOfPlane(vb, 0)
         guard vw >= 32, vh >= 32 else { return [] }
 
-        let hw = w / 2
-        let hh = h / 2
-        let halfCount = hw * hh
-        let intStride = hw + 1
-        let intCount = intStride * (hh + 1)
+        let total = w * h
+        let intStride = w + 1
+        let intCount = intStride * (h + 1)
 
-        if hwCached != hw || hhCached != hh || grayHalf.count != halfCount {
-            hwCached = hw
-            hhCached = hh
-            grayHalf = [UInt8](repeating: 0, count: halfCount)
+        if wCached != w || hCached != h || grayFull.count != total {
+            wCached = w
+            hCached = h
+            grayFull = [UInt8](repeating: 0, count: total)
             integral = [Int32](repeating: 0, count: intCount)
-            visited = [UInt8](repeating: 0, count: halfCount)
-            bfsQueue.reserveCapacity(512)
+            visited = [UInt8](repeating: 0, count: total)
+            ringVisited = [UInt16](repeating: 0, count: total)
+            ringStamp = 0
+            bfsQueue.reserveCapacity(3000)
+            ringQueue.reserveCapacity(8192)
+            borderDarkSeeds.reserveCapacity(64)
         } else {
             visited.withUnsafeMutableBufferPointer { buf in
-                if let base = buf.baseAddress { memset(base, 0, halfCount) }
+                if let base = buf.baseAddress { memset(base, 0, total) }
             }
             for i in 0..<intStride { integral[i] = 0 }
         }
 
-        // 1. Lấy mẫu Y-plane 2x và dựng bảng tổng tích phân 2D (Integral Image)
-        for hy in 0..<hh {
-            let y = hy * 2
+        // 1. Chép ảnh xám đầy đủ (w × h) và dựng bảng tổng tích phân 2D
+        for y in 0..<h {
             let vy = min(vh - 1, y * vh / h)
             let srcLine = yPtr.advanced(by: vy * yRow)
-            let gBase = hy * hw
-            let iCur = (hy + 1) * intStride
-            let iPrev = hy * intStride
+            let gBase = y * w
+            let iCur = (y + 1) * intStride
+            let iPrev = y * intStride
             integral[iCur] = 0
             var rowSum: Int32 = 0
-            for hx in 0..<hw {
-                let x = hx * 2
+            for x in 0..<w {
                 let vx = min(vw - 1, x * vw / w)
                 let val = srcLine[vx]
-                grayHalf[gBase + hx] = val
+                grayFull[gBase + x] = val
                 rowSum += Int32(val)
-                integral[iCur + hx + 1] = integral[iPrev + hx + 1] + rowSum
+                integral[iCur + x + 1] = integral[iPrev + x + 1] + rowSum
             }
         }
 
         @inline(__always)
-        func localMean19(_ x: Int, _ y: Int) -> Int {
-            let x0 = x - 9
-            let y0 = y - 9
-            let x1 = x + 10
-            let y1 = y + 10
+        func localMean25(_ x: Int, _ y: Int) -> Int {
+            let x0 = x - 12
+            let y0 = y - 12
+            let x1 = x + 13
+            let y1 = y + 13
             let sum = integral[y1 * intStride + x1]
                     - integral[y0 * intStride + x1]
                     - integral[y1 * intStride + x0]
                     + integral[y0 * intStride + x0]
-            return Int(sum) / 361
+            return Int(sum) / 625
         }
 
         @inline(__always)
-        func localMean11(_ x: Int, _ y: Int) -> Int {
-            let x0 = x - 5
-            let y0 = y - 5
-            let x1 = x + 6
-            let y1 = y + 6
+        func localMean15(_ x: Int, _ y: Int) -> Int {
+            let x0 = x - 7
+            let y0 = y - 7
+            let x1 = x + 8
+            let y1 = y + 8
             let sum = integral[y1 * intStride + x1]
                     - integral[y0 * intStride + x1]
                     - integral[y1 * intStride + x0]
                     + integral[y0 * intStride + x0]
-            return Int(sum) / 121
+            return Int(sum) / 225
+        }
+
+        @inline(__always)
+        func sampleBilinearGray(_ fx: Float, _ fy: Float) -> Float {
+            let x0 = max(0, min(w - 2, Int(floor(fx))))
+            let y0 = max(0, min(h - 2, Int(floor(fy))))
+            let tx = fx - Float(x0)
+            let ty = fy - Float(y0)
+            let row0 = y0 * w + x0
+            let row1 = row0 + w
+            let top = Float(grayFull[row0]) * (1.0 - tx) + Float(grayFull[row0 + 1]) * tx
+            let bot = Float(grayFull[row1]) * (1.0 - tx) + Float(grayFull[row1 + 1]) * tx
+            return top * (1.0 - ty) + bot * ty
         }
 
         @inline(__always)
@@ -197,339 +228,615 @@ final class PhysicalMarkerTracker {
         }
 
         @inline(__always)
-        func sampleFullGray(_ px: Int, _ py: Int) -> Int {
-            let cx = max(0, min(w - 1, px))
-            let cy = max(0, min(h - 1, py))
-            let vx = min(vw - 1, cx * vw / w)
-            let vy = min(vh - 1, cy * vh / h)
-            return Int(yPtr.advanced(by: vy * yRow)[vx])
+        func nextRingStamp() -> UInt16 {
+            if ringStamp == UInt16.max {
+                ringVisited.withUnsafeMutableBufferPointer { buf in
+                    if let base = buf.baseAddress { memset(base, 0, total * 2) }
+                }
+                ringStamp = 1
+            } else {
+                ringStamp += 1
+            }
+            return ringStamp
         }
 
-        let margin = 10
+        let margin = 14
         var results: [DetectedPhysicalMarker] = []
-        results.reserveCapacity(36)
+        results.reserveCapacity(40)
 
-        // Quét cả chấm tối (dark = true) lẫn chấm sáng/xám trong vòng đen (dark = false)
-        let darkPasses = [true, false]
-        let ringAngles: [(Float, Float)] = [
-            (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
-            (-1.0, 0.0), (-0.7071, -0.7071), (0.0, -1.0), (0.7071, -0.7071)
-        ]
+        // Stage 1: Tìm lõi tròn trắng/xám (I) của marker vòng đồng tâm kiểu WhyCon
+        for sy in stride(from: margin, to: h - margin, by: 2) {
+            let rowOff = sy * w
+            for sx in stride(from: margin, to: w - margin, by: 2) {
+                let sIdx = rowOff + sx
+                if (visited[sIdx] & 1) != 0 { continue }
 
-        for isDark in darkPasses {
-            let visitTag: UInt8 = isDark ? 1 : 2
-            let threshDelta = isDark ? 40 : (markerPriorityMode ? 28 : 36)
-            let bfsMinDiff = isDark ? 24 : (markerPriorityMode ? 18 : 22)
-            let minArea = isDark ? 10 : (markerPriorityMode ? 6 : 8)
-            let minPeakDiff = isDark ? 44 : (markerPriorityMode ? 32 : 38)
-            let maxAspect: Float = isDark ? 1.75 : 1.85
-            let minFill: Float = isDark ? 0.60 : 0.55
-            let maxFill: Float = 0.96
-            let maxAxisRatio: Double = isDark ? 1.80 : 1.85
+                let g0 = Int(grayFull[sIdx])
+                guard g0 >= 85 else { continue }
+                let lm0 = min(localMean25(sx, sy), localMean15(sx, sy))
+                let diff0 = g0 - lm0
+                guard diff0 >= 18 else { continue }
 
-            for sy in margin..<(hh - margin) {
-                let rowOff = sy * hw
-                for sx in margin..<(hw - margin) {
-                    let sIdx = rowOff + sx
-                    if (visited[sIdx] & visitTag) != 0 { continue }
+                visited[sIdx] |= 1
+                bfsQueue.removeAll(keepingCapacity: true)
+                borderDarkSeeds.removeAll(keepingCapacity: true)
+                bfsQueue.append(sIdx)
 
-                    let g0 = Int(grayHalf[sIdx])
-                    let lm0 = (!isDark && markerPriorityMode)
-                        ? min(localMean19(sx, sy), localMean11(sx, sy))
-                        : localMean19(sx, sy)
-                    let diff0 = isDark ? (lm0 - g0) : (g0 - lm0)
-                    guard diff0 >= threshDelta else { continue }
+                var head = 0
+                var iMinX = sx, iMaxX = sx, iMinY = sy, iMaxY = sy
+                var sumX: Double = 0, sumY: Double = 0
+                var sumXX: Double = 0, sumYY: Double = 0, sumXY: Double = 0
+                var blobSum = 0
+                var blobSumSq = 0
+                var blobPeakDiff = diff0
+                var touchedBorder = false
 
-                    // 2. Flood fill 4 hướng gom cụm điểm marker
-                    visited[sIdx] |= visitTag
-                    bfsQueue.removeAll(keepingCapacity: true)
-                    bfsQueue.append(sIdx)
+                while head < bfsQueue.count {
+                    let cur = bfsQueue[head]
+                    head += 1
+                    let cx = cur % w
+                    let cy = cur / w
 
-                    var head = 0
-                    var minX = sx, maxX = sx, minY = sy, maxY = sy
-                    var sumX: Double = 0, sumY: Double = 0
-                    var sumXX: Double = 0, sumYY: Double = 0, sumXY: Double = 0
-                    var blobSum = 0
-                    var blobSumSq = 0
-                    var blobPeakDiff = diff0
-                    var touchedBorder = false
+                    if cx <= margin || cx >= w - margin - 1 || cy <= margin || cy >= h - margin - 1 {
+                        touchedBorder = true
+                    }
+                    if cx < iMinX { iMinX = cx }
+                    if cx > iMaxX { iMaxX = cx }
+                    if cy < iMinY { iMinY = cy }
+                    if cy > iMaxY { iMaxY = cy }
 
-                    while head < bfsQueue.count {
-                        let cur = bfsQueue[head]
-                        head += 1
-                        let cx = cur % hw
-                        let cy = cur / hw
+                    let fx = Double(cx)
+                    let fy = Double(cy)
+                    sumX += fx
+                    sumY += fy
+                    sumXX += fx * fx
+                    sumYY += fy * fy
+                    sumXY += fx * fy
+                    let gv = Int(grayFull[cur])
+                    blobSum += gv
+                    blobSumSq += gv * gv
 
-                        if cx <= margin || cx >= hw - margin - 1 || cy <= margin || cy >= hh - margin - 1 {
-                            touchedBorder = true
+                    if bfsQueue.count >= 2800 { continue }
+
+                    let nbs = [cur - 1, cur + 1, cur - w, cur + w]
+                    for nb in nbs {
+                        let nx = nb % w
+                        let ny = nb / w
+                        if nx < margin || nx >= w - margin || ny < margin || ny >= h - margin { continue }
+                        if (visited[nb] & 1) != 0 { continue }
+                        let gn = Int(grayFull[nb])
+                        let lmn = min(localMean25(nx, ny), localMean15(nx, ny))
+                        let dn = gn - lmn
+                        if dn >= 11 {
+                            visited[nb] |= 1
+                            bfsQueue.append(nb)
+                            if dn > blobPeakDiff { blobPeakDiff = dn }
+                        } else if gn <= g0 - 16 && borderDarkSeeds.count < 32 {
+                            borderDarkSeeds.append(nb)
                         }
-                        if cx < minX { minX = cx }
-                        if cx > maxX { maxX = cx }
-                        if cy < minY { minY = cy }
-                        if cy > maxY { maxY = cy }
+                    }
+                }
 
-                        let fx = Double(cx)
-                        let fy = Double(cy)
-                        sumX += fx
-                        sumY += fy
-                        sumXX += fx * fx
-                        sumYY += fy * fy
-                        sumXY += fx * fy
-                        let gv = Int(grayHalf[cur])
-                        blobSum += gv
-                        blobSumSq += gv * gv
+                let areaI = bfsQueue.count
+                guard !touchedBorder, areaI >= 12, areaI <= 2600 else { continue }
 
-                        if bfsQueue.count >= 460 { continue }
+                let iBW = iMaxX - iMinX + 1
+                let iBH = iMaxY - iMinY + 1
+                let minSideI = max(1, min(iBW, iBH))
+                let maxSideI = max(iBW, iBH)
+                guard Float(maxSideI) / Float(minSideI) <= 2.35 else { continue }
 
-                        let neighbors = [cur - 1, cur + 1, cur - hw, cur + hw]
-                        for nb in neighbors {
-                            let nx = nb % hw
-                            let ny = nb / hw
-                            if nx < margin || nx >= hw - margin || ny < margin || ny >= hh - margin { continue }
-                            if (visited[nb] & visitTag) != 0 { continue }
-                            let gn = Int(grayHalf[nb])
-                            let lmn = (!isDark && markerPriorityMode)
-                                ? min(localMean19(nx, ny), localMean11(nx, ny))
-                                : localMean19(nx, ny)
-                            let dn = isDark ? (lmn - gn) : (gn - lmn)
-                            if dn >= bfsMinDiff {
-                                visited[nb] |= visitTag
-                                bfsQueue.append(nb)
-                                if dn > blobPeakDiff { blobPeakDiff = dn }
+                let fillRatioI = Float(areaI) / Float(iBW * iBH)
+                guard fillRatioI >= 0.54 && fillRatioI <= 0.96 else { continue }
+
+                let nFI = Double(areaI)
+                let iMeanX = sumX / nFI
+                let iMeanY = sumY / nFI
+                let mu20I = max(0.05, sumXX / nFI - iMeanX * iMeanX)
+                let mu02I = max(0.05, sumYY / nFI - iMeanY * iMeanY)
+                let mu11I = sumXY / nFI - iMeanX * iMeanY
+                let diffMI = mu20I - mu02I
+                let discI = sqrt(diffMI * diffMI + 4.0 * mu11I * mu11I)
+                let eig1I = (mu20I + mu02I + discI) * 0.5
+                let eig2I = max(0.05, (mu20I + mu02I - discI) * 0.5)
+                let axisRatioI = sqrt(eig1I / eig2I)
+                guard axisRatioI <= 2.35 else { continue }
+
+                let meanI = Float(blobSum) / Float(areaI)
+                let varI = max(0.0, Float(blobSumSq) / Float(areaI) - meanI * meanI)
+                let stdI = sqrt(varI)
+                guard meanI >= 95.0, stdI < max(26.0, Float(blobPeakDiff) * 0.55) else { continue }
+
+                // Stage 2: Xác minh topo vòng đen đồng tâm bao kín lõi (O)
+                let rI = max(2.2, sqrt(Float(areaI) / .pi))
+                let rProbe = rI * 1.35 + 1.0
+                var probeSamples: [Float] = []
+                probeSamples.reserveCapacity(8)
+                var probeCoords: [Int] = []
+                probeCoords.reserveCapacity(8)
+
+                for (ax, ay) in Self.ringAngles8 {
+                    let rx = Int(round(Float(iMeanX) + ax * rProbe))
+                    let ry = Int(round(Float(iMeanY) + ay * rProbe))
+                    guard rx >= 1 && rx < w - 1 && ry >= 1 && ry < h - 1 else { continue }
+                    let idxP = ry * w + rx
+                    probeSamples.append(Float(grayFull[idxP]))
+                    probeCoords.append(idxP)
+                }
+                guard probeSamples.count == 8 else { continue }
+                probeSamples.sort()
+                let ringDarkEst = 0.5 * (probeSamples[3] + probeSamples[4])
+                guard meanI - ringDarkEst >= 26.0, ringDarkEst <= 135.0 else { continue }
+
+                let ringThresh = Int(min(meanI - 20.0, ringDarkEst + (meanI - ringDarkEst) * 0.42))
+                let maxRingArea = min(14000, areaI * 8)
+                let stamp = nextRingStamp()
+
+                ringQueue.removeAll(keepingCapacity: true)
+                for seed in borderDarkSeeds {
+                    if Int(grayFull[seed]) <= ringThresh && ringVisited[seed] != stamp {
+                        ringVisited[seed] = stamp
+                        ringQueue.append(seed)
+                    }
+                }
+                if ringQueue.count < 4 {
+                    for pIdx in probeCoords {
+                        if Int(grayFull[pIdx]) <= ringThresh && ringVisited[pIdx] != stamp {
+                            ringVisited[pIdx] = stamp
+                            ringQueue.append(pIdx)
+                        }
+                    }
+                }
+
+                var oHead = 0
+                var oMinX = w, oMaxX = 0, oMinY = h, oMaxY = 0
+                var oSumX: Double = 0, oSumY: Double = 0
+                var oGraySum = 0
+                var oTouchedBorder = false
+                var oOverflow = false
+
+                while oHead < ringQueue.count {
+                    if ringQueue.count > maxRingArea {
+                        oOverflow = true
+                        break
+                    }
+                    let cur = ringQueue[oHead]
+                    oHead += 1
+                    let cx = cur % w
+                    let cy = cur / w
+                    if cx <= 2 || cx >= w - 3 || cy <= 2 || cy >= h - 3 {
+                        oTouchedBorder = true
+                    }
+                    if cx < oMinX { oMinX = cx }
+                    if cx > oMaxX { oMaxX = cx }
+                    if cy < oMinY { oMinY = cy }
+                    if cy > oMaxY { oMaxY = cy }
+                    oSumX += Double(cx)
+                    oSumY += Double(cy)
+                    oGraySum += Int(grayFull[cur])
+
+                    let nbs = [cur - 1, cur + 1, cur - w, cur + w]
+                    for nb in nbs {
+                        let nx = nb % w
+                        let ny = nb / w
+                        if nx < 1 || nx >= w - 1 || ny < 1 || ny >= h - 1 { continue }
+                        if ringVisited[nb] == stamp { continue }
+                        if Int(grayFull[nb]) <= ringThresh {
+                            ringVisited[nb] = stamp
+                            ringQueue.append(nb)
+                            if ringQueue.count > maxRingArea {
+                                oOverflow = true
+                                break
                             }
                         }
                     }
+                    if oOverflow { break }
+                }
 
-                    let area = bfsQueue.count
-                    guard !touchedBorder, area >= minArea, area <= 450, blobPeakDiff >= minPeakDiff else { continue }
+                var isConcentric = false
+                var acceptedMarker = false
+                var ringContrast: Float = meanI - ringDarkEst
 
-                    let bw = maxX - minX + 1
-                    let bh = maxY - minY + 1
-                    let minSide = max(1, min(bw, bh))
-                    let maxSide = max(bw, bh)
-                    guard Float(maxSide) / Float(minSide) <= maxAspect else { continue }
+                if !oOverflow && !oTouchedBorder && oHead >= 10 {
+                    // Path A: Vòng đen kín đồng tâm bao lấy lõi trắng/xám (chuẩn WhyCon)
+                    let areaO = oHead
+                    let enclosed = (oMinX < iMinX && oMaxX > iMaxX && oMinY < iMinY && oMaxY > iMaxY)
+                    if enclosed {
+                        let oMeanX = oSumX / Double(areaO)
+                        let oMeanY = oSumY / Double(areaO)
+                        let centerDist = hypot(oMeanX - iMeanX, oMeanY - iMeanY)
+                        let ratioOI = Float(areaO) / Float(areaI)
+                        let oBW = oMaxX - oMinX + 1
+                        let oBH = oMaxY - oMinY + 1
+                        let oAspect = Float(max(oBW, oBH)) / Float(max(1, min(oBW, oBH)))
+                        let totalArea = areaI + areaO
+                        let fillTotal = Float(totalArea) / Float(max(1, oBW * oBH))
+                        let meanO = Float(oGraySum) / Float(areaO)
 
-                    let fillRatio = Float(area) / Float(bw * bh)
-                    guard fillRatio >= minFill && fillRatio <= maxFill else { continue }
-
-                    // 3. Kiểm tra độ tròn / ellipse qua moment trung tâm cấp 2
-                    let nF = Double(area)
-                    let meanX = sumX / nF
-                    let meanY = sumY / nF
-                    let mu20 = max(0.05, sumXX / nF - meanX * meanX)
-                    let mu02 = max(0.05, sumYY / nF - meanY * meanY)
-                    let mu11 = sumXY / nF - meanX * meanY
-                    let diffM = mu20 - mu02
-                    let disc = sqrt(diffM * diffM + 4.0 * mu11 * mu11)
-                    let eig1 = (mu20 + mu02 + disc) * 0.5
-                    let eig2 = max(0.05, (mu20 + mu02 - disc) * 0.5)
-                    let axisRatio = sqrt(eig1 / eig2)
-                    guard axisRatio <= maxAxisRatio else { continue }
-
-                    // 4. Kiểm tra vành nền bao quanh (dual-radius cho chấm sáng trong vòng đen mỏng)
-                    let blobMean = Float(blobSum) / Float(area)
-                    let blobVar = max(0.0, Float(blobSumSq) / Float(area) - blobMean * blobMean)
-                    let blobStd = sqrt(blobVar)
-                    let rHalf = max(2.2, sqrt(Float(area) / .pi))
-                    let r1 = max(rHalf + 1.0, rHalf * 1.32 + 0.3)
-                    let r2 = rHalf * 1.65 + 0.7
-                    let candidateRadii = !isDark ? [r1, r2] : [r2]
-                    let ringDiffMin: Float = isDark ? 36.0 : 30.0
-
-                    var bestRingCount = 0
-                    var bestRingPass = -1
-                    var bestRMean: Float = 0
-                    var bestRStd: Float = 0
-                    var bestContrast: Float = -1
-
-                    for ringRadiusH in candidateRadii {
-                        var ringPass = 0
-                        var ringVals = [Float](repeating: 0, count: 8)
-                        var ringCount = 0
-
-                        for (ax, ay) in ringAngles {
-                            let rx = Int(round(Float(meanX) + ax * ringRadiusH))
-                            let ry = Int(round(Float(meanY) + ay * ringRadiusH))
-                            guard rx >= 1 && rx < hw - 1 && ry >= 1 && ry < hh - 1 else { continue }
-                            let rv = Float(grayHalf[ry * hw + rx])
-                            ringVals[ringCount] = rv
-                            ringCount += 1
-                            if isDark {
-                                if rv - blobMean >= ringDiffMin { ringPass += 1 }
-                            } else {
-                                if blobMean - rv >= ringDiffMin { ringPass += 1 }
-                            }
-                        }
-                        guard ringCount == 8 else { continue }
-
-                        var rMean: Float = 0
-                        for i in 0..<8 { rMean += ringVals[i] }
-                        rMean /= 8.0
-                        var rVar: Float = 0
-                        for i in 0..<8 {
-                            let d = ringVals[i] - rMean
-                            rVar += d * d
-                        }
-                        let rStd = sqrt(rVar / 8.0)
-                        let contrastStrength = abs(rMean - blobMean)
-                        if ringPass > bestRingPass || (ringPass == bestRingPass && contrastStrength > bestContrast) {
-                            bestRingCount = ringCount
-                            bestRingPass = ringPass
-                            bestRMean = rMean
-                            bestRStd = rStd
-                            bestContrast = contrastStrength
+                        if centerDist <= Double(max(2.2, 0.38 * rI)),
+                           ratioOI >= 0.55 && ratioOI <= 7.0,
+                           fillTotal >= 0.54 && fillTotal <= 0.96,
+                           oAspect <= 2.45,
+                           (meanI - meanO) >= 28.0 {
+                            isConcentric = true
+                            acceptedMarker = true
+                            ringContrast = meanI - meanO
                         }
                     }
-
-                    let minRingPass = 7
-                    let minContrast: Float = isDark ? 44.0 : 36.0
-                    let stdFactor: Float = isDark ? 0.52 : 0.55
-                    guard bestRingCount == 8,
-                          bestRingPass >= minRingPass,
-                          bestContrast >= minContrast,
-                          bestRStd < max(22.0, bestContrast * stdFactor) else { continue }
-
-                    // Cổng độ sáng tuyệt đối & độ đồng nhất bên trong chấm để loại bóng đổ / họa tiết nhiễu
-                    if isDark {
-                        guard blobMean <= 105.0,
-                              bestRMean >= 125.0,
-                              blobStd < max(22.0, bestContrast * 0.45) else { continue }
-                    } else {
-                        guard blobMean >= 95.0,
-                              bestRMean <= 130.0,
-                              blobStd < max(24.0, bestContrast * 0.50) else { continue }
-                    }
-                    let rMean = bestRMean
-                    let contrastStrength = bestContrast
-
-                    // 5. Tinh chỉnh tâm sub-pixel trên ảnh xám gốc độ phân giải full (w × h)
-                    let cxFullInit = Int(round(meanX * 2.0))
-                    let cyFullInit = Int(round(meanY * 2.0))
-                    let winR = min(22, max(4, Int(ceil(rHalf * 2.0)) + 2))
-                    var wSum: Float = 0
-                    var wxSum: Float = 0
-                    var wySum: Float = 0
-                    let xStart = max(1, cxFullInit - winR)
-                    let xEnd = min(w - 2, cxFullInit + winR)
-                    let yStart = max(1, cyFullInit - winR)
-                    let yEnd = min(h - 2, cyFullInit + winR)
-                    let baseline = 0.5 * (blobMean + rMean)
-
-                    for fy in yStart...yEnd {
-                        for fx in xStart...xEnd {
-                            let gv = Float(sampleFullGray(fx, fy))
-                            let cw = isDark ? (baseline - gv) : (gv - baseline)
-                            if cw > 4.0 {
-                                wSum += cw
-                                wxSum += cw * Float(fx)
-                                wySum += cw * Float(fy)
+                } else if oOverflow {
+                    // Path B: Fallback chặt khi dán marker vòng đen trên nền vật đen kịt
+                    if areaI >= 18 && meanI >= 115.0 && Float(maxSideI) / Float(minSideI) <= 1.85 &&
+                       axisRatioI <= 1.85 && fillRatioI >= 0.62 && stdI < 22.0 {
+                        let rFallback = rI * 1.45 + 1.0
+                        var fbVals: [Float] = []
+                        fbVals.reserveCapacity(8)
+                        var fbPass = 0
+                        for (ax, ay) in Self.ringAngles8 {
+                            let rx = Int(round(Float(iMeanX) + ax * rFallback))
+                            let ry = Int(round(Float(iMeanY) + ay * rFallback))
+                            guard rx >= 1 && rx < w - 1 && ry >= 1 && ry < h - 1 else { continue }
+                            let rv = Float(grayFull[ry * w + rx])
+                            fbVals.append(rv)
+                            if meanI - rv >= 42.0 { fbPass += 1 }
+                        }
+                        if fbVals.count == 8 && fbPass == 8 {
+                            var rSum: Float = 0
+                            for v in fbVals { rSum += v }
+                            let rMean = rSum / 8.0
+                            var rVar: Float = 0
+                            for v in fbVals { let d = v - rMean; rVar += d * d }
+                            let rStd = sqrt(rVar / 8.0)
+                            if rMean <= 105.0 && rStd < 22.0 {
+                                acceptedMarker = true
+                                ringContrast = meanI - rMean
                             }
                         }
                     }
-                    let ux = wSum > 10.0 ? (wxSum / wSum) : Float(meanX * 2.0)
-                    let uy = wSum > 10.0 ? (wySum / wSum) : Float(meanY * 2.0)
-                    guard ux >= 1.0 && ux < Float(w - 2) && uy >= 1.0 && uy < Float(h - 2) else { continue }
+                }
 
-                    // 6. Chiếu sang tọa độ 3D TrueDepth + loại bỏ lỗ sâu (lỗ mũi/hốc tối) & nội suy nếu hụt depth
-                    let ix = Int(round(ux))
-                    let iy = Int(round(uy))
-                    let zCenter = sampleFullDepth(ix, iy)
+                guard acceptedMarker else { continue }
 
-                    let rFull = max(4.0, rHalf * 2.0)
-                    let ringDist = rFull + 3.5
-                    var ringDepths: [Float] = []
-                    ringDepths.reserveCapacity(16)
-                    for step in 0..<16 {
-                        let ang = Float(step) * (.pi / 8.0)
-                        let rx = Int(round(ux + cos(ang) * ringDist))
-                        let ry = Int(round(uy + sin(ang) * ringDist))
-                        let zr = sampleFullDepth(rx, ry)
-                        if zr > lo && zr < hi {
-                            ringDepths.append(zr)
-                        }
-                    }
+                // Stage 3: Tinh chỉnh tâm sub-pixel bằng 16 tia gradient hướng tâm
+                let sStart = max(1.0, rI * 0.45)
+                let sEnd = rI * 1.65 + 2.0
+                var edgeX = [Float](repeating: 0, count: 16)
+                var edgeY = [Float](repeating: 0, count: 16)
+                var edgeValid = [Bool](repeating: false, count: 16)
+                let fcx0 = Float(iMeanX)
+                let fcy0 = Float(iMeanY)
 
-                    let zFinal: Float
-                    guard ringDepths.count >= 8 else { continue }
-                    ringDepths.sort()
-                    let mid = ringDepths.count / 2
-                    let zMedian = ringDepths[mid]
-                    let q25 = ringDepths[ringDepths.count / 4]
-                    let q75 = ringDepths[(ringDepths.count * 3) / 4]
-                    // Mặt vành quanh marker phải phẳng & liên tục (< 10 mm)
-                    guard (q75 - q25) < 0.010 else { continue }
+                for k in 0..<16 {
+                    let (dx, dy) = Self.rayDirs16[k]
+                    var bestGrad: Float = 0
+                    var bestS: Float = 0
+                    var prevG: Float = 0
+                    var bestPrevG: Float = 0
+                    var nextGPending = false
+                    var bestNextG: Float = 0
 
-                    if zCenter > lo && zCenter < hi {
-                        // Nếu tâm tụt/lồi quá 4.5 mm so với vành -> đây là hốc/cạnh vật, không phải sticker phẳng
-                        guard abs(zCenter - zMedian) <= 0.0045 else { continue }
-                        zFinal = 0.5 * (zCenter + zMedian)
-                    } else {
-                        // Chấm đen/bóng làm rớt depth ở tâm -> dùng nội suy độ sâu vành xung quanh
-                        zFinal = zMedian
-                    }
-
-                    guard zFinal > lo && zFinal < hi else { continue }
-
-                    // Kiểm kích thước vật lý thực tế của chấm marker (2.8 mm .. 22 mm)
-                    let x0LUT = max(0, min(w - 2, Int(floor(ux))))
-                    let y0LUT = max(0, min(h - 2, Int(floor(uy))))
-                    let idx00 = y0LUT * w + x0LUT
-                    let dxStep = abs(rayLUTX[idx00 + 1] - rayLUTX[idx00])
-                    let dyStep = abs(rayLUTY[idx00 + w] - rayLUTY[idx00])
-                    let avgRayStep = max(1e-4, 0.5 * (dxStep + dyStep))
-                    let diamPxFull = sqrt(Float(area) * 4.0 / .pi) * 2.0
-                    let physDiam = diamPxFull * zFinal * avgRayStep
-                    guard physDiam >= 0.0028 && physDiam <= 0.022 else { continue }
-
-                    // Nội suy song tuyến tia chiếu từ LUT
-                    let tx = ux - Float(x0LUT)
-                    let ty = uy - Float(y0LUT)
-                    let rxTop = rayLUTX[idx00] * (1.0 - tx) + rayLUTX[idx00 + 1] * tx
-                    let rxBot = rayLUTX[idx00 + w] * (1.0 - tx) + rayLUTX[idx00 + w + 1] * tx
-                    let ryTop = rayLUTY[idx00] * (1.0 - tx) + rayLUTY[idx00 + 1] * tx
-                    let ryBot = rayLUTY[idx00 + w] * (1.0 - tx) + rayLUTY[idx00 + w + 1] * tx
-                    let rayX = rxTop * (1.0 - ty) + rxBot * ty
-                    let rayY = ryTop * (1.0 - ty) + ryBot * ty
-                    let pCam = SIMD3<Float>(rayX * zFinal, rayY * zFinal, zFinal)
-
-                    var score = contrastStrength * min(1.5, Float(bestRingPass) / 6.0) / Float(axisRatio)
-                    if !isDark && bestRMean < 120.0 && (blobMean - bestRMean) >= 38.0 && bestRingPass == 8 {
-                        score *= 1.8
-                    }
-                    let cand = DetectedPhysicalMarker(
-                        screenNorm: SIMD2<Float>(ux / Float(w), uy / Float(h)),
-                        radiusNorm: rFull / Float(min(w, h)),
-                        pCam: pCam,
-                        isDark: isDark,
-                        physRadius: physDiam * 0.5,
-                        score: score,
-                        matchedID: -1
-                    )
-
-                    // Khử trùng lặp 3D trong bán kính 6 mm
-                    var dupIdx = -1
-                    for i in 0..<results.count {
-                        if simd_distance(results[i].pCam, cand.pCam) < 0.006 {
-                            dupIdx = i
+                    var s = sStart
+                    while s <= sEnd {
+                        let pxA = fcx0 + dx * (s - 0.5)
+                        let pyA = fcy0 + dy * (s - 0.5)
+                        let pxB = fcx0 + dx * (s + 0.5)
+                        let pyB = fcy0 + dy * (s + 0.5)
+                        if pxA < 1 || pxA >= Float(w - 2) || pyA < 1 || pyA >= Float(h - 2) ||
+                           pxB < 1 || pxB >= Float(w - 2) || pyB < 1 || pyB >= Float(h - 2) {
                             break
                         }
-                    }
-                    if dupIdx >= 0 {
-                        if cand.score > results[dupIdx].score {
-                            results[dupIdx] = cand
+                        let grad = sampleBilinearGray(pxA, pyA) - sampleBilinearGray(pxB, pyB)
+                        if nextGPending {
+                            bestNextG = grad
+                            nextGPending = false
                         }
-                    } else {
-                        results.append(cand)
+                        if grad > bestGrad {
+                            bestGrad = grad
+                            bestS = s
+                            bestPrevG = prevG
+                            bestNextG = grad
+                            nextGPending = true
+                        }
+                        prevG = grad
+                        s += 0.5
                     }
+
+                    if bestGrad >= 10.0 {
+                        var sRefined = bestS
+                        let denom = bestPrevG - 2.0 * bestGrad + bestNextG
+                        if abs(denom) > 1e-4 {
+                            let off = max(-0.5, min(0.5, 0.5 * (bestPrevG - bestNextG) / denom))
+                            sRefined += off * 0.5
+                        }
+                        edgeX[k] = fcx0 + dx * sRefined
+                        edgeY[k] = fcy0 + dy * sRefined
+                        edgeValid[k] = true
+                    }
+                }
+
+                var midXs: [Float] = []
+                var midYs: [Float] = []
+                midXs.reserveCapacity(8)
+                midYs.reserveCapacity(8)
+                for k in 0..<8 {
+                    if edgeValid[k] && edgeValid[k + 8] {
+                        midXs.append(0.5 * (edgeX[k] + edgeX[k + 8]))
+                        midYs.append(0.5 * (edgeY[k] + edgeY[k + 8]))
+                    }
+                }
+
+                let ux: Float
+                let uy: Float
+                let edgePairCount = midXs.count
+                if edgePairCount >= 5 {
+                    midXs.sort()
+                    midYs.sort()
+                    let m = edgePairCount / 2
+                    ux = edgePairCount % 2 == 1 ? midXs[m] : 0.5 * (midXs[m - 1] + midXs[m])
+                    uy = edgePairCount % 2 == 1 ? midYs[m] : 0.5 * (midYs[m - 1] + midYs[m])
+                } else {
+                    // Fallback centroid theo trọng số cường độ trong lõi I
+                    var wSum: Float = 0, wxSum: Float = 0, wySum: Float = 0
+                    let baseline = 0.5 * (meanI + ringDarkEst)
+                    for pIdx in bfsQueue {
+                        let px = Float(pIdx % w)
+                        let py = Float(pIdx / w)
+                        let cw = max(0, Float(grayFull[pIdx]) - baseline)
+                        if cw > 1.0 {
+                            wSum += cw
+                            wxSum += cw * px
+                            wySum += cw * py
+                        }
+                    }
+                    ux = wSum > 5.0 ? (wxSum / wSum) : fcx0
+                    uy = wSum > 5.0 ? (wySum / wSum) : fcy0
+                }
+                guard ux >= 1.0 && ux < Float(w - 2) && uy >= 1.0 && uy < Float(h - 2) else { continue }
+
+                // Stage 4: Kiểm độ phẳng depth 2 vòng đồng tâm quanh marker (32 điểm)
+                let ix = Int(round(ux))
+                let iy = Int(round(uy))
+                let zCenter = sampleFullDepth(ix, iy)
+                let r1Depth = rI * 1.25 + 2.0
+                let r2Depth = rI * 1.85 + 3.5
+
+                var ringDepths: [Float] = []
+                ringDepths.reserveCapacity(32)
+                for (dx, dy) in Self.rayDirs16 {
+                    let z1 = sampleFullDepth(Int(round(ux + dx * r1Depth)), Int(round(uy + dy * r1Depth)))
+                    if z1 > lo && z1 < hi { ringDepths.append(z1) }
+                    let z2 = sampleFullDepth(Int(round(ux + dx * r2Depth)), Int(round(uy + dy * r2Depth)))
+                    if z2 > lo && z2 < hi { ringDepths.append(z2) }
+                }
+
+                guard ringDepths.count >= 10 else { continue }
+                ringDepths.sort()
+                let zMedian = ringDepths[ringDepths.count / 2]
+                let q25 = ringDepths[ringDepths.count / 4]
+                let q75 = ringDepths[(ringDepths.count * 3) / 4]
+                guard (q75 - q25) < 0.012 else { continue }
+
+                let zFinal: Float
+                if zCenter > lo && zCenter < hi {
+                    guard abs(zCenter - zMedian) <= 0.006 else { continue }
+                    zFinal = 0.35 * zCenter + 0.65 * zMedian
+                } else {
+                    zFinal = zMedian
+                }
+                guard zFinal > lo && zFinal < hi else { continue }
+
+                // Kiểm đường kính vật lý của lõi trắng/xám (2 mm .. 25 mm)
+                let x0LUT = max(0, min(w - 2, Int(floor(ux))))
+                let y0LUT = max(0, min(h - 2, Int(floor(uy))))
+                let idx00 = y0LUT * w + x0LUT
+                let dxStep = abs(rayLUTX[idx00 + 1] - rayLUTX[idx00])
+                let dyStep = abs(rayLUTY[idx00 + w] - rayLUTY[idx00])
+                let avgRayStep = max(1e-4, 0.5 * (dxStep + dyStep))
+                let diamPxFull = sqrt(Float(areaI) * 4.0 / .pi)
+                let physDiam = diamPxFull * zFinal * avgRayStep
+                guard physDiam >= 0.0020 && physDiam <= 0.025 else { continue }
+
+                // Nội suy song tuyến tia chiếu đã khử méo thấu kính (+ gương 45°)
+                let tx = ux - Float(x0LUT)
+                let ty = uy - Float(y0LUT)
+                let rxTop = rayLUTX[idx00] * (1.0 - tx) + rayLUTX[idx00 + 1] * tx
+                let rxBot = rayLUTX[idx00 + w] * (1.0 - tx) + rayLUTX[idx00 + w + 1] * tx
+                let ryTop = rayLUTY[idx00] * (1.0 - tx) + rayLUTY[idx00 + 1] * tx
+                let ryBot = rayLUTY[idx00 + w] * (1.0 - tx) + rayLUTY[idx00 + w + 1] * tx
+                let rayX = rxTop * (1.0 - ty) + rxBot * ty
+                let rayY = ryTop * (1.0 - ty) + ryBot * ty
+                let pCam = SIMD3<Float>(rayX * zFinal, rayY * zFinal, zFinal)
+
+                let baseScore = ringContrast * min(1.5, Float(max(4, edgePairCount)) / 6.0) / Float(axisRatioI)
+                let score = isConcentric ? (baseScore * 2.0) : baseScore
+
+                let cand = DetectedPhysicalMarker(
+                    screenNorm: SIMD2<Float>(ux / Float(w), uy / Float(h)),
+                    radiusNorm: (rI * 1.45) / Float(min(w, h)),
+                    pCam: pCam,
+                    rayNorm: SIMD2<Float>(rayX, rayY),
+                    isDark: false,
+                    physRadius: physDiam * 0.5,
+                    score: score,
+                    matchedID: -1
+                )
+
+                var dupIdx = -1
+                for i in 0..<results.count {
+                    if simd_distance(results[i].pCam, cand.pCam) < 0.006 {
+                        dupIdx = i
+                        break
+                    }
+                }
+                if dupIdx >= 0 {
+                    if cand.score > results[dupIdx].score {
+                        results[dupIdx] = cand
+                    }
+                } else {
+                    results.append(cand)
                 }
             }
         }
 
-        if results.count > 36 {
+        // Bàn xoay / No-Marker phụ trợ: nhận thêm chấm đen đặc trên nền sáng (không chạy ở Marker mode để tránh nhiễu)
+        if !markerPriorityMode && results.count < 32 {
+            detectStrictDarkDots(
+                w: w, h: h, margin: margin, lo: lo, hi: hi,
+                rayLUTX: rayLUTX, rayLUTY: rayLUTY,
+                sampleDepth: sampleFullDepth,
+                localMean25: localMean25,
+                results: &results
+            )
+        }
+
+        if results.count > 40 {
             results.sort { $0.score > $1.score }
-            results.removeSubrange(36..<results.count)
+            results.removeSubrange(40..<results.count)
         }
         return results
+    }
+
+    private func detectStrictDarkDots(w: Int, h: Int, margin: Int,
+                                      lo: Float, hi: Float,
+                                      rayLUTX: [Float], rayLUTY: [Float],
+                                      sampleDepth: (Int, Int) -> Float,
+                                      localMean25: (Int, Int) -> Int,
+                                      results: inout [DetectedPhysicalMarker]) {
+        for sy in stride(from: margin, to: h - margin, by: 2) {
+            let rowOff = sy * w
+            for sx in stride(from: margin, to: w - margin, by: 2) {
+                let sIdx = rowOff + sx
+                if (visited[sIdx] & 2) != 0 { continue }
+
+                let g0 = Int(grayFull[sIdx])
+                let lm0 = localMean25(sx, sy)
+                let diff0 = lm0 - g0
+                guard g0 <= 105, diff0 >= 40 else { continue }
+
+                visited[sIdx] |= 2
+                bfsQueue.removeAll(keepingCapacity: true)
+                bfsQueue.append(sIdx)
+
+                var head = 0
+                var minX = sx, maxX = sx, minY = sy, maxY = sy
+                var sumX: Double = 0, sumY: Double = 0
+                var sumXX: Double = 0, sumYY: Double = 0, sumXY: Double = 0
+                var blobSum = 0, blobSumSq = 0
+                var touchedBorder = false
+
+                while head < bfsQueue.count {
+                    let cur = bfsQueue[head]
+                    head += 1
+                    let cx = cur % w, cy = cur / w
+                    if cx <= margin || cx >= w - margin - 1 || cy <= margin || cy >= h - margin - 1 {
+                        touchedBorder = true
+                    }
+                    if cx < minX { minX = cx }
+                    if cx > maxX { maxX = cx }
+                    if cy < minY { minY = cy }
+                    if cy > maxY { maxY = cy }
+                    let fx = Double(cx), fy = Double(cy)
+                    sumX += fx; sumY += fy
+                    sumXX += fx * fx; sumYY += fy * fy; sumXY += fx * fy
+                    let gv = Int(grayFull[cur])
+                    blobSum += gv; blobSumSq += gv * gv
+                    if bfsQueue.count >= 1800 { continue }
+
+                    for nb in [cur - 1, cur + 1, cur - w, cur + w] {
+                        let nx = nb % w, ny = nb / w
+                        if nx < margin || nx >= w - margin || ny < margin || ny >= h - margin { continue }
+                        if (visited[nb] & 2) != 0 { continue }
+                        let gn = Int(grayFull[nb])
+                        if localMean25(nx, ny) - gn >= 24 {
+                            visited[nb] |= 2
+                            bfsQueue.append(nb)
+                        }
+                    }
+                }
+
+                let area = bfsQueue.count
+                guard !touchedBorder, area >= 36, area <= 1700 else { continue }
+                let bw = maxX - minX + 1, bh = maxY - minY + 1
+                guard Float(max(bw, bh)) / Float(max(1, min(bw, bh))) <= 1.75 else { continue }
+                let fillRatio = Float(area) / Float(bw * bh)
+                guard fillRatio >= 0.60 && fillRatio <= 0.96 else { continue }
+
+                let nF = Double(area)
+                let mx = sumX / nF, my = sumY / nF
+                let mu20 = max(0.05, sumXX / nF - mx * mx)
+                let mu02 = max(0.05, sumYY / nF - my * my)
+                let mu11 = sumXY / nF - mx * my
+                let dM = mu20 - mu02
+                let disc = sqrt(dM * dM + 4.0 * mu11 * mu11)
+                let axisRatio = sqrt(((mu20 + mu02 + disc) * 0.5) / max(0.05, (mu20 + mu02 - disc) * 0.5))
+                guard axisRatio <= 1.80 else { continue }
+
+                let blobMean = Float(blobSum) / Float(area)
+                let blobStd = sqrt(max(0.0, Float(blobSumSq) / Float(area) - blobMean * blobMean))
+                guard blobMean <= 105.0, blobStd < 26.0 else { continue }
+
+                let rFull = max(3.5, sqrt(Float(area) / .pi))
+                let rRing = rFull * 1.55 + 1.5
+                var rSum: Float = 0, rPass = 0, rCount = 0
+                for (ax, ay) in Self.ringAngles8 {
+                    let rx = Int(round(Float(mx) + ax * rRing))
+                    let ry = Int(round(Float(my) + ay * rRing))
+                    guard rx >= 1 && rx < w - 1 && ry >= 1 && ry < h - 1 else { continue }
+                    let rv = Float(grayFull[ry * w + rx])
+                    rSum += rv; rCount += 1
+                    if rv - blobMean >= 36.0 { rPass += 1 }
+                }
+                guard rCount == 8, rPass >= 7 else { continue }
+                let rMean = rSum / 8.0
+                guard rMean >= 125.0, (rMean - blobMean) >= 44.0 else { continue }
+
+                let ux = Float(mx), uy = Float(my)
+                let zCenter = sampleDepth(Int(round(ux)), Int(round(uy)))
+                let r1D = rFull * 1.35 + 2.0
+                var ringDepths: [Float] = []
+                ringDepths.reserveCapacity(16)
+                for (dx, dy) in Self.rayDirs16 {
+                    let z = sampleDepth(Int(round(ux + dx * r1D)), Int(round(uy + dy * r1D)))
+                    if z > lo && z < hi { ringDepths.append(z) }
+                }
+                guard ringDepths.count >= 8 else { continue }
+                ringDepths.sort()
+                let zMedian = ringDepths[ringDepths.count / 2]
+                guard (ringDepths[(ringDepths.count * 3) / 4] - ringDepths[ringDepths.count / 4]) < 0.010 else { continue }
+                if zCenter > lo && zCenter < hi && abs(zCenter - zMedian) > 0.005 { continue }
+
+                let x0 = max(0, min(w - 2, Int(floor(ux))))
+                let y0 = max(0, min(h - 2, Int(floor(uy))))
+                let idx00 = y0 * w + x0
+                let rayStep = max(1e-4, 0.5 * (abs(rayLUTX[idx00 + 1] - rayLUTX[idx00]) + abs(rayLUTY[idx00 + w] - rayLUTY[idx00])))
+                let physDiam = sqrt(Float(area) * 4.0 / .pi) * zMedian * rayStep
+                guard physDiam >= 0.0028 && physDiam <= 0.022 else { continue }
+
+                let tx = ux - Float(x0), ty = uy - Float(y0)
+                let rayX = (rayLUTX[idx00] * (1 - tx) + rayLUTX[idx00 + 1] * tx) * (1 - ty)
+                         + (rayLUTX[idx00 + w] * (1 - tx) + rayLUTX[idx00 + w + 1] * tx) * ty
+                let rayY = (rayLUTY[idx00] * (1 - tx) + rayLUTY[idx00 + 1] * tx) * (1 - ty)
+                         + (rayLUTY[idx00 + w] * (1 - tx) + rayLUTY[idx00 + w + 1] * tx) * ty
+                let pCam = SIMD3<Float>(rayX * zMedian, rayY * zMedian, zMedian)
+                let cand = DetectedPhysicalMarker(
+                    screenNorm: SIMD2<Float>(ux / Float(w), uy / Float(h)),
+                    radiusNorm: rFull / Float(min(w, h)),
+                    pCam: pCam,
+                    rayNorm: SIMD2<Float>(rayX, rayY),
+                    isDark: true,
+                    physRadius: physDiam * 0.5,
+                    score: (rMean - blobMean) / Float(axisRatio),
+                    matchedID: -1
+                )
+
+                var dup = false
+                for i in 0..<results.count {
+                    if simd_distance(results[i].pCam, cand.pCam) < 0.006 {
+                        dup = true; break
+                    }
+                }
+                if !dup { results.append(cand) }
+            }
+        }
     }
 
     func estimatePose(detected: inout [DetectedPhysicalMarker],
@@ -564,7 +871,7 @@ final class PhysicalMarkerTracker {
             let pW = SIMD3<Float>(pW4.x, pW4.y, pW4.z)
 
             var bestG = -1
-            var bestDist: Float = 0.007 // 7 mm
+            var bestDist: Float = 0.008 // 8 mm
             for g in 0..<globalMarkers.count {
                 let d = simd_distance(globalMarkers[g].pWorld, pW)
                 if d < bestDist {
@@ -575,7 +882,7 @@ final class PhysicalMarkerTracker {
 
             if bestG >= 0 {
                 let c = globalMarkers[bestG].obsCount
-                if c < 40 {
+                if c < 60 {
                     let fc = Float(c)
                     globalMarkers[bestG].pWorld = (globalMarkers[bestG].pWorld * fc + pW) / (fc + 1.0)
                     globalMarkers[bestG].physRadius = (globalMarkers[bestG].physRadius * fc + detected[i].physRadius) / (fc + 1.0)
@@ -593,7 +900,7 @@ final class PhysicalMarkerTracker {
                     let d = simd_distance(gm.pWorld, pW)
                     if d < minAnyDist { minAnyDist = d }
                 }
-                if minAnyDist >= 0.012 {
+                if minAnyDist >= 0.010 {
                     let newID = nextID
                     nextID += 1
                     globalMarkers.append(GlobalPhysicalMarker(
@@ -637,12 +944,13 @@ final class PhysicalMarkerTracker {
         }
     }
 
-    // MARK: - Private Pose Solvers
+    // MARK: - Private Hybrid 2D-Ray PnP + 3D Pose Solvers
 
     private struct PairMatch {
         var detIdx: Int
         var gIdx: Int
         var cam: SIMD3<Float>
+        var rayNorm: SIMD2<Float>
         var world: SIMD3<Float>
     }
 
@@ -678,17 +986,22 @@ final class PhysicalMarkerTracker {
         for i in 0..<detCount {
             let g = bestGForD[i]
             if g >= 0 && bestDForG[g] == i {
-                matches.append(PairMatch(detIdx: i, gIdx: g, cam: detected[i].pCam, world: globalMarkers[g].pWorld))
+                matches.append(PairMatch(
+                    detIdx: i,
+                    gIdx: g,
+                    cam: detected[i].pCam,
+                    rayNorm: detected[i].rayNorm,
+                    world: globalMarkers[g].pWorld
+                ))
             }
         }
         guard matches.count >= 3 else { return nil }
 
-        let solved = solveFromMatchesRansac(matches: matches, detList: detected)
-        guard let res = solved else { return nil }
+        guard let res = solveFromMatchesRansac(matches: matches, detList: detected) else { return nil }
 
         let spread = maxTriangleSpan(inliers: res.inliers)
-        let ok = (res.inliers.count >= 4 && res.meanErr < 0.0028)
-            || (res.inliers.count == 3 && res.meanErr < 0.0020 && spread >= 0.025)
+        let ok = (res.inliers.count >= 4 && res.meanErr < 0.0038)
+            || (res.inliers.count == 3 && res.meanErr < 0.0026 && spread >= 0.022)
         guard ok else { return nil }
 
         for m in res.inliers {
@@ -723,29 +1036,21 @@ final class PhysicalMarkerTracker {
                     let i1 = indices[b]
                     let p1 = globalMarkers[i1].pWorld
                     let d01 = simd_distance(p0, p1)
-                    if d01 < 0.015 || d01 > 0.28 { continue }
+                    if d01 < 0.014 || d01 > 0.32 { continue }
                     for c in (b + 1)..<m {
                         let i2 = indices[c]
                         let p2 = globalMarkers[i2].pWorld
                         let d12 = simd_distance(p1, p2)
                         let d02 = simd_distance(p0, p2)
-                        if d12 < 0.015 || d12 > 0.28 || d02 < 0.015 || d02 > 0.28 { continue }
-                        let area2 = simd_length(simd_cross(p1 - p0, p2 - p0))
-                        if area2 <= 0.00030 { continue }
+                        if d12 < 0.014 || d12 > 0.32 || d02 < 0.014 || d02 > 0.32 { continue }
+                        if simd_length(simd_cross(p1 - p0, p2 - p0)) <= 0.00028 { continue }
 
                         var sd = (d01, d12, d02)
                         if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
                         if sd.1 > sd.2 { swap(&sd.1, &sd.2) }
                         if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
 
-                        let mask: UInt8 = (globalMarkers[i0].isDark ? 1 : 0)
-                            + (globalMarkers[i1].isDark ? 1 : 0)
-                            + (globalMarkers[i2].isDark ? 1 : 0)
-                        triCache.append(GlobalTriangle(
-                            i0: i0, i1: i1, i2: i2,
-                            d1: sd.0, d2: sd.1, d3: sd.2,
-                            darkBits: mask
-                        ))
+                        triCache.append(GlobalTriangle(i0: i0, i1: i1, i2: i2, d1: sd.0, d2: sd.1, d3: sd.2))
                         if triCache.count >= 1800 { break }
                     }
                     if triCache.count >= 1800 { break }
@@ -753,11 +1058,8 @@ final class PhysicalMarkerTracker {
                 if triCache.count >= 1800 { break }
             }
         } else {
-            // Quét diện tích lớn (1 m²): giữ tối đa 120 marker, tạo tam giác theo 7 láng giềng gần nhất
             indices.sort { globalMarkers[$0].obsCount > globalMarkers[$1].obsCount }
-            if indices.count > 120 {
-                indices.removeSubrange(120..<indices.count)
-            }
+            if indices.count > 120 { indices.removeSubrange(120..<indices.count) }
             m = indices.count
             var neighbors: [(idx: Int, dist: Float)] = []
             neighbors.reserveCapacity(m)
@@ -768,9 +1070,7 @@ final class PhysicalMarkerTracker {
                 for b in (a + 1)..<m {
                     let i1 = indices[b]
                     let d01 = simd_distance(p0, globalMarkers[i1].pWorld)
-                    if d01 >= 0.015 && d01 <= 0.28 {
-                        neighbors.append((i1, d01))
-                    }
+                    if d01 >= 0.014 && d01 <= 0.32 { neighbors.append((i1, d01)) }
                 }
                 guard neighbors.count >= 2 else { continue }
                 neighbors.sort { $0.dist < $1.dist }
@@ -784,23 +1084,15 @@ final class PhysicalMarkerTracker {
                         let p2 = globalMarkers[i2].pWorld
                         let d02 = neighbors[k].dist
                         let d12 = simd_distance(p1, p2)
-                        if d12 < 0.015 || d12 > 0.28 { continue }
-                        let area2 = simd_length(simd_cross(p1 - p0, p2 - p0))
-                        if area2 <= 0.00030 { continue }
+                        if d12 < 0.014 || d12 > 0.32 { continue }
+                        if simd_length(simd_cross(p1 - p0, p2 - p0)) <= 0.00028 { continue }
 
                         var sd = (d01, d12, d02)
                         if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
                         if sd.1 > sd.2 { swap(&sd.1, &sd.2) }
                         if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
 
-                        let mask: UInt8 = (globalMarkers[i0].isDark ? 1 : 0)
-                            + (globalMarkers[i1].isDark ? 1 : 0)
-                            + (globalMarkers[i2].isDark ? 1 : 0)
-                        triCache.append(GlobalTriangle(
-                            i0: i0, i1: i1, i2: i2,
-                            d1: sd.0, d2: sd.1, d3: sd.2,
-                            darkBits: mask
-                        ))
+                        triCache.append(GlobalTriangle(i0: i0, i1: i1, i2: i2, d1: sd.0, d2: sd.1, d3: sd.2))
                         if triCache.count >= 2400 { break }
                     }
                     if triCache.count >= 2400 { break }
@@ -836,19 +1128,20 @@ final class PhysicalMarkerTracker {
         var bestScoreErr = Float.greatestFiniteMagnitude
         var triTested = 0
         var hypEvaluated = 0
+        let sideTol: Float = 0.006 // 6 mm (phù hợp sai số chiều sâu TrueDepth)
 
         for a in 0..<(dLimit - 2) {
             let ca = detected[a].pCam
             for b in (a + 1)..<(dLimit - 1) {
                 let cb = detected[b].pCam
                 let d01 = simd_distance(ca, cb)
-                if d01 < 0.015 || d01 > 0.28 { continue }
+                if d01 < 0.014 || d01 > 0.32 { continue }
                 for c in (b + 1)..<dLimit {
                     let cc = detected[c].pCam
                     let d12 = simd_distance(cb, cc)
                     let d02 = simd_distance(ca, cc)
-                    if d12 < 0.015 || d12 > 0.28 || d02 < 0.015 || d02 > 0.28 { continue }
-                    if simd_length(simd_cross(cb - ca, cc - ca)) <= 0.00030 { continue }
+                    if d12 < 0.014 || d12 > 0.32 || d02 < 0.014 || d02 > 0.32 { continue }
+                    if simd_length(simd_cross(cb - ca, cc - ca)) <= 0.00028 { continue }
 
                     var sd = (d01, d12, d02)
                     if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
@@ -856,13 +1149,13 @@ final class PhysicalMarkerTracker {
                     if sd.0 > sd.1 { swap(&sd.0, &sd.1) }
 
                     triTested += 1
-                    var idx = lowerBound(sd.2 - 0.004)
-                    let hiD3 = sd.2 + 0.004
+                    var idx = lowerBound(sd.2 - sideTol)
+                    let hiD3 = sd.2 + sideTol
                     while idx < nCache && triCache[idx].d3 <= hiD3 {
                         let gt = triCache[idx]
                         idx += 1
-                        guard abs(gt.d1 - sd.0) < 0.004,
-                              abs(gt.d2 - sd.1) < 0.004 else { continue }
+                        guard abs(gt.d1 - sd.0) < sideTol,
+                              abs(gt.d2 - sd.1) < sideTol else { continue }
 
                         let gIdxTuple = [gt.i0, gt.i1, gt.i2]
                         for (p0, p1, p2) in perms {
@@ -870,9 +1163,9 @@ final class PhysicalMarkerTracker {
                             let w0 = globalMarkers[g0].pWorld
                             let w1 = globalMarkers[g1].pWorld
                             let w2 = globalMarkers[g2].pWorld
-                            if abs(d01 - simd_distance(w0, w1)) > 0.004 ||
-                               abs(d12 - simd_distance(w1, w2)) > 0.004 ||
-                               abs(d02 - simd_distance(w0, w2)) > 0.004 {
+                            if abs(d01 - simd_distance(w0, w1)) > sideTol ||
+                               abs(d12 - simd_distance(w1, w2)) > sideTol ||
+                               abs(d02 - simd_distance(w0, w2)) > sideTol {
                                 continue
                             }
                             hypEvaluated += 1
@@ -886,12 +1179,12 @@ final class PhysicalMarkerTracker {
                             for det in detected {
                                 let q4 = hyp * SIMD4<Float>(det.pCam, 1.0)
                                 let q = SIMD3<Float>(q4.x, q4.y, q4.z)
-                                var minD: Float = 0.0045
+                                var minD: Float = 0.0070
                                 for gm in globalMarkers {
                                     let dist = simd_distance(q, gm.pWorld)
                                     if dist < minD { minD = dist }
                                 }
-                                if minD < 0.0045 {
+                                if minD < 0.0070 {
                                     hits += 1
                                     errSum += minD
                                 }
@@ -913,20 +1206,18 @@ final class PhysicalMarkerTracker {
             if triTested >= 80 || hypEvaluated >= 180 { break }
         }
 
-        let minReq = (globalMarkers.count <= 5) ? 3 : 4
+        let minReq = (globalMarkers.count <= 6) ? 3 : 4
         guard bestCount >= minReq, let winPose = bestPose else { return nil }
 
-        // Gom cặp 1-to-1 từ hypothesis thắng để tinh chỉnh SE(3)
-        let matched = gatherMutualInliers(pose: winPose, detected: detected, thresh: 0.0055)
+        let matched = gatherMutualInliers(pose: winPose, detected: detected, thresh: 0.0075)
         guard matched.count >= minReq else { return nil }
 
-        guard let refined = refineSE3(initPose: winPose, inliers: matched, thresh: 0.0035) else {
+        guard let refined = refineSE3(initPose: winPose, inliers: matched, thresh3D: 0.0070, threshRay: 0.0032) else {
             return nil
         }
 
-        let finalThreshold: Float = 0.0025
-        let ok = (refined.inliers.count >= 4 && refined.meanErr < finalThreshold)
-            || (refined.inliers.count == 3 && globalMarkers.count <= 5 && refined.meanErr < 0.0018)
+        let ok = (refined.inliers.count >= 4 && refined.meanErr < 0.0034)
+            || (refined.inliers.count == 3 && globalMarkers.count <= 6 && refined.meanErr < 0.0024)
         guard ok else { return nil }
 
         for m in refined.inliers {
@@ -948,7 +1239,7 @@ final class PhysicalMarkerTracker {
         var bestPose: simd_float4x4?
         var bestHits = 0
         var bestErrSum = Float.greatestFiniteMagnitude
-        let thresh: Float = 0.0045
+        let thresh: Float = 0.0070
 
         if n == 3 {
             bestPose = solveRigidTriplet(
@@ -997,13 +1288,13 @@ final class PhysicalMarkerTracker {
         }
 
         guard bestHits >= 3, let winPose = bestPose else { return nil }
-        let gathered = gatherMutualInliers(pose: winPose, detected: detList, thresh: 0.0055)
+        let gathered = gatherMutualInliers(pose: winPose, detected: detList, thresh: 0.0075)
         let baseInliers = gathered.count >= bestHits ? gathered : matches.filter {
             let q4 = winPose * SIMD4<Float>($0.cam, 1.0)
             return simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), $0.world) < thresh
         }
         guard baseInliers.count >= 3 else { return nil }
-        return refineSE3(initPose: winPose, inliers: baseInliers, thresh: 0.0038)
+        return refineSE3(initPose: winPose, inliers: baseInliers, thresh3D: 0.0070, threshRay: 0.0032)
     }
 
     private func gatherMutualInliers(pose: simd_float4x4,
@@ -1031,7 +1322,13 @@ final class PhysicalMarkerTracker {
         for i in 0..<detCount {
             let g = bestGForD[i]
             if g >= 0 && bestDForG[g] == i {
-                out.append(PairMatch(detIdx: i, gIdx: g, cam: detected[i].pCam, world: globalMarkers[g].pWorld))
+                out.append(PairMatch(
+                    detIdx: i,
+                    gIdx: g,
+                    cam: detected[i].pCam,
+                    rayNorm: detected[i].rayNorm,
+                    world: globalMarkers[g].pWorld
+                ))
             }
         }
         return out
@@ -1047,7 +1344,7 @@ final class PhysicalMarkerTracker {
         let dw01 = simd_distance(w0, w1)
         let dw12 = simd_distance(w1, w2)
         let dw02 = simd_distance(w0, w2)
-        if abs(dc01 - dw01) > 0.004 || abs(dc12 - dw12) > 0.004 || abs(dc02 - dw02) > 0.004 {
+        if abs(dc01 - dw01) > 0.006 || abs(dc12 - dw12) > 0.006 || abs(dc02 - dw02) > 0.006 {
             return nil
         }
 
@@ -1079,22 +1376,37 @@ final class PhysicalMarkerTracker {
         ))
     }
 
+    /// Tối ưu SE(3) lai: trọng số chính theo tia 2D sub-pixel (X/Z, Y/Z) + mỏ neo 3D chiều sâu Z mềm (0.28)
     private func refineSE3(initPose: simd_float4x4,
                            inliers: [PairMatch],
-                           thresh: Float) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
-        var t = initPose
+                           thresh3D: Float,
+                           threshRay: Float) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
+        var tInv = initPose.inverse // camFromWorld
         var A = [Double](repeating: 0, count: 42)
-        for _ in 0..<4 {
+        let wZ: Double = 0.28
+
+        for _ in 0..<5 {
             for i in 0..<42 { A[i] = 0 }
+            var used = 0
             for m in inliers {
-                let q4 = t * SIMD4<Float>(m.cam, 1.0)
-                let q = SIMD3<Float>(q4.x, q4.y, q4.z)
-                let err = q - m.world
+                let q4 = tInv * SIMD4<Float>(m.world, 1.0)
+                let q = SIMD3<Double>(Double(q4.x), Double(q4.y), Double(q4.z))
+                guard q.z > 0.05 else { continue }
+                used += 1
+
+                let rx = Double(m.rayNorm.x)
+                let ry = Double(m.rayNorm.y)
+                let g0 = SIMD3<Double>(1.0, 0.0, -rx)
+                let g1 = SIMD3<Double>(0.0, 1.0, -ry)
+                let g2 = SIMD3<Double>(0.0, 0.0, wZ)
+                let r0 = q.x - rx * q.z
+                let r1 = q.y - ry * q.z
+                let r2 = wZ * (q.z - Double(m.cam.z))
 
                 let rows: [(SIMD3<Double>, SIMD3<Double>, Double)] = [
-                    (SIMD3(0.0, Double(q.z), Double(-q.y)), SIMD3(1.0, 0.0, 0.0), Double(err.x)),
-                    (SIMD3(Double(-q.z), 0.0, Double(q.x)), SIMD3(0.0, 1.0, 0.0), Double(err.y)),
-                    (SIMD3(Double(q.y), Double(-q.x), 0.0), SIMD3(0.0, 0.0, 1.0), Double(err.z))
+                    (simd_cross(q, g0), g0, r0),
+                    (simd_cross(q, g1), g1, r1),
+                    (simd_cross(q, g2), g2, r2)
                 ]
                 for (jRot, jTr, r) in rows {
                     let J = [jRot.x, jRot.y, jRot.z, jTr.x, jTr.y, jTr.z]
@@ -1106,41 +1418,49 @@ final class PhysicalMarkerTracker {
                     }
                 }
             }
+            guard used >= 3 else { break }
             for a in 0..<6 {
                 for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
             }
+            var singular = false
             for i in 0..<6 {
                 A[i * 7 + i] += 1e-6
                 let pivot = A[i * 7 + i]
+                guard abs(pivot) > 1e-12 else { singular = true; break }
                 for r in 0..<6 where r != i {
                     let f = A[r * 7 + i] / pivot
                     for c in i..<7 { A[r * 7 + c] -= f * A[i * 7 + c] }
                 }
             }
-            let rx = Float(A[6] / A[0]), ry = Float(A[13] / A[8]), rz = Float(A[20] / A[16])
-            let tx = Float(A[27] / A[24]), ty = Float(A[34] / A[32]), tz = Float(A[41] / A[40])
-            let rot = SIMD3<Float>(rx, ry, rz)
+            if singular { break }
+            let drx = Float(A[6] / A[0]), dry = Float(A[13] / A[8]), drz = Float(A[20] / A[16])
+            let dtx = Float(A[27] / A[24]), dty = Float(A[34] / A[32]), dtz = Float(A[41] / A[40])
+            let rot = SIMD3<Float>(drx, dry, drz)
             let ang = simd_length(rot)
-            if ang > 0.6 || simd_length(SIMD3(tx, ty, tz)) > 0.25 { break }
+            if !ang.isFinite || ang > 0.6 || simd_length(SIMD3(dtx, dty, dtz)) > 0.25 { break }
             let dq = ang > 1e-7 ? simd_quatf(angle: ang, axis: rot / ang) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             var dMat = simd_float4x4(dq)
-            dMat.columns.3 = SIMD4<Float>(tx, ty, tz, 1)
-            t = dMat * t
+            dMat.columns.3 = SIMD4<Float>(dtx, dty, dtz, 1)
+            tInv = dMat * tInv
         }
 
+        let refinedPose = tInv.inverse
         var finalInliers: [PairMatch] = []
         finalInliers.reserveCapacity(inliers.count)
         var errSum: Float = 0
         for m in inliers {
-            let q4 = t * SIMD4<Float>(m.cam, 1.0)
-            let dist = simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world)
-            if dist < thresh {
+            let q4 = tInv * SIMD4<Float>(m.world, 1.0)
+            let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+            guard q.z > 0.05 else { continue }
+            let rayErr = hypot(q.x - m.rayNorm.x * q.z, q.y - m.rayNorm.y * q.z)
+            let d3 = simd_distance(q, m.cam)
+            if rayErr < threshRay && d3 < thresh3D {
                 finalInliers.append(m)
-                errSum += dist
+                errSum += rayErr + 0.35 * abs(q.z - m.cam.z)
             }
         }
         guard finalInliers.count >= 3 else { return nil }
-        return (t, finalInliers, errSum / Float(finalInliers.count))
+        return (refinedPose, finalInliers, errSum / Float(finalInliers.count))
     }
 
     private func maxTriangleSpan(inliers: [PairMatch]) -> Float {
