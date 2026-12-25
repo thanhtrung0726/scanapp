@@ -248,215 +248,22 @@ struct ContentView: View {
     private var scannerView: some View {
         VStack(spacing: 8) {
             if s.phase == .idle || s.phase == .finished {
-                HStack {
-                    Button {
-                        screen = .home
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                                .font(.body.weight(.semibold))
-                            Text("Home")
-                        }
-                    }
-                    Spacer()
-                    Text(s.phase == .idle ? "Quét 3D" : (s.currentSavedRecordName ?? "Kết quả quét"))
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        screen = .local
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder")
-                            if library.records.count > 0 {
-                                Text("\(library.records.count)")
-                                    .font(.caption.monospacedDigit())
-                            }
-                        }
-                    }
-                    .accessibilityLabel("Local")
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                scannerTopBar
             }
 
-            ZStack {
-                Color.black
-                if s.phase == .finished {
-                    SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
-                } else {
-                    ZStack {
-                        CameraPreviewView(
-                            session: s.session,
-                            onVolumeUp: { s.volumeUpPressed() },
-                            onVolumeDown: { s.volumeDownPressed() }
-                        )
-                        .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
+            scannerViewport
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
-                        if s.phase == .scanning, let liveImg = s.liveOverlayImage {
-                            Image(uiImage: liveImg)
-                                .resizable()
-                                .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
-                        }
-                        ScanCanvasOverlayView(
-                            previewPoints: s.previewDots,
-                            previewIsStandby: s.phase == .scanning && !s.isRecording,
-                            yellowMarkers: s.yellowDots,
-                            memorizedRedPoints: s.memorizedRedDots,
-                            redDots: s.detectedOverlayMarkers
-                        )
-                        CropOverlayView(roi: $s.scanROI, editable: s.phase == .idle)
-                    }
-                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-
-            Text(s.status)
-                .font(.caption.weight(s.phase == .scanning ? .semibold : .regular))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .padding(.horizontal, 12)
-                .padding(.vertical, s.phase == .scanning ? 4 : 0)
-                .foregroundStyle(s.phase == .scanning ? .white : .primary)
-                .background(
-                    s.phase == .scanning
-                        ? (s.isMarkerPreScan
-                            ? Color.purple.opacity(0.88)
-                            : (s.isRecording
-                                ? Color.green.opacity(0.85)
-                                : (!s.hasStartedFirstShot ? Color.blue.opacity(0.85) : (s.isTrackingLocked ? Color.green.opacity(0.80) : Color.orange.opacity(0.90)))))
-                        : Color.clear
-                )
-                .clipShape(Capsule())
+            statusBadgeView
 
             switch s.phase {
             case .idle:
-                VStack(spacing: 8) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showOptions.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("\(s.objectMode.rawValue) • \(s.markerMode.rawValue) • \(s.scaleMode.shortLabel)\(s.mirror45 ? " • Gương 45°" : "")")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            Spacer()
-                            Image(systemName: showOptions ? "chevron.down" : "chevron.up")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal)
-
-                    if showOptions {
-                        VStack(spacing: 6) {
-                            Picker("Chế độ vật", selection: $s.objectMode) {
-                                ForEach(ScanObjectMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
-                            }
-                            .pickerStyle(.segmented)
-
-                            Picker("Chế độ bám", selection: $s.markerMode) {
-                                ForEach(ScanMarkerMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
-                            }
-                            .pickerStyle(.segmented)
-
-                            Picker("Kích thước", selection: $s.scaleMode) {
-                                ForEach(ScanScaleMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
-                            }
-                            .pickerStyle(.segmented)
-
-                            Toggle("Gương 45° (Lật ngang + Gyro)", isOn: $s.mirror45)
-                                .font(.caption)
-
-                            if s.markerMode == .marker {
-                                Toggle("Quét khung Marker trước (Khóa cứng)", isOn: $s.preScanMarkers)
-                                    .font(.caption)
-                            }
-
-                            Text(s.modeDescription)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .padding(.horizontal)
-                    }
-
-                    HStack(spacing: 10) {
-                        Text("\(Int(s.depth)) mm")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 56, alignment: .leading)
-                        Slider(value: $s.depth, in: 120...s.scaleMode.maxDepthMM)
-                        Button("Bắt đầu (+)") {
-                            showOptions = false
-                            s.startScan()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .padding(.horizontal)
-                }
-
+                idleControls
             case .scanning:
-                if s.isMarkerPreScan {
-                    HStack(spacing: 12) {
-                        Button("Khóa khung (\(s.lockedPhysicalMarkerCount) mốc) (-)") {
-                            s.lockMarkerFramework()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .controlSize(.large)
-                        .disabled(s.lockedPhysicalMarkerCount < 3)
-
-                        Button("Hủy (+)") { s.reset() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                            .controlSize(.large)
-                    }
-                    .padding(.horizontal)
-                } else {
-                    HStack(spacing: 12) {
-                        Button(s.isRecording ? "Tạm dừng (-)" : "Bắn tia (-)") {
-                            s.toggleRecording()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(s.isRecording ? .orange : (!s.hasStartedFirstShot ? .blue : (s.isTrackingLocked ? .green : .orange)))
-                        .controlSize(.large)
-
-                        Button("Hoàn tất (+)") { s.stopScan() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                            .controlSize(.large)
-                    }
-                    .padding(.horizontal)
-                }
-
+                scanningControls
             case .finished:
-                HStack(spacing: 12) {
-                    Menu("Xuất file") {
-                        ForEach(Format.allCases, id: \.self) { f in
-                            Button(f.rawValue) { s.export(f) }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button("Quét mới") { s.reset() }
-                        .buttonStyle(.bordered)
-
-                    Button("Xóa", role: .destructive) { confirmDelete = true }
-                        .buttonStyle(.bordered)
-                }
-                if let url = s.file {
-                    ShareLink("Gửi \(url.lastPathComponent)", item: url)
-                        .font(.caption)
-                }
+                finishedControls
             }
         }
         .padding(.bottom, 8)
@@ -477,6 +284,232 @@ struct ContentView: View {
             Button("Không", role: .cancel) {}
         } message: {
             Text("Dữ liệu vừa quét sẽ bị xóa khỏi Local để quét lại từ đầu.")
+        }
+    }
+
+    private var scannerTopBar: some View {
+        HStack {
+            Button {
+                screen = .home
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.body.weight(.semibold))
+                    Text("Home")
+                }
+            }
+            Spacer()
+            Text(s.phase == .idle ? "Quét 3D" : (s.currentSavedRecordName ?? "Kết quả quét"))
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Spacer()
+            Button {
+                screen = .local
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder")
+                    if library.records.count > 0 {
+                        Text("\(library.records.count)")
+                            .font(.caption.monospacedDigit())
+                    }
+                }
+            }
+            .accessibilityLabel("Local")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+    }
+
+    private var scannerViewport: some View {
+        ZStack {
+            Color.black
+            if s.phase == .finished {
+                SceneView(scene: s.scene, pointOfView: s.inspectEye, options: [.allowsCameraControl])
+            } else {
+                ZStack {
+                    CameraPreviewView(
+                        session: s.session,
+                        onVolumeUp: { s.volumeUpPressed() },
+                        onVolumeDown: { s.volumeDownPressed() }
+                    )
+                    .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
+
+                    if s.phase == .scanning, let liveImg = s.liveOverlayImage {
+                        Image(uiImage: liveImg)
+                            .resizable()
+                            .scaleEffect(x: s.mirror45 ? -1 : 1, y: 1)
+                    }
+                    ScanCanvasOverlayView(
+                        previewPoints: s.previewDots,
+                        previewIsStandby: s.phase == .scanning && !s.isRecording,
+                        yellowMarkers: s.yellowDots,
+                        memorizedRedPoints: s.memorizedRedDots,
+                        redDots: s.detectedOverlayMarkers
+                    )
+                    CropOverlayView(roi: $s.scanROI, editable: s.phase == .idle)
+                }
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+            }
+        }
+    }
+
+    private var statusBadgeColor: Color {
+        guard s.phase == .scanning else { return Color.clear }
+        if s.isMarkerPreScan { return Color.purple.opacity(0.88) }
+        if s.isRecording { return Color.green.opacity(0.85) }
+        if !s.hasStartedFirstShot { return Color.blue.opacity(0.85) }
+        return s.isTrackingLocked ? Color.green.opacity(0.80) : Color.orange.opacity(0.90)
+    }
+
+    private var statusBadgeView: some View {
+        Text(s.status)
+            .font(.caption.weight(s.phase == .scanning ? .semibold : .regular))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, 12)
+            .padding(.vertical, s.phase == .scanning ? 4 : 0)
+            .foregroundStyle(s.phase == .scanning ? .white : .primary)
+            .background(statusBadgeColor)
+            .clipShape(Capsule())
+    }
+
+    private var idleControls: some View {
+        VStack(spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showOptions.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("\(s.objectMode.rawValue) • \(s.markerMode.rawValue) • \(s.scaleMode.shortLabel)\(s.mirror45 ? " • Gương 45°" : "")")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer()
+                    Image(systemName: showOptions ? "chevron.down" : "chevron.up")
+                        .font(.caption2.weight(.semibold))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal)
+
+            if showOptions {
+                idleOptionsDrawer
+            }
+
+            HStack(spacing: 10) {
+                Text("\(Int(s.depth)) mm")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 56, alignment: .leading)
+                Slider(value: $s.depth, in: 120...s.scaleMode.maxDepthMM)
+                Button("Bắt đầu (+)") {
+                    showOptions = false
+                    s.startScan()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private var idleOptionsDrawer: some View {
+        VStack(spacing: 6) {
+            Picker("Chế độ vật", selection: $s.objectMode) {
+                ForEach(ScanObjectMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("Chế độ bám", selection: $s.markerMode) {
+                ForEach(ScanMarkerMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("Kích thước", selection: $s.scaleMode) {
+                ForEach(ScanScaleMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+            }
+            .pickerStyle(.segmented)
+
+            Toggle("Gương 45° (Lật ngang + Gyro)", isOn: $s.mirror45)
+                .font(.caption)
+
+            if s.markerMode == .marker {
+                Toggle("Quét khung Marker trước (Khóa cứng)", isOn: $s.preScanMarkers)
+                    .font(.caption)
+            }
+
+            Text(s.modeDescription)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal)
+    }
+
+    private var scanningControls: some View {
+        Group {
+            if s.isMarkerPreScan {
+                HStack(spacing: 12) {
+                    Button("Khóa khung (\(s.lockedPhysicalMarkerCount) mốc) (-)") {
+                        s.lockMarkerFramework()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.large)
+                    .disabled(s.lockedPhysicalMarkerCount < 3)
+
+                    Button("Hủy (+)") { s.reset() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                }
+                .padding(.horizontal)
+            } else {
+                let shootTint: Color = s.isRecording
+                    ? .orange
+                    : (!s.hasStartedFirstShot ? .blue : (s.isTrackingLocked ? .green : .orange))
+                HStack(spacing: 12) {
+                    Button(s.isRecording ? "Tạm dừng (-)" : "Bắn tia (-)") {
+                        s.toggleRecording()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(shootTint)
+                    .controlSize(.large)
+
+                    Button("Hoàn tất (+)") { s.stopScan() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private var finishedControls: some View {
+        Group {
+            HStack(spacing: 12) {
+                Menu("Xuất file") {
+                    ForEach(Format.allCases, id: \.self) { f in
+                        Button(f.rawValue) { s.export(f) }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("Quét mới") { s.reset() }
+                    .buttonStyle(.bordered)
+
+                Button("Xóa", role: .destructive) { confirmDelete = true }
+                    .buttonStyle(.bordered)
+            }
+            if let url = s.file {
+                ShareLink("Gửi \(url.lastPathComponent)", item: url)
+                    .font(.caption)
+            }
         }
     }
 }
