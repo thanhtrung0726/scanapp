@@ -360,6 +360,176 @@ enum MeshTrimEngine {
         }
         return inside
     }
+
+    private struct DirectedEdge: Hashable {
+        let u: Int32
+        let v: Int32
+    }
+
+    /// Tự động phát hiện và vá các lỗ thủng nhỏ (theo đường chéo bounding box của viền lỗ).
+    /// Bỏ qua viền hở lớn (như đáy vật thể quét đặt trên bàn) để không bịt kín sai.
+    static func fillSmallHoles(mesh: MeshData,
+                               maxHoleDiameterMM: Float = 15.0,
+                               smoothPatch: Bool = true) -> (mesh: MeshData, filledCount: Int) {
+        let vCount = mesh.vertices.count
+        let iCount = mesh.indices.count
+        guard vCount >= 3, iCount >= 9 else { return (mesh, 0) }
+
+        var edgeSet = Set<DirectedEdge>()
+        edgeSet.reserveCapacity(iCount)
+        var k = 0
+        while k + 2 < iCount {
+            let a = mesh.indices[k]
+            let b = mesh.indices[k + 1]
+            let c = mesh.indices[k + 2]
+            if a != b && b != c && c != a {
+                edgeSet.insert(DirectedEdge(u: a, v: b))
+                edgeSet.insert(DirectedEdge(u: b, v: c))
+                edgeSet.insert(DirectedEdge(u: c, v: a))
+            }
+            k += 3
+        }
+
+        // Các cạnh biên (u->v) không có cạnh ngược (v->u)
+        var outgoing: [Int32: [Int32]] = [:]
+        for e in edgeSet {
+            if !edgeSet.contains(DirectedEdge(u: e.v, v: e.u)) {
+                outgoing[e.u, default: []].append(e.v)
+            }
+        }
+        guard !outgoing.isEmpty else { return (mesh, 0) }
+
+        var visitedEdges = Set<DirectedEdge>()
+        var loops: [[Int32]] = []
+        for (startU, nexts) in outgoing {
+            for startV in nexts {
+                let firstEdge = DirectedEdge(u: startU, v: startV)
+                if visitedEdges.contains(firstEdge) { continue }
+                var loop: [Int32] = [startU]
+                var cur = startV
+                visitedEdges.insert(firstEdge)
+                var guardCount = 0
+                var closed = false
+                while guardCount < 600 {
+                    guardCount += 1
+                    if cur == startU {
+                        closed = true
+                        break
+                    }
+                    loop.append(cur)
+                    guard let cands = outgoing[cur] else { break }
+                    guard let nxt = cands.first(where: { !visitedEdges.contains(DirectedEdge(u: cur, v: $0)) }) else { break }
+                    visitedEdges.insert(DirectedEdge(u: cur, v: nxt))
+                    cur = nxt
+                }
+                if closed && loop.count >= 3 {
+                    loops.append(loop)
+                }
+            }
+        }
+        guard !loops.isEmpty else { return (mesh, 0) }
+
+        let maxDiagM = max(0.002, maxHoleDiameterMM / 1000.0)
+        var out = mesh
+        var filledCount = 0
+        var interiorRangeList: [(range: Range<Int>, rim: [Int], adj: [[Int]])] = []
+
+        for loop in loops {
+            var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+            var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+            var sum = SIMD3<Float>()
+            var valid = true
+            for vi32 in loop {
+                let vi = Int(vi32)
+                guard vi >= 0 && vi < out.vertices.count else { valid = false; break }
+                let p = out.vertices[vi]
+                guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { valid = false; break }
+                minP = simd_min(minP, p)
+                maxP = simd_max(maxP, p)
+                sum += p
+            }
+            guard valid else { continue }
+            let diag = simd_length(maxP - minP)
+            guard diag.isFinite && diag <= maxDiagM else { continue }
+
+            let n = loop.count
+            let centroid = sum / Float(n)
+            let startNewIdx = out.vertices.count
+            let cIdx = Int32(out.vertices.count)
+            out.vertices.append(centroid)
+            out.normals.append(SIMD3<Float>(0, 0, 1))
+
+            if n >= 10 {
+                var midIdx: [Int32] = []
+                midIdx.reserveCapacity(n)
+                for i in 0..<n {
+                    let pRim = out.vertices[Int(loop[i])]
+                    let pMid = (pRim + centroid) * 0.5
+                    midIdx.append(Int32(out.vertices.count))
+                    out.vertices.append(pMid)
+                    out.normals.append(SIMD3<Float>(0, 0, 1))
+                }
+                for i in 0..<n {
+                    let j = (i + 1) % n
+                    let u = loop[i]
+                    let v = loop[j]
+                    let mu = midIdx[i]
+                    let mv = midIdx[j]
+                    // Chiều ngược lại với cạnh biên (u->v) để pháp tuyến hướng ra ngoài giống mesh gốc
+                    out.indices.append(v); out.indices.append(u); out.indices.append(mu)
+                    out.indices.append(v); out.indices.append(mu); out.indices.append(mv)
+                    out.indices.append(mv); out.indices.append(mu); out.indices.append(cIdx)
+                }
+
+                // Lập danh sách kề cho các đỉnh mới để làm mượt kiểu màng (Laplacian fairing)
+                if smoothPatch {
+                    let endNewIdx = out.vertices.count
+                    let newCount = endNewIdx - startNewIdx
+                    var localAdj = [[Int]](repeating: [], count: newCount)
+                    // cIdx là chỉ số 0 trong vùng mới; midIdx[i] là chỉ số 1+i
+                    for i in 0..<n {
+                        let prev = (i + n - 1) % n
+                        let next = (i + 1) % n
+                        localAdj[0].append(Int(midIdx[i]))
+                        localAdj[1 + i] = [Int(loop[i]), Int(loop[next]), Int(midIdx[prev]), Int(midIdx[next]), Int(cIdx)]
+                    }
+                    interiorRangeList.append((startNewIdx..<endNewIdx, loop.map { Int($0) }, localAdj))
+                }
+            } else {
+                for i in 0..<n {
+                    let u = loop[i]
+                    let v = loop[(i + 1) % n]
+                    out.indices.append(v); out.indices.append(u); out.indices.append(cIdx)
+                }
+                if smoothPatch {
+                    interiorRangeList.append((startNewIdx..<(startNewIdx + 1), loop.map { Int($0) }, [loop.map { Int($0) }]))
+                }
+            }
+            filledCount += 1
+        }
+
+        if smoothPatch && !interiorRangeList.isEmpty {
+            for _ in 0..<5 {
+                var nextPos = out.vertices
+                for patch in interiorRangeList {
+                    for (localIdx, globalIdx) in patch.range.enumerated() {
+                        let nbs = patch.adj[localIdx]
+                        guard !nbs.isEmpty else { continue }
+                        var avg = SIMD3<Float>()
+                        for nb in nbs { avg += out.vertices[nb] }
+                        avg /= Float(nbs.count)
+                        nextPos[globalIdx] = out.vertices[globalIdx] * 0.3 + avg * 0.7
+                    }
+                }
+                out.vertices = nextPos
+            }
+        }
+
+        if filledCount > 0 {
+            CADMeshEditor.recomputeNormals(&out)
+        }
+        return (out, filledCount)
+    }
 }
 
 enum MeshAlignEngine {

@@ -261,6 +261,7 @@ private enum TrimToolMode: String, CaseIterable {
     case floor = "Mặt bàn"
     case lasso = "Khoanh xóa"
     case islands = "Mảnh vụn"
+    case holes = "Vá lỗ"
 }
 
 struct MeshTrimView: View {
@@ -272,11 +273,14 @@ struct MeshTrimView: View {
 
     @State private var currentMesh: MeshData
     @State private var undoStack: [MeshData] = []
+    @State private var redoStack: [MeshData] = []
     @State private var mode: TrimToolMode = .floor
 
     @State private var detectedPlane: DetectedPlane?
     @State private var planeOffsetMM: Float = 2.0
     @State private var invertPlane = false
+    @State private var maxHoleMM: Float = 15.0
+    @State private var smoothHoleFill = true
 
     @State private var lassoDrawing = false
     @State private var lassoPoints: [CGPoint] = []
@@ -320,6 +324,14 @@ struct MeshTrimView: View {
                     }
                     .disabled(undoStack.isEmpty || isBusy)
                     .accessibilityLabel("Hoàn tác")
+
+                    Button {
+                        performRedo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                    }
+                    .disabled(redoStack.isEmpty || isBusy)
+                    .accessibilityLabel("Làm lại")
 
                     Button("Lưu") {
                         showSaveChoice = true
@@ -449,6 +461,26 @@ struct MeshTrimView: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
                     }
+
+                case .holes:
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Lỗ ≤ \(Int(maxHoleMM)) mm")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 78, alignment: .leading)
+                            Slider(value: $maxHoleMM, in: 3...40, step: 1)
+                            Toggle(smoothHoleFill ? "Vá cong" : "Vá phẳng", isOn: $smoothHoleFill)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                        }
+                        HStack(spacing: 10) {
+                            Button("Vá lỗ tự động") { applyFillHoles() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                            Button("Làm mịn nhẹ") { applyFeatureSmooth() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
             }
             .padding(.horizontal)
@@ -515,15 +547,28 @@ struct MeshTrimView: View {
 
     private func pushUndo(_ snapshot: MeshData) {
         undoStack.append(snapshot)
-        if undoStack.count > 8 { undoStack.removeFirst() }
+        if undoStack.count > 10 { undoStack.removeFirst() }
+        redoStack.removeAll()
     }
 
     private func performUndo() {
         guard let prev = undoStack.popLast() else { return }
+        redoStack.append(currentMesh)
+        if redoStack.count > 10 { redoStack.removeFirst() }
         currentMesh = prev
         detectedPlane = nil
         refreshGeometry(cutMask: nil)
         statusText = "Đã hoàn tác • \(currentMesh.indices.count / 3) mặt"
+    }
+
+    private func performRedo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(currentMesh)
+        if undoStack.count > 10 { undoStack.removeFirst() }
+        currentMesh = next
+        detectedPlane = nil
+        refreshGeometry(cutMask: nil)
+        statusText = "Đã làm lại • \(currentMesh.indices.count / 3) mặt"
     }
 
     private func detectFloor() {
@@ -652,6 +697,45 @@ struct MeshTrimView: View {
                 currentMesh = cleaned
                 refreshGeometry(cutMask: nil)
                 statusText = "Đã dọn \(diff) mặt rác • Còn \(cleaned.indices.count / 3) mặt"
+            }
+        }
+    }
+
+    private func applyFillHoles() {
+        let before = currentMesh
+        let maxMM = maxHoleMM
+        let smooth = smoothHoleFill
+        isBusy = true
+        statusText = "Đang tìm & vá các lỗ nhỏ..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = MeshTrimEngine.fillSmallHoles(mesh: before, maxHoleDiameterMM: maxMM, smoothPatch: smooth)
+            DispatchQueue.main.async {
+                isBusy = false
+                guard res.filledCount > 0 else {
+                    statusText = "Không thấy lỗ nào ≤ \(Int(maxMM)) mm"
+                    return
+                }
+                pushUndo(before)
+                currentMesh = res.mesh
+                refreshGeometry(cutMask: nil)
+                statusText = "Đã vá \(res.filledCount) lỗ • \(currentMesh.indices.count / 3) mặt"
+            }
+        }
+    }
+
+    private func applyFeatureSmooth() {
+        let before = currentMesh
+        isBusy = true
+        statusText = "Đang làm mịn giữ cạnh sắc..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let adj = CADRegionSelector.buildVertexNeighbors(before)
+            let smoothed = CADMeshEditor.featurePreservingSmooth(mesh: before, neighbors: adj, iterations: 2, sharpnessDeg: 28.0)
+            DispatchQueue.main.async {
+                isBusy = false
+                pushUndo(before)
+                currentMesh = smoothed
+                refreshGeometry(cutMask: nil)
+                statusText = "Đã làm mịn nhẹ (giữ cạnh)"
             }
         }
     }

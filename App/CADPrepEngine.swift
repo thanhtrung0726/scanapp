@@ -1253,6 +1253,340 @@ enum CADPrimitiveFitter {
         prim.rmsMM = computeRMSMM(pts: samples.pts, prim: prim)
         return prim
     }
+
+    /// Trả về pháp tuyến lý thuyết và khoảng cách có dấu từ điểm p tới hình cơ bản prim.
+    private static func theoreticalNormalAndSignedDist(_ p: SIMD3<Float>, prim: CADPrimitive) -> (normal: SIMD3<Float>, signedDist: Float) {
+        let ax = CADMath.normalizedOrDefault(prim.axis)
+        switch prim.kind {
+        case .plane:
+            return (ax, simd_dot(p - prim.origin, ax))
+        case .cylinder:
+            let rel = p - prim.origin
+            let radial = rel - ax * simd_dot(rel, ax)
+            let rLen = simd_length(radial)
+            let rDir = rLen > 1e-6 ? (radial / rLen) : CADMath.orthonormalBasis(for: ax).u
+            return (rDir, rLen - prim.radius1)
+        case .sphere:
+            let rel = p - prim.origin
+            let len = simd_length(rel)
+            let dir = len > 1e-6 ? (rel / len) : SIMD3<Float>(0, 0, 1)
+            return (dir, len - prim.radius1)
+        case .cone:
+            let rel = p - prim.origin
+            let t = simd_dot(rel, ax)
+            let radial = rel - ax * t
+            let rho = simd_length(radial)
+            let rDir = rho > 1e-6 ? (radial / rho) : CADMath.orthonormalBasis(for: ax).u
+            let slope = prim.length > 1e-5 ? (prim.radius2 - prim.radius1) / prim.length : 0
+            let rAtT = prim.radius1 + slope * (t + prim.length * 0.5)
+            let cosA = 1.0 / sqrt(1.0 + slope * slope)
+            let sinA = slope * cosA
+            let normal = CADMath.normalizedOrDefault(rDir * cosA - ax * sinA, fallback: rDir)
+            return (normal, (rho - rAtT) * cosA)
+        }
+    }
+
+    /// Cập nhật lại RMS trực tiếp theo vùng đỉnh đang chọn (dùng khi kéo dải băng chuyền).
+    static func recomputeRMS(for prim: CADPrimitive, mesh: MeshData, mask: [Bool]) -> CADPrimitive {
+        let samples = extractSamples(mesh: mesh, mask: mask)
+        var out = prim
+        out.rmsMM = computeRMSMM(pts: samples.pts, prim: out)
+        return out
+    }
+
+    /// Fit kiểu ScanRuler: nhận diện hình cơ bản từ 1 hoặc nhiều điểm chạm (multi-seed),
+    /// dùng multi-scale BFS patch + 2 vòng lan vùng theo mô hình toán học + gọt viền bo cạnh + lọc ngoại lai 2.5σ.
+    static func fitFromSeeds(kind: CADPrimitiveKind,
+                             mesh: MeshData,
+                             neighbors: [[Int]],
+                             seeds: [Int]) -> (primitive: CADPrimitive, mask: [Bool])? {
+        let vCount = mesh.vertices.count
+        let validSeeds = seeds.filter { $0 >= 0 && $0 < vCount && CADMath.isFiniteVec(mesh.vertices[$0]) }
+        guard !validSeeds.isEmpty, neighbors.count == vCount, mesh.normals.count == vCount else { return nil }
+
+        let minCount: Int
+        let cosNormalAgree: Float
+        switch kind {
+        case .plane: minCount = 6; cosNormalAgree = cos(25.0 * Float.pi / 180.0)
+        case .cylinder: minCount = 12; cosNormalAgree = cos(32.0 * Float.pi / 180.0)
+        case .sphere: minCount = 10; cosNormalAgree = cos(38.0 * Float.pi / 180.0)
+        case .cone: minCount = 16; cosNormalAgree = cos(32.0 * Float.pi / 180.0)
+        }
+
+        func fitByKind(_ mask: [Bool]) -> CADPrimitive? {
+            switch kind {
+            case .plane: return fitPlane(mesh: mesh, mask: mask)
+            case .cylinder: return fitCylinder(mesh: mesh, mask: mask)
+            case .sphere: return fitSphere(mesh: mesh, mask: mask)
+            case .cone: return fitCone(mesh: mesh, mask: mask)
+            }
+        }
+
+        func collectPatch(limit: Int) -> [Bool] {
+            var mask = [Bool](repeating: false, count: vCount)
+            var queue: [Int] = []
+            queue.reserveCapacity(min(vCount, limit))
+            for s in validSeeds where !mask[s] {
+                mask[s] = true
+                queue.append(s)
+            }
+            var head = 0
+            while head < queue.count && queue.count < limit {
+                let cur = queue[head]; head += 1
+                for nb in neighbors[cur] where !mask[nb] {
+                    guard CADMath.isFiniteVec(mesh.vertices[nb]) else { continue }
+                    mask[nb] = true
+                    queue.append(nb)
+                    if queue.count >= limit { break }
+                }
+            }
+            return mask
+        }
+
+        let patchLimits = [1200, 4500, 14000]
+        var lastCount = -1
+
+        for limit in patchLimits {
+            let patchMask = collectPatch(limit: limit)
+            let pCount = patchMask.reduce(0) { $0 + ($1 ? 1 : 0) }
+            guard pCount >= minCount else { continue }
+            if pCount == lastCount { break }
+            lastCount = pCount
+
+            guard var model = fitByKind(patchMask) else { continue }
+            var sigma = max(Float(0.001), model.rmsMM / 1000.0)
+            var grownMask = [Bool](repeating: false, count: vCount)
+            var grownCount = 0
+
+            // 2 vòng lan vùng có dẫn hướng theo mô hình (distance + normal agreement)
+            for _ in 0..<2 {
+                let distTol = max(3.5 * sigma, Float(0.0018))
+                grownMask = [Bool](repeating: false, count: vCount)
+                var queue: [Int] = []
+                queue.reserveCapacity(min(vCount, 8192))
+                for s in validSeeds where !grownMask[s] {
+                    grownMask[s] = true
+                    queue.append(s)
+                }
+                var head = 0
+                while head < queue.count {
+                    let cur = queue[head]; head += 1
+                    for nb in neighbors[cur] where !grownMask[nb] {
+                        let p = mesh.vertices[nb]
+                        guard CADMath.isFiniteVec(p) else { continue }
+                        let eval = theoreticalNormalAndSignedDist(p, prim: model)
+                        guard abs(eval.signedDist) <= distTol else { continue }
+                        let nv = CADMath.normalizedOrDefault(mesh.normals[nb])
+                        if abs(simd_dot(nv, eval.normal)) >= cosNormalAgree {
+                            grownMask[nb] = true
+                            queue.append(nb)
+                        }
+                    }
+                }
+                grownCount = queue.count
+                if grownCount < minCount { break }
+                if let refit = fitByKind(grownMask) {
+                    model = refit
+                    sigma = max(Float(0.0008), model.rmsMM / 1000.0)
+                }
+            }
+
+            guard grownCount >= minCount else { continue }
+
+            // Gọt tối đa 4 vòng mép bo cạnh (rim edge peeling)
+            var tilts: [Float] = []
+            tilts.reserveCapacity(min(grownCount, 2000))
+            let tiltStep = max(1, grownCount / 2000)
+            var seenIdx = 0
+            for i in 0..<vCount where grownMask[i] {
+                if seenIdx % tiltStep == 0 {
+                    let eval = theoreticalNormalAndSignedDist(mesh.vertices[i], prim: model)
+                    let nv = CADMath.normalizedOrDefault(mesh.normals[i])
+                    let d = min(Float(1.0), abs(simd_dot(nv, eval.normal)))
+                    tilts.append(acos(d))
+                }
+                seenIdx += 1
+            }
+            if !tilts.isEmpty {
+                tilts.sort()
+                let medTilt = tilts[tilts.count / 2]
+                let peelCutoff = max(2.0 * medTilt, 10.0 * Float.pi / 180.0)
+                for _ in 0..<4 {
+                    var toPeel: [Int] = []
+                    for i in 0..<vCount where grownMask[i] {
+                        let isBoundary = neighbors[i].contains { !grownMask[$0] }
+                        guard isBoundary else { continue }
+                        let eval = theoreticalNormalAndSignedDist(mesh.vertices[i], prim: model)
+                        let nv = CADMath.normalizedOrDefault(mesh.normals[i])
+                        let tilt = acos(min(Float(1.0), abs(simd_dot(nv, eval.normal))))
+                        if tilt > peelCutoff {
+                            toPeel.append(i)
+                        }
+                    }
+                    if toPeel.isEmpty || (grownCount - toPeel.count) < minCount { break }
+                    for idx in toPeel { grownMask[idx] = false }
+                    grownCount -= toPeel.count
+                }
+            }
+
+            // Lọc ngoại lai 2.5σ để fit lần cuối sắc nét nhất
+            let clipTol = max(2.5 * sigma, Float(0.0015))
+            var clippedMask = [Bool](repeating: false, count: vCount)
+            var clippedCount = 0
+            for i in 0..<vCount where grownMask[i] {
+                let eval = theoreticalNormalAndSignedDist(mesh.vertices[i], prim: model)
+                if abs(eval.signedDist) <= clipTol {
+                    clippedMask[i] = true
+                    clippedCount += 1
+                }
+            }
+            let finalMask = clippedCount >= minCount ? clippedMask : grownMask
+            guard let finalPrim = fitByKind(finalMask) else { continue }
+
+            // Kiểm tra kích thước hợp lý
+            if kind == .sphere || kind == .cylinder {
+                if !finalPrim.radius1.isFinite || finalPrim.radius1 < 0.0015 || finalPrim.radius1 > 2.0 {
+                    continue
+                }
+            }
+            return (finalPrim, finalMask)
+        }
+        return nil
+    }
+
+    /// Giữ cứng đường kính đo thước kẹp (knownDiameter) rồi refit tâm / trục bằng Gauss-Newton.
+    static func refitWithHeldDiameter(base: CADPrimitive,
+                                      mesh: MeshData,
+                                      mask: [Bool],
+                                      diameterMM: Float) -> CADPrimitive {
+        let heldR = max(0.001, Double(diameterMM) / 2000.0)
+        var out = base
+        let samples = extractSamples(mesh: mesh, mask: mask)
+        let pts = samples.pts
+
+        switch base.kind {
+        case .sphere:
+            out.radius1 = Float(heldR)
+            out.radius2 = Float(heldR)
+            out.length = Float(heldR * 2.0)
+            guard pts.count >= 4 else { return out }
+            var cCur = SIMD3<Double>(Double(base.origin.x), Double(base.origin.y), Double(base.origin.z))
+            var lambda = 1e-3
+            func costOf(_ c: SIMD3<Double>) -> Double {
+                var sum = 0.0
+                for p in pts {
+                    let dp = SIMD3<Double>(Double(p.x), Double(p.y), Double(p.z)) - c
+                    let e = simd_length(dp) - heldR
+                    sum += e * e
+                }
+                return sum
+            }
+            var curCost = costOf(cCur)
+            for _ in 0..<10 {
+                var jtj = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+                var jtr = [Double](repeating: 0, count: 3)
+                for p in pts {
+                    let diff = SIMD3<Double>(Double(p.x), Double(p.y), Double(p.z)) - cCur
+                    let dist = simd_length(diff)
+                    guard dist > 1e-8 else { continue }
+                    let inv = -1.0 / dist
+                    let j = [diff.x * inv, diff.y * inv, diff.z * inv]
+                    let err = dist - heldR
+                    for a in 0..<3 {
+                        jtr[a] -= j[a] * err
+                        for b in a..<3 { jtj[a][b] += j[a] * j[b] }
+                    }
+                }
+                for a in 0..<3 {
+                    jtj[a][a] += lambda * max(1.0, jtj[a][a])
+                    for b in 0..<a { jtj[a][b] = jtj[b][a] }
+                }
+                guard let step = CADMath.solveLinearSystem(jtj, jtr) else { break }
+                let nextC = cCur + SIMD3<Double>(step[0], step[1], step[2])
+                let nextCost = costOf(nextC)
+                if nextCost < curCost {
+                    cCur = nextC; curCost = nextCost; lambda = max(1e-6, lambda * 0.4)
+                } else {
+                    lambda = min(1e2, lambda * 4.0)
+                }
+            }
+            out.origin = SIMD3<Float>(Float(cCur.x), Float(cCur.y), Float(cCur.z))
+            out.rmsMM = computeRMSMM(pts: pts, prim: out)
+
+        case .cylinder:
+            out.radius1 = Float(heldR)
+            out.radius2 = Float(heldR)
+            guard pts.count >= 6 else { return out }
+            var originCur = base.origin
+            var axisCur = CADMath.normalizedOrDefault(base.axis)
+            var lambda = 1e-3
+            func evalCyl(_ org: SIMD3<Float>, _ ax: SIMD3<Float>) -> (cost: Double, res: [Double]) {
+                var res = [Double](repeating: 0, count: pts.count)
+                var cost = 0.0
+                for i in 0..<pts.count {
+                    let rel = pts[i] - org
+                    let radial = rel - ax * simd_dot(rel, ax)
+                    let e = Double(simd_length(radial)) - heldR
+                    res[i] = e
+                    cost += e * e
+                }
+                return (cost, res)
+            }
+            for _ in 0..<10 {
+                let basis = CADMath.orthonormalBasis(for: axisCur)
+                let cur = evalCyl(originCur, axisCur)
+                let h: Double = 1e-4
+                var cols: [[Double]] = []
+                cols.reserveCapacity(4)
+                for pIdx in 0..<4 {
+                    var nOrg = originCur, nAx = axisCur
+                    switch pIdx {
+                    case 0: nOrg += basis.u * Float(h)
+                    case 1: nOrg += basis.v * Float(h)
+                    case 2: nAx = CADMath.normalizedOrDefault(axisCur + basis.u * Float(h))
+                    default: nAx = CADMath.normalizedOrDefault(axisCur + basis.v * Float(h))
+                    }
+                    let ev = evalCyl(nOrg, nAx)
+                    var col = [Double](repeating: 0, count: pts.count)
+                    for i in 0..<pts.count { col[i] = (ev.res[i] - cur.res[i]) / h }
+                    cols.append(col)
+                }
+                var jtj = [[Double]](repeating: [Double](repeating: 0, count: 4), count: 4)
+                var jtr = [Double](repeating: 0, count: 4)
+                for i in 0..<pts.count {
+                    let r = cur.res[i]
+                    for a in 0..<4 {
+                        let ja = cols[a][i]
+                        jtr[a] -= ja * r
+                        for b in a..<4 { jtj[a][b] += ja * cols[b][i] }
+                    }
+                }
+                for a in 0..<4 {
+                    jtj[a][a] += lambda * max(1.0, jtj[a][a])
+                    for b in 0..<a { jtj[a][b] = jtj[b][a] }
+                }
+                guard let step = CADMath.solveLinearSystem(jtj, jtr) else { break }
+                let nOrg = originCur + basis.u * Float(step[0]) + basis.v * Float(step[1])
+                let nAx = CADMath.normalizedOrDefault(axisCur + basis.u * Float(step[2]) + basis.v * Float(step[3]))
+                let nextEv = evalCyl(nOrg, nAx)
+                if nextEv.cost < cur.cost {
+                    originCur = nOrg; axisCur = nAx; lambda = max(1e-6, lambda * 0.4)
+                } else {
+                    lambda = min(1e2, lambda * 4.0)
+                }
+            }
+            let midShift = simd_dot(base.origin - originCur, axisCur)
+            out.origin = originCur + axisCur * midShift
+            let fb = CADMath.orthonormalBasis(for: axisCur)
+            out.axis = fb.w
+            out.uAxis = fb.u
+            out.rmsMM = computeRMSMM(pts: pts, prim: out)
+
+        default:
+            break
+        }
+        return out
+    }
 }
 
 // MARK: - Mesh Editing, Alignment & Feature-Preserving Smoothing
@@ -1459,6 +1793,106 @@ enum CADMeshEditor {
         }
         return (outMesh, outPrims)
     }
+
+    /// Chỉnh vị trí / kích thước theo ràng buộc riêng của hình (slideAxis, kéo từng đầu +, -) hoặc tự do XYZ/RX/RY/RZ.
+    static func transformPrimitive(_ prim: CADPrimitive,
+                                   slideAxisMM: Float = 0,
+                                   topEndDeltaMM: Float = 0,
+                                   bottomEndDeltaMM: Float = 0,
+                                   radius1DeltaMM: Float = 0,
+                                   radius2DeltaMM: Float = 0,
+                                   worldDeltaMM: SIMD3<Float> = SIMD3<Float>(),
+                                   rotDeg: SIMD3<Float> = SIMD3<Float>()) -> CADPrimitive {
+        var out = prim
+        let ax = CADMath.normalizedOrDefault(out.axis)
+
+        // 1. Trượt dọc đúng trục/pháp tuyến riêng của hình
+        if slideAxisMM != 0 {
+            out.origin += ax * (slideAxisMM / 1000.0)
+        }
+
+        // 2. Kéo riêng đầu + (top) hoặc đầu - (bottom) dọc trục, giữ nguyên đầu đối diện
+        if (topEndDeltaMM != 0 || bottomEndDeltaMM != 0) && (out.kind == .cylinder || out.kind == .cone) {
+            let newLen = max(0.003, out.length + (topEndDeltaMM + bottomEndDeltaMM) / 1000.0)
+            let actualShift = (topEndDeltaMM - bottomEndDeltaMM) * 0.5 / 1000.0
+            out.origin += ax * actualShift
+            out.length = newLen
+        }
+
+        // 3. Thay đổi bán kính / kích thước mặt phẳng
+        if radius1DeltaMM != 0 {
+            let nextR1 = max(0.001, out.radius1 + radius1DeltaMM / 1000.0)
+            out.radius1 = nextR1
+            if out.kind == .cylinder || out.kind == .sphere {
+                out.radius2 = nextR1
+            }
+            if out.kind == .sphere {
+                out.length = nextR1 * 2.0
+            }
+        }
+        if radius2DeltaMM != 0 {
+            if out.kind == .plane || out.kind == .cone {
+                out.radius2 = max(0.001, out.radius2 + radius2DeltaMM / 1000.0)
+            }
+        }
+
+        // 4. Dịch tự do theo hệ trục thế giới XYZ
+        if worldDeltaMM.x != 0 || worldDeltaMM.y != 0 || worldDeltaMM.z != 0 {
+            out.origin += worldDeltaMM / 1000.0
+        }
+
+        // 5. Xoay tự do quanh trục thế giới X / Y / Z
+        if rotDeg.x != 0 || rotDeg.y != 0 || rotDeg.z != 0 {
+            var q = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            if rotDeg.x != 0 { q = simd_quatf(angle: rotDeg.x * .pi / 180.0, axis: SIMD3<Float>(1, 0, 0)) * q }
+            if rotDeg.y != 0 { q = simd_quatf(angle: rotDeg.y * .pi / 180.0, axis: SIMD3<Float>(0, 1, 0)) * q }
+            if rotDeg.z != 0 { q = simd_quatf(angle: rotDeg.z * .pi / 180.0, axis: SIMD3<Float>(0, 0, 1)) * q }
+            let newAx = CADMath.normalizedOrDefault(q.act(out.axis))
+            let uCand = q.act(out.uAxis)
+            let uProj = uCand - newAx * simd_dot(uCand, newAx)
+            out.axis = newAx
+            out.uAxis = simd_length(uProj) > 1e-4 ? simd_normalize(uProj) : CADMath.orthonormalBasis(for: newAx).u
+        }
+        return out
+    }
+
+    /// Đổi nhanh trục 90° quanh uAxis khi thuật toán tự động nhận nhầm hướng ngang/dọc.
+    static func flipPrimitiveAxis90(_ prim: CADPrimitive) -> CADPrimitive {
+        var out = prim
+        let q = simd_quatf(angle: Float.pi * 0.5, axis: CADMath.normalizedOrDefault(out.uAxis, fallback: SIMD3<Float>(1, 0, 0)))
+        let newAx = CADMath.normalizedOrDefault(q.act(out.axis))
+        let basis = CADMath.orthonormalBasis(for: newAx)
+        out.axis = basis.w
+        out.uAxis = basis.u
+        return out
+    }
+
+    /// Phóng/thu đều toàn bộ mesh + tất cả hình CAD đã lưu + candidate quanh điểm neo pivot.
+    static func scaleGlobalModel(mesh: MeshData,
+                                 primitives: [CADPrimitive],
+                                 candidate: CADPrimitive?,
+                                 pivot: SIMD3<Float>,
+                                 factor: Float) -> (mesh: MeshData, primitives: [CADPrimitive], candidate: CADPrimitive?) {
+        let f = max(0.05, min(20.0, factor))
+        var outMesh = mesh
+        for i in 0..<outMesh.vertices.count {
+            outMesh.vertices[i] = pivot + (outMesh.vertices[i] - pivot) * f
+        }
+
+        func scalePrim(_ p: CADPrimitive) -> CADPrimitive {
+            var q = p
+            q.origin = pivot + (p.origin - pivot) * f
+            q.radius1 *= f
+            q.radius2 *= f
+            q.length *= f
+            q.rmsMM *= f
+            return q
+        }
+
+        let outPrims = primitives.map(scalePrim)
+        let outCand = candidate.map(scalePrim)
+        return (outMesh, outPrims, outCand)
+    }
 }
 
 // MARK: - Geometric Measurement Engine
@@ -1636,6 +2070,46 @@ enum CADOverlayBuilder {
         line.materials = [mat]
         holder.addChildNode(SCNNode(geometry: line))
         return holder
+    }
+
+    /// Gizmo 3 trục màu RGB (X Đỏ, Y Xanh lá, Z Xanh dương) tại tâm khối khi chỉnh Tự do XYZ.
+    static func makeAxisGizmoNode(at origin: SIMD3<Float>, centerScn: SIMD3<Float>, armLength: Float) -> SCNNode {
+        let root = SCNNode()
+        let oScn = meshFlip(origin) - centerScn
+        root.position = SCNVector3(oScn.x, oScn.y, oScn.z)
+        let len = max(0.025, min(0.16, armLength))
+        let shaftR = CGFloat(len * 0.022)
+        let tipR = CGFloat(len * 0.068)
+        let tipH = CGFloat(len * 0.22)
+
+        let axes: [(SIMD3<Float>, UIColor)] = [
+            (SIMD3<Float>(1, 0, 0), .systemRed),
+            (SIMD3<Float>(0, 1, 0), .systemGreen),
+            (SIMD3<Float>(0, 0, 1), .systemBlue)
+        ]
+
+        for (dirWorld, color) in axes {
+            let dirScn = CADMath.normalizedOrDefault(meshFlip(dirWorld), fallback: SIMD3<Float>(0, 1, 0))
+            let holder = orientationNode(originScn: SIMD3<Float>(), dirScn: dirScn)
+            let mat = SCNMaterial()
+            mat.lightingModel = .constant
+            mat.diffuse.contents = color
+
+            let shaft = SCNCylinder(radius: shaftR, height: CGFloat(len))
+            shaft.materials = [mat]
+            let shaftNode = SCNNode(geometry: shaft)
+            shaftNode.position = SCNVector3(0, len * 0.5, 0)
+            holder.addChildNode(shaftNode)
+
+            let tip = SCNCone(topRadius: 0, bottomRadius: tipR, height: tipH)
+            tip.materials = [mat]
+            let tipNode = SCNNode(geometry: tip)
+            tipNode.position = SCNVector3(0, len + Float(tipH) * 0.45, 0)
+            holder.addChildNode(tipNode)
+
+            root.addChildNode(holder)
+        }
+        return root
     }
 }
 

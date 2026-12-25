@@ -3,6 +3,8 @@ import SceneKit
 import UIKit
 import simd
 
+// MARK: - Enums & Undo Snapshot
+
 private enum CADPrepTab: String, CaseIterable {
     case selectFit = "Chọn & Fit"
     case primitivesMeasure = "Hình & Đo"
@@ -10,14 +12,190 @@ private enum CADPrepTab: String, CaseIterable {
 
 private enum CADInteractMode: String, CaseIterable {
     case orbit = "Xoay"
-    case pick = "Chạm vùng"
+    case pick = "1 chạm Fit"
     case lasso = "Khoanh"
+}
+
+private enum CADEditTab: String, CaseIterable {
+    case locked = "Khóa hình"
+    case freeXYZ = "Tự do XYZ"
+    case scale = "Scale thật"
+}
+
+private enum CADLockedParam: String, Identifiable {
+    case slideAxis = "Trượt trục"
+    case diameter = "Ø"
+    case topEnd = "Đầu +"
+    case bottomEnd = "Đầu -"
+    case diameter2 = "Ø lớn"
+    case widthU = "Rộng U"
+    case lengthV = "Dài V"
+
+    var id: String { rawValue }
+}
+
+private enum CADFreeParam: String, CaseIterable, Identifiable {
+    case moveX = "X"
+    case moveY = "Y"
+    case moveZ = "Z"
+    case rotX = "RX"
+    case rotY = "RY"
+    case rotZ = "RZ"
+
+    var id: String { rawValue }
+    var isRotation: Bool {
+        self == .rotX || self == .rotY || self == .rotZ
+    }
+}
+
+private enum CADScaleRef: String, Identifiable {
+    case diameter = "Ø"
+    case length = "L"
+    case diameter2 = "Ø lớn"
+    case parallelDist = "Cách mặt"
+
+    var id: String { rawValue }
 }
 
 private struct CADUndoSnapshot {
     let mesh: MeshData
     let primitives: [CADPrimitive]
 }
+
+// MARK: - Horizontal Ruler Scrubber ("Dải băng chuyền")
+
+struct RulerScrubberView: View {
+    let label: String
+    let value: Float
+    let unit: String
+    let step: Float
+    let stepOptions: [Float]
+    let onSelectStep: (Float) -> Void
+    let onDelta: (Float) -> Void
+    let onTapValue: () -> Void
+
+    @State private var dragAccumPt: CGFloat = 0
+    @State private var scrollOffsetPt: CGFloat = 0
+    @State private var haptic = UIImpactFeedbackGenerator(style: .light)
+
+    private let ptsPerStep: CGFloat = 12.0
+
+    var body: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Button(action: onTapValue) {
+                    Text(formattedValue)
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(Color.yellow.opacity(0.22))
+                        .foregroundStyle(.yellow)
+                        .clipShape(Capsule())
+                }
+                .accessibilityLabel("Nhập số chính xác")
+
+                Spacer()
+
+                HStack(spacing: 3) {
+                    ForEach(stepOptions, id: \.self) { opt in
+                        Button {
+                            onSelectStep(opt)
+                        } label: {
+                            Text(stepLabel(opt))
+                                .font(.system(size: 10, weight: abs(step - opt) < 1e-4 ? .bold : .regular, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 3)
+                                .background(abs(step - opt) < 1e-4 ? Color.cyan : Color(.tertiarySystemFill))
+                                .foregroundStyle(abs(step - opt) < 1e-4 ? .black : .primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                }
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.black.opacity(0.45))
+
+                Canvas { ctx, size in
+                    let midX = size.width * 0.5
+                    let spacing = ptsPerStep
+                    let shift = scrollOffsetPt.truncatingRemainder(dividingBy: spacing * 5)
+                    var x = midX + shift
+                    while x > -spacing * 5 { x -= spacing * 5 }
+
+                    var tickIdx = 0
+                    while x <= size.width + spacing * 5 {
+                        let isMajor = (tickIdx % 5 == 0)
+                        let h: CGFloat = isMajor ? size.height * 0.56 : size.height * 0.30
+                        let yTop = (size.height - h) * 0.5
+                        var path = Path()
+                        path.move(to: CGPoint(x: x, y: yTop))
+                        path.addLine(to: CGPoint(x: x, y: yTop + h))
+                        let distRatio = min(1.0, abs(x - midX) / max(1.0, midX))
+                        let alpha = (isMajor ? 0.85 : 0.42) * (1.0 - distRatio * 0.65)
+                        ctx.stroke(path, with: .color(.white.opacity(alpha)), lineWidth: isMajor ? 1.5 : 1.0)
+                        x += spacing
+                        tickIdx += 1
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                // Kim chỉ màu vàng cố định ở giữa
+                Rectangle()
+                    .fill(Color.yellow)
+                    .frame(width: 2.5, height: 34)
+                    .shadow(color: .yellow.opacity(0.6), radius: 2)
+            }
+            .frame(height: 44)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        if dragAccumPt == 0 && scrollOffsetPt == 0 {
+                            haptic.prepare()
+                        }
+                        let deltaPt = val.translation.width - dragAccumPt
+                        dragAccumPt = val.translation.width
+                        scrollOffsetPt += deltaPt
+
+                        let wholeSteps = Int((scrollOffsetPt / ptsPerStep).rounded(.towardZero))
+                        if wholeSteps != 0 {
+                            let applied = Float(wholeSteps) * step
+                            scrollOffsetPt -= CGFloat(wholeSteps) * ptsPerStep
+                            onDelta(applied)
+                            haptic.impactOccurred()
+                        }
+                    }
+                    .onEnded { _ in
+                        dragAccumPt = 0
+                        scrollOffsetPt = 0
+                    }
+            )
+        }
+    }
+
+    private var formattedValue: String {
+        if unit == "°" {
+            return String(format: "%.1f°", value)
+        }
+        return String(format: "%.2f %@", value, unit)
+    }
+
+    private func stepLabel(_ v: Float) -> String {
+        if v < 1.0 { return String(format: "%.1f", v) }
+        return String(format: "%.0f", v)
+    }
+}
+
+// MARK: - Main CAD Prep View
 
 struct CADPrepView: View {
     let record: SavedScanRecord
@@ -30,29 +208,46 @@ struct CADPrepView: View {
     @State private var neighbors: [[Int]] = []
     @State private var selectedMask: [Bool] = []
     @State private var selectedVertexCount = 0
+    @State private var pickedSeeds: [Int] = []
 
     @State private var primitives: [CADPrimitive] = []
     @State private var selectedPrimitiveIDs: [UUID] = []
     @State private var undoStack: [CADUndoSnapshot] = []
+    @State private var redoStack: [CADUndoSnapshot] = []
 
     @State private var activeTab: CADPrepTab = .selectFit
-    @State private var interactMode: CADInteractMode = .orbit
-    @State private var curvedGrow = false
-    @State private var growAngleDeg: Float = 24.0
+    @State private var activeShapeKind: CADPrimitiveKind = .cylinder
+    @State private var interactMode: CADInteractMode = .pick
     @State private var lassoPoints: [CGPoint] = []
     @State private var showCADOverlays = true
 
-    // Candidate fitting & manual override parameters
+    // Candidate fitting & editor states
     @State private var candidateBase: CADPrimitive?
     @State private var candidatePreview: CADPrimitive?
-    @State private var d1Text = ""
-    @State private var d2Text = ""
-    @State private var lenText = ""
-    @State private var offsetText = "0"
-    @State private var parallelDistText = ""
+    @State private var editTab: CADEditTab = .locked
+    @State private var lockedParam: CADLockedParam = .diameter
+    @State private var freeParam: CADFreeParam = .moveX
+    @State private var linearStepMM: Float = 0.5
+    @State private var angleStepDeg: Float = 1.0
+    @State private var lockedSlideAccumMM: Float = 0
+    @State private var lockedTopAccumMM: Float = 0
+    @State private var lockedBotAccumMM: Float = 0
+    @State private var freeMoveAccumMM = SIMD3<Float>()
+    @State private var freeRotAccumDeg = SIMD3<Float>()
+
+    // Axis/plane constraints
     @State private var axisLock: CADAxisLock = .free
     @State private var planeRelation: CADPlaneRelation = .none
     @State private var refPlaneID: UUID?
+
+    // Real scale calibration
+    @State private var scaleRef: CADScaleRef = .diameter
+    @State private var scaleInputText = ""
+
+    // Exact numeric alert for ruler value tap
+    @State private var showExactValueAlert = false
+    @State private var exactValueTitle = ""
+    @State private var exactValueText = ""
 
     // SceneKit state
     @State private var scene = SCNScene()
@@ -100,14 +295,11 @@ struct CADPrepView: View {
         .onChange(of: showCADOverlays) { _ in
             rebuildOverlays()
         }
-        .onChange(of: axisLock) { _ in
-            recomputeCandidatePreview()
+        .onChange(of: editTab) { _ in
+            rebuildOverlays()
         }
-        .onChange(of: planeRelation) { _ in
-            recomputeCandidatePreview()
-        }
-        .onChange(of: refPlaneID) { _ in
-            recomputeCandidatePreview()
+        .onChange(of: scaleRef) { _ in
+            syncScalePlaceholder()
         }
         .confirmationDialog("Lưu kết quả Chuẩn hóa CAD", isPresented: $showSaveDialog, titleVisibility: .visible) {
             Button("Lưu đè file gốc") { saveOverwrite() }
@@ -117,12 +309,18 @@ struct CADPrepView: View {
             }
             Button("Hủy", role: .cancel) {}
         }
+        .alert(exactValueTitle, isPresented: $showExactValueAlert) {
+            TextField("Giá trị", text: $exactValueText)
+                .keyboardType(.decimalPad)
+            Button("Áp dụng") { applyExactValueFromAlert() }
+            Button("Hủy", role: .cancel) {}
+        }
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(url: item.url)
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Top Bar & Viewport
 
     private var topBar: some View {
         HStack {
@@ -140,6 +338,14 @@ struct CADPrepView: View {
                 .disabled(undoStack.isEmpty || isBusy)
                 .accessibilityLabel("Hoàn tác")
 
+                Button {
+                    performRedo()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                }
+                .disabled(redoStack.isEmpty || isBusy)
+                .accessibilityLabel("Làm lại")
+
                 Button("Lưu") {
                     showSaveDialog = true
                 }
@@ -153,14 +359,14 @@ struct CADPrepView: View {
     }
 
     private var viewportSection: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack {
             InteractiveSCNView(
                 scene: scene,
                 pointOfView: eye,
                 allowCameraControl: interactMode == .orbit,
                 proxy: scnProxy,
                 onTapWorld: interactMode == .pick ? { worldPt in
-                    handleRegionPick(worldPt)
+                    handleSeedPick(worldPt)
                 } : nil
             )
 
@@ -168,33 +374,53 @@ struct CADPrepView: View {
                 lassoOverlay
             }
 
-            HStack(spacing: 6) {
-                Button {
-                    showCADOverlays.toggle()
-                } label: {
-                    Label(showCADOverlays ? "Ẩn khung" : "Hiện khung",
-                          systemImage: showCADOverlays ? "eye.fill" : "eye.slash")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.62))
-                        .foregroundStyle(showCADOverlays ? .cyan : .white)
-                        .clipShape(Capsule())
+            // ScanRuler-style floating HUD badge (top-left)
+            if let cand = candidatePreview {
+                VStack {
+                    HStack {
+                        floatingCandidateBadge(cand)
+                        Spacer()
+                    }
+                    Spacer()
                 }
+                .padding(8)
+                .allowsHitTesting(false)
+            }
 
-                Button {
-                    eye.simdTransform = matrix_identity_float4x4
-                    eye.position = SCNVector3(0, 0, defaultEyeZ)
-                    scnProxy.resetCamera(to: eye)
-                } label: {
-                    Label("Đặt lại góc", systemImage: "arrow.counterclockwise")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.62))
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
+            // Overlay buttons (top-right)
+            VStack {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Button {
+                            showCADOverlays.toggle()
+                        } label: {
+                            Label(showCADOverlays ? "Ẩn khung" : "Hiện khung",
+                                  systemImage: showCADOverlays ? "eye.fill" : "eye.slash")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.62))
+                                .foregroundStyle(showCADOverlays ? .cyan : .white)
+                                .clipShape(Capsule())
+                        }
+
+                        Button {
+                            eye.simdTransform = matrix_identity_float4x4
+                            eye.position = SCNVector3(0, 0, defaultEyeZ)
+                            scnProxy.resetCamera(to: eye)
+                        } label: {
+                            Label("Đặt lại góc", systemImage: "arrow.counterclockwise")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.62))
+                                .foregroundStyle(.white)
+                                .clipShape(Capsule())
+                        }
+                    }
                 }
+                Spacer()
             }
             .padding(8)
 
@@ -204,11 +430,40 @@ struct CADPrepView: View {
                     .background(Color.black.opacity(0.65))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .tint(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+    }
+
+    private func floatingCandidateBadge(_ cand: CADPrimitive) -> some View {
+        let subtitle: String
+        switch cand.kind {
+        case .plane:
+            subtitle = String(format: "%.1f×%.1f mm", cand.radius1 * 2000, cand.radius2 * 2000)
+        case .cylinder:
+            subtitle = String(format: "Ø %.2f • L %.1f mm", cand.diameterMM, cand.lengthMM)
+        case .sphere:
+            subtitle = String(format: "Ø %.2f mm (R %.2f)", cand.diameterMM, cand.radiusMM)
+        case .cone:
+            subtitle = String(format: "Ø %.1f→%.1f • L %.1f", cand.diameterMM, cand.diameter2MM, cand.lengthMM)
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(cand.name.uppercased())
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.cyan)
+            Text(subtitle)
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(.white)
+            Text(String(format: "RMS %.2f mm • %d chạm", cand.rmsMM, max(1, pickedSeeds.count)))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(cand.rmsMM < 0.8 ? .green : .yellow)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.72))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.65), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var lassoOverlay: some View {
@@ -224,30 +479,31 @@ struct CADPrepView: View {
         .gesture(
             DragGesture(minimumDistance: 2)
                 .onChanged { val in
-                    if lassoPoints.isEmpty {
-                        lassoPoints.append(val.startLocation)
-                    }
+                    if lassoPoints.isEmpty { lassoPoints.append(val.startLocation) }
                     if let last = lassoPoints.last {
-                        let d = hypot(val.location.x - last.x, val.location.y - last.y)
-                        if d >= 4.0 { lassoPoints.append(val.location) }
+                        if hypot(val.location.x - last.x, val.location.y - last.y) >= 4.0 {
+                            lassoPoints.append(val.location)
+                        }
                     }
                 }
                 .onEnded { _ in
-                    applyLassoSelection()
+                    applyLassoFit()
                 }
         )
     }
 
     private var statusBanner: some View {
-        let defaultText = selectedVertexCount > 0
-            ? "Đang chọn \(selectedVertexCount) đỉnh • \(primitives.count) hình CAD"
-            : "\(currentMesh.indices.count / 3) mặt • \(primitives.count) hình CAD"
-        return Text(statusText.isEmpty ? defaultText : statusText)
+        let fallback = pickedSeeds.isEmpty
+            ? "Chọn loại hình rồi chạm 1 điểm trên mesh để Fit • \(primitives.count) hình CAD"
+            : "Đang chọn \(selectedVertexCount) đỉnh (\(pickedSeeds.count) chạm) • Có thể chạm thêm mảnh rời"
+        return Text(statusText.isEmpty ? fallback : statusText)
             .font(.caption.monospacedDigit())
             .lineLimit(1)
             .minimumScaleFactor(0.72)
             .padding(.horizontal)
     }
+
+    // MARK: - Bottom Panel
 
     private var bottomPanel: some View {
         VStack(spacing: 8) {
@@ -270,150 +526,88 @@ struct CADPrepView: View {
 
     private var selectFitPanel: some View {
         VStack(spacing: 8) {
+            shapeAndModeBar
             if let cand = candidatePreview {
-                candidateParameterCard(cand)
+                candidateEditorCard(cand)
             } else {
-                interactModeBar
-                if interactMode == .pick {
-                    pickSettingsRow
-                }
-                fitButtonsRow
+                Text("Chạm 1 điểm trên \(activeShapeKind.rawValue) để máy tự lan vùng & Fit (mặt bị đứt có thể chạm thêm điểm).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 6)
             }
         }
         .padding(.horizontal)
     }
 
-    private var interactModeBar: some View {
-        HStack(spacing: 8) {
-            Picker("Chế độ", selection: $interactMode) {
-                ForEach(CADInteractMode.allCases, id: \.self) { m in
-                    Text(m.rawValue).tag(m)
+    private var shapeAndModeBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach(CADPrimitiveKind.allCases) { kind in
+                    Button {
+                        if activeShapeKind != kind {
+                            activeShapeKind = kind
+                            if !pickedSeeds.isEmpty {
+                                runSeedFit(kind: kind, seeds: pickedSeeds)
+                            } else if selectedVertexCount >= 10 {
+                                runMaskFit(kind: kind, mask: selectedMask)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: kind.systemImage)
+                                .font(.caption.weight(.semibold))
+                            Text(kind.rawValue)
+                                .font(.caption2.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(activeShapeKind == kind ? Color.blue : Color(.tertiarySystemFill))
+                        .foregroundStyle(activeShapeKind == kind ? .white : .primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Picker("Chế độ", selection: $interactMode) {
+                    ForEach(CADInteractMode.allCases, id: \.self) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Button {
+                    clearSelection()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle((selectedVertexCount > 0 || !pickedSeeds.isEmpty) ? .orange : .secondary)
+                }
+                .disabled(selectedVertexCount == 0 && pickedSeeds.isEmpty && candidatePreview == nil)
+                .accessibilityLabel("Xóa vùng chọn")
+            }
+        }
+    }
+
+    // MARK: - 3-Tab Candidate Editor Card
+
+    private func candidateEditorCard(_ cand: CADPrimitive) -> some View {
+        VStack(spacing: 8) {
+            Picker("Chỉnh", selection: $editTab) {
+                ForEach(CADEditTab.allCases, id: \.self) { t in
+                    Text(t.rawValue).tag(t)
                 }
             }
             .pickerStyle(.segmented)
 
-            Button {
-                clearSelection()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(selectedVertexCount > 0 ? .orange : .secondary)
-            }
-            .disabled(selectedVertexCount == 0)
-            .accessibilityLabel("Xóa vùng chọn")
-        }
-    }
-
-    private var pickSettingsRow: some View {
-        HStack(spacing: 8) {
-            Button(curvedGrow ? "Cong" : "Phẳng") {
-                curvedGrow.toggle()
-            }
-            .font(.caption.bold())
-            .buttonStyle(.borderedProminent)
-            .tint(curvedGrow ? .purple : .blue)
-
-            Text(String(format: "%.0f°", growAngleDeg))
-                .font(.caption.monospacedDigit())
-                .frame(width: 32, alignment: .trailing)
-
-            Slider(value: $growAngleDeg, in: 10...50, step: 1)
-        }
-    }
-
-    private var fitButtonsRow: some View {
-        HStack(spacing: 8) {
-            ForEach(CADPrimitiveKind.allCases) { kind in
-                Button {
-                    runFit(kind)
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: kind.systemImage)
-                            .font(.subheadline.weight(.semibold))
-                        Text(kind.rawValue)
-                            .font(.caption2.bold())
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(selectedVertexCount >= 10 ? .orange : .gray)
-                .disabled(selectedVertexCount < 10)
-            }
-        }
-    }
-
-    private func candidateParameterCard(_ cand: CADPrimitive) -> some View {
-        let planeRefs = primitives.filter { $0.kind == .plane }
-        return VStack(spacing: 8) {
-            HStack {
-                Label("\(cand.kind.rawValue) • RMS \(String(format: "%.2f", cand.rmsMM)) mm", systemImage: cand.kind.systemImage)
-                    .font(.caption.bold())
-                    .foregroundStyle(.cyan)
-                Spacer()
-                Button("Cập nhật") {
-                    dismissKeyboard()
-                    recomputeCandidatePreview()
-                }
-                .font(.caption.bold())
-                Button("Xong") {
-                    dismissKeyboard()
-                }
-                .font(.caption)
-            }
-
-            parameterFieldsGrid(cand.kind)
-
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(CADAxisLock.allCases) { lock in
-                        Button(lock.rawValue) { axisLock = lock }
-                    }
-                } label: {
-                    Text("Trục: \(axisLock.rawValue)")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-
-                if !planeRefs.isEmpty && cand.kind != .sphere {
-                    Menu {
-                        ForEach(CADPlaneRelation.allCases) { rel in
-                            Button(rel.rawValue) {
-                                planeRelation = rel
-                                if rel != .none && refPlaneID == nil {
-                                    refPlaneID = planeRefs.first?.id
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(planeRelation.rawValue)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-
-                    if planeRelation != .none {
-                        Menu {
-                            ForEach(planeRefs) { pl in
-                                Button(pl.name) { refPlaneID = pl.id }
-                            }
-                        } label: {
-                            let label = planeRefs.first(where: { $0.id == refPlaneID })?.name ?? planeRefs[0].name
-                            Text(label)
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color(.tertiarySystemFill))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                }
-                Spacer()
+            switch editTab {
+            case .locked:
+                lockedShapeEditor(cand)
+            case .freeXYZ:
+                freeXYZEditor(cand)
+            case .scale:
+                realScaleEditor(cand)
             }
 
             HStack(spacing: 8) {
@@ -442,51 +636,236 @@ struct CADPrepView: View {
             }
             .font(.caption.bold())
         }
-        .padding(10)
+        .padding(9)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    @ViewBuilder
-    private func parameterFieldsGrid(_ kind: CADPrimitiveKind) -> some View {
+    private func lockedParams(for kind: CADPrimitiveKind) -> [CADLockedParam] {
         switch kind {
-        case .plane:
-            HStack(spacing: 8) {
-                paramField("Dịch pháp tuyến (mm)", text: $offsetText)
-                if planeRelation == .parallel {
-                    paramField("Cách mặt chuẩn (mm)", text: $parallelDistText)
+        case .cylinder: return [.slideAxis, .diameter, .topEnd, .bottomEnd]
+        case .sphere: return [.diameter]
+        case .cone: return [.slideAxis, .diameter, .diameter2, .topEnd, .bottomEnd]
+        case .plane: return [.slideAxis, .widthU, .lengthV]
+        }
+    }
+
+    private func lockedShapeEditor(_ cand: CADPrimitive) -> some View {
+        let params = lockedParams(for: cand.kind)
+        return VStack(spacing: 6) {
+            if params.count > 1 {
+                HStack(spacing: 5) {
+                    ForEach(params) { p in
+                        Button {
+                            lockedParam = p
+                        } label: {
+                            Text(p.rawValue)
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(lockedParam == p ? Color.cyan : Color(.tertiarySystemFill))
+                                .foregroundStyle(lockedParam == p ? .black : .primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
                 }
             }
-        case .cylinder:
-            HStack(spacing: 8) {
-                paramField("Đường kính Ø (mm)", text: $d1Text)
-                paramField("Chiều dài L (mm)", text: $lenText)
+
+            RulerScrubberView(
+                label: lockedParam.rawValue,
+                value: currentLockedValue(cand),
+                unit: "mm",
+                step: linearStepMM,
+                stepOptions: [0.1, 0.5, 1.0, 5.0],
+                onSelectStep: { linearStepMM = $0 },
+                onDelta: { delta in applyLockedDelta(delta) },
+                onTapValue: { openExactValueAlert(forLocked: lockedParam, current: cand) }
+            )
+        }
+    }
+
+    private func freeXYZEditor(_ cand: CADPrimitive) -> some View {
+        let planeRefs = primitives.filter { $0.kind == .plane }
+        let isRot = freeParam.isRotation
+        return VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(CADFreeParam.allCases) { p in
+                    Button {
+                        freeParam = p
+                    } label: {
+                        Text(p.rawValue)
+                            .font(.caption2.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(freeParam == p ? (p.isRotation ? Color.purple : Color.orange) : Color(.tertiarySystemFill))
+                            .foregroundStyle(freeParam == p ? .white : .primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
             }
-        case .sphere:
-            HStack(spacing: 8) {
-                paramField("Đường kính Ø (mm)", text: $d1Text)
-            }
-        case .cone:
-            HStack(spacing: 8) {
-                paramField("Ø nhỏ (mm)", text: $d1Text)
-                paramField("Ø lớn (mm)", text: $d2Text)
-                paramField("Dài L (mm)", text: $lenText)
+
+            RulerScrubberView(
+                label: isRot ? "Xoay \(freeParam.rawValue)" : "Dịch \(freeParam.rawValue)",
+                value: currentFreeValue(),
+                unit: isRot ? "°" : "mm",
+                step: isRot ? angleStepDeg : linearStepMM,
+                stepOptions: isRot ? [0.2, 1.0, 5.0] : [0.1, 0.5, 1.0, 5.0],
+                onSelectStep: { s in
+                    if isRot { angleStepDeg = s } else { linearStepMM = s }
+                },
+                onDelta: { delta in applyFreeDelta(delta) },
+                onTapValue: { openExactValueAlertForFree() }
+            )
+
+            HStack(spacing: 6) {
+                Button("Đổi trục 90°") {
+                    guard let cur = candidatePreview else { return }
+                    let flipped = CADMeshEditor.flipPrimitiveAxis90(cur)
+                    updateCandidate(flipped)
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.bordered)
+
+                Menu {
+                    ForEach(CADAxisLock.allCases) { lock in
+                        Button(lock.rawValue) {
+                            axisLock = lock
+                            applyConstraintToCandidate()
+                        }
+                    }
+                } label: {
+                    Text("Trục: \(axisLock.rawValue)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if !planeRefs.isEmpty && cand.kind != .sphere {
+                    Menu {
+                        ForEach(CADPlaneRelation.allCases) { rel in
+                            Button(rel.rawValue) {
+                                planeRelation = rel
+                                if rel != .none && refPlaneID == nil {
+                                    refPlaneID = planeRefs.first?.id
+                                }
+                                applyConstraintToCandidate()
+                            }
+                        }
+                    } label: {
+                        Text(planeRelation.rawValue)
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(.tertiarySystemFill))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                Spacer()
             }
         }
     }
 
-    private func paramField(_ title: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            TextField("mm", text: text)
-                .keyboardType(.decimalPad)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospacedDigit())
+    private func scaleRefOptions(for kind: CADPrimitiveKind) -> [CADScaleRef] {
+        switch kind {
+        case .cylinder: return [.diameter, .length]
+        case .sphere: return [.diameter]
+        case .cone: return [.diameter, .diameter2, .length]
+        case .plane: return [.parallelDist]
         }
     }
+
+    private func currentScaleRefMM(_ cand: CADPrimitive) -> Float? {
+        switch scaleRef {
+        case .diameter: return cand.diameterMM
+        case .diameter2: return cand.diameter2MM
+        case .length: return cand.lengthMM
+        case .parallelDist:
+            guard let ref = primitives.first(where: { $0.id == refPlaneID && $0.kind == .plane })
+                    ?? primitives.first(where: { $0.kind == .plane }) else { return nil }
+            let n = simd_normalize(ref.axis)
+            return abs(simd_dot(cand.origin - ref.origin, n)) * 1000.0
+        }
+    }
+
+    private func realScaleEditor(_ cand: CADPrimitive) -> some View {
+        let refs = scaleRefOptions(for: cand.kind)
+        let curMM = currentScaleRefMM(cand)
+        let targetMM = parseMM(scaleInputText)
+        let factor: Float? = {
+            guard let c = curMM, let t = targetMM, c > 0.2, t > 0.2 else { return nil }
+            return t / c
+        }()
+
+        return VStack(spacing: 7) {
+            if refs.count > 1 {
+                HStack(spacing: 6) {
+                    ForEach(refs) { r in
+                        Button {
+                            scaleRef = r
+                        } label: {
+                            Text(r.rawValue)
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(scaleRef == r ? Color.yellow : Color(.tertiarySystemFill))
+                                .foregroundStyle(scaleRef == r ? .black : .primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(curMM != nil ? String(format: "Hiện tại: %.2f mm", curMM!) : "Chưa có mặt chuẩn")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    TextField("Nhập số đo thật (mm)", text: $scaleInputText)
+                        .keyboardType(.decimalPad)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospacedDigit())
+                }
+                Button("Xong") { dismissKeyboard() }
+                    .font(.caption.bold())
+                    .buttonStyle(.bordered)
+            }
+
+            if let f = factor {
+                let pct = (f - 1.0) * 100.0
+                Text(String(format: "Hệ số scale: %.3f× (%+.1f%%)", f, pct))
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.yellow)
+            } else {
+                Text("Khung ôm sát mesh → nhập 1 số đo thật để tự tính tỉ lệ.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Button("Scale toàn model") {
+                    dismissKeyboard()
+                    if let f = factor { applyGlobalScale(factor: f, pivot: cand.origin) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(factor == nil)
+                .frame(maxWidth: .infinity)
+
+                Button("Chỉ đổi cỡ khối") {
+                    dismissKeyboard()
+                    if let t = targetMM, t > 0.2 { applySingleBlockOverride(targetMM: t) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(targetMM == nil)
+                .frame(maxWidth: .infinity)
+            }
+            .font(.caption.bold())
+        }
+    }
+
+    // MARK: - Saved Primitives & Measurement Panel
 
     private var primitivesMeasurePanel: some View {
         VStack(spacing: 8) {
@@ -598,7 +977,7 @@ struct CADPrepView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Computed Helpers
+    // MARK: - Helpers & Parameter Math
 
     private var activeMeasurement: CADMeasurement? {
         guard selectedPrimitiveIDs.count == 2,
@@ -626,7 +1005,188 @@ struct CADPrepView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    // MARK: - Scene & Mesh Operations
+    private func currentLockedValue(_ cand: CADPrimitive) -> Float {
+        switch lockedParam {
+        case .slideAxis: return lockedSlideAccumMM
+        case .diameter: return cand.diameterMM
+        case .diameter2: return cand.diameter2MM
+        case .topEnd: return lockedTopAccumMM
+        case .bottomEnd: return lockedBotAccumMM
+        case .widthU: return cand.radius1 * 2000.0
+        case .lengthV: return cand.radius2 * 2000.0
+        }
+    }
+
+    private func currentFreeValue() -> Float {
+        switch freeParam {
+        case .moveX: return freeMoveAccumMM.x
+        case .moveY: return freeMoveAccumMM.y
+        case .moveZ: return freeMoveAccumMM.z
+        case .rotX: return freeRotAccumDeg.x
+        case .rotY: return freeRotAccumDeg.y
+        case .rotZ: return freeRotAccumDeg.z
+        }
+    }
+
+    private func applyLockedDelta(_ delta: Float) {
+        guard let cur = candidatePreview else { return }
+        var next = cur
+        switch lockedParam {
+        case .slideAxis:
+            lockedSlideAccumMM += delta
+            next = CADMeshEditor.transformPrimitive(cur, slideAxisMM: delta)
+        case .diameter:
+            next = CADMeshEditor.transformPrimitive(cur, radius1DeltaMM: delta * 0.5)
+        case .diameter2:
+            next = CADMeshEditor.transformPrimitive(cur, radius2DeltaMM: delta * 0.5)
+        case .topEnd:
+            lockedTopAccumMM += delta
+            next = CADMeshEditor.transformPrimitive(cur, topEndDeltaMM: delta)
+        case .bottomEnd:
+            lockedBotAccumMM += delta
+            next = CADMeshEditor.transformPrimitive(cur, bottomEndDeltaMM: delta)
+        case .widthU:
+            next = CADMeshEditor.transformPrimitive(cur, radius1DeltaMM: delta * 0.5)
+        case .lengthV:
+            next = CADMeshEditor.transformPrimitive(cur, radius2DeltaMM: delta * 0.5)
+        }
+        updateCandidate(next)
+    }
+
+    private func applyFreeDelta(_ delta: Float) {
+        guard let cur = candidatePreview else { return }
+        var wDelta = SIMD3<Float>()
+        var rDelta = SIMD3<Float>()
+        switch freeParam {
+        case .moveX: freeMoveAccumMM.x += delta; wDelta.x = delta
+        case .moveY: freeMoveAccumMM.y += delta; wDelta.y = delta
+        case .moveZ: freeMoveAccumMM.z += delta; wDelta.z = delta
+        case .rotX: freeRotAccumDeg.x += delta; rDelta.x = delta
+        case .rotY: freeRotAccumDeg.y += delta; rDelta.y = delta
+        case .rotZ: freeRotAccumDeg.z += delta; rDelta.z = delta
+        }
+        let next = CADMeshEditor.transformPrimitive(cur, worldDeltaMM: wDelta, rotDeg: rDelta)
+        updateCandidate(next)
+    }
+
+    private func openExactValueAlert(forLocked param: CADLockedParam, current: CADPrimitive) {
+        exactValueTitle = "Nhập \(param.rawValue) (mm)"
+        exactValueText = String(format: "%.2f", currentLockedValue(current))
+        showExactValueAlert = true
+    }
+
+    private func openExactValueAlertForFree() {
+        exactValueTitle = freeParam.isRotation ? "Nhập góc \(freeParam.rawValue) (°)" : "Nhập dịch \(freeParam.rawValue) (mm)"
+        exactValueText = String(format: freeParam.isRotation ? "%.1f" : "%.2f", currentFreeValue())
+        showExactValueAlert = true
+    }
+
+    private func applyExactValueFromAlert() {
+        guard let v = parseMM(exactValueText), let cur = candidatePreview else { return }
+        if editTab == .locked {
+            let diff = v - currentLockedValue(cur)
+            applyLockedDelta(diff)
+        } else if editTab == .freeXYZ {
+            let diff = v - currentFreeValue()
+            applyFreeDelta(diff)
+        }
+    }
+
+    private func updateCandidate(_ updated: CADPrimitive) {
+        let refreshed = selectedVertexCount >= 6
+            ? CADPrimitiveFitter.recomputeRMS(for: updated, mesh: currentMesh, mask: selectedMask)
+            : updated
+        candidatePreview = refreshed
+        rebuildOverlays()
+    }
+
+    private func syncScalePlaceholder() {
+        guard let cand = candidatePreview, let cur = currentScaleRefMM(cand) else { return }
+        scaleInputText = String(format: "%.2f", cur)
+    }
+
+    private func applyConstraintToCandidate() {
+        guard let cur = candidatePreview else { return }
+        let refPlane = primitives.first(where: { $0.id == refPlaneID && $0.kind == .plane })
+        let updated = CADPrimitiveFitter.applyManualOverrides(
+            base: cur,
+            mesh: currentMesh,
+            mask: selectedMask,
+            d1MM: nil,
+            d2MM: nil,
+            lengthMM: nil,
+            planeOffsetMM: 0,
+            axisLock: axisLock,
+            planeRelation: planeRelation,
+            refPlane: refPlane,
+            parallelDistanceMM: nil
+        )
+        updateCandidate(updated)
+    }
+
+    private func applyGlobalScale(factor: Float, pivot: SIMD3<Float>) {
+        pushUndo()
+        let scaled = CADMeshEditor.scaleGlobalModel(
+            mesh: currentMesh,
+            primitives: primitives,
+            candidate: candidatePreview,
+            pivot: pivot,
+            factor: factor
+        )
+        currentMesh = scaled.mesh
+        primitives = scaled.primitives
+        candidatePreview = scaled.candidate
+        candidateBase = scaled.candidate
+        hasModified = true
+
+        let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
+        centerScn = bounds.centerScn
+        defaultEyeZ = bounds.eyeZ
+        refreshMeshGeometry()
+        rebuildOverlays()
+        syncScalePlaceholder()
+        statusText = String(format: "Đã scale toàn model %.3f× (%+.1f%%)", factor, (factor - 1.0) * 100.0)
+    }
+
+    private func applySingleBlockOverride(targetMM: Float) {
+        guard let cur = candidatePreview else { return }
+        var next = cur
+        switch scaleRef {
+        case .diameter:
+            if cur.kind == .sphere || cur.kind == .cylinder {
+                next = CADPrimitiveFitter.refitWithHeldDiameter(base: cur, mesh: currentMesh, mask: selectedMask, diameterMM: targetMM)
+            } else if cur.kind == .cone {
+                next.radius1 = max(0.001, targetMM / 2000.0)
+            }
+        case .diameter2:
+            if cur.kind == .cone {
+                next.radius2 = max(0.001, targetMM / 2000.0)
+            }
+        case .length:
+            if cur.kind == .cylinder || cur.kind == .cone {
+                next.length = max(0.003, targetMM / 1000.0)
+            }
+        case .parallelDist:
+            if let ref = primitives.first(where: { $0.id == refPlaneID && $0.kind == .plane })
+                ?? primitives.first(where: { $0.kind == .plane }) {
+                next = CADPrimitiveFitter.applyManualOverrides(
+                    base: cur,
+                    mesh: currentMesh,
+                    mask: selectedMask,
+                    d1MM: nil, d2MM: nil, lengthMM: nil,
+                    planeOffsetMM: 0,
+                    axisLock: .free,
+                    planeRelation: .parallel,
+                    refPlane: ref,
+                    parallelDistanceMM: targetMM
+                )
+            }
+        }
+        updateCandidate(next)
+        statusText = String(format: "Đã chỉnh riêng %@ về %.2f mm", cur.name, targetMM)
+    }
+
+    // MARK: - Scene, Multi-Seed Fitting & Actions
 
     private func setupScene() {
         let built = makeStudioScene()
@@ -655,9 +1215,7 @@ struct CADPrepView: View {
     private func buildAdjacencyAsync(for mesh: MeshData) {
         DispatchQueue.global(qos: .userInitiated).async {
             let adj = CADRegionSelector.buildVertexNeighbors(mesh)
-            DispatchQueue.main.async {
-                neighbors = adj
-            }
+            DispatchQueue.main.async { neighbors = adj }
         }
     }
 
@@ -680,23 +1238,15 @@ struct CADPrepView: View {
 
         for prim in primitives {
             let isSel = selectedPrimitiveIDs.contains(prim.id)
-            let node = CADOverlayBuilder.makePrimitiveOverlayNode(
-                prim,
-                centerScn: centerScn,
-                isPreview: false,
-                isSelected: isSel
-            )
-            overlaysNode.addChildNode(node)
+            overlaysNode.addChildNode(CADOverlayBuilder.makePrimitiveOverlayNode(prim, centerScn: centerScn, isPreview: false, isSelected: isSel))
         }
 
         if let cand = candidatePreview {
-            let previewNode = CADOverlayBuilder.makePrimitiveOverlayNode(
-                cand,
-                centerScn: centerScn,
-                isPreview: true,
-                isSelected: false
-            )
-            overlaysNode.addChildNode(previewNode)
+            overlaysNode.addChildNode(CADOverlayBuilder.makePrimitiveOverlayNode(cand, centerScn: centerScn, isPreview: true, isSelected: false))
+            if editTab == .freeXYZ {
+                let arm = max(0.03, min(0.14, defaultEyeZ * 0.16))
+                overlaysNode.addChildNode(CADOverlayBuilder.makeAxisGizmoNode(at: cand.origin, centerScn: centerScn, armLength: arm))
+            }
         }
 
         if let meas = activeMeasurement,
@@ -708,20 +1258,24 @@ struct CADPrepView: View {
     }
 
     private func clearSelection() {
+        pickedSeeds.removeAll()
         selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
         selectedVertexCount = 0
+        candidateBase = nil
+        candidatePreview = nil
         refreshMeshGeometry()
+        rebuildOverlays()
         statusText = "Đã xóa vùng chọn"
     }
 
-    private func handleRegionPick(_ worldPt: SCNVector3) {
+    private func handleSeedPick(_ worldPt: SCNVector3) {
         let hitOrig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + centerScn)
         let meshCopy = currentMesh
         let adjCopy = neighbors
-        let ang = growAngleDeg
-        let curved = curvedGrow
+        let kind = activeShapeKind
+        let existingSeeds = pickedSeeds
         isBusy = true
-        statusText = "Đang lan vùng..."
+        statusText = "Đang nhận diện \(kind.rawValue)..."
 
         DispatchQueue.global(qos: .userInitiated).async {
             let adj = adjCopy.count == meshCopy.vertices.count
@@ -734,26 +1288,27 @@ struct CADPrepView: View {
                 }
                 return
             }
-            let mask = CADRegionSelector.growRegion(
-                mesh: meshCopy,
-                neighbors: adj,
-                seedVertex: seed,
-                angleThresholdDeg: ang,
-                curvedMode: curved
-            )
-            let count = mask.reduce(0) { $0 + ($1 ? 1 : 0) }
+            var seeds = existingSeeds
+            if !seeds.contains(seed) { seeds.append(seed) }
+            let result = CADPrimitiveFitter.fitFromSeeds(kind: kind, mesh: meshCopy, neighbors: adj, seeds: seeds)
             DispatchQueue.main.async {
                 neighbors = adj
-                selectedMask = mask
-                selectedVertexCount = count
                 isBusy = false
+                guard let res = result else {
+                    statusText = "Chưa fit được \(kind.rawValue) — thử chạm chỗ khác hoặc Khoanh tay"
+                    return
+                }
+                pickedSeeds = seeds
+                selectedMask = res.mask
+                selectedVertexCount = res.mask.reduce(0) { $0 + ($1 ? 1 : 0) }
+                presentCandidate(res.primitive, switchToOrbit: false)
                 refreshMeshGeometry()
-                statusText = "Đã chọn \(count) đỉnh • Bấm Phẳng / Trụ / Cầu / Côn"
+                statusText = String(format: "%@ • RMS %.2f mm • Chạm thêm mảnh rời hoặc kéo dải thước", res.primitive.name, res.primitive.rmsMM)
             }
         }
     }
 
-    private func applyLassoSelection() {
+    private func applyLassoFit() {
         let poly = lassoPoints
         lassoPoints = []
         guard poly.count >= 3 else { return }
@@ -765,99 +1320,99 @@ struct CADPrepView: View {
             project: { scnPos in scnProxy.projectPoint(scnPos) }
         )
         let count = mask.reduce(0) { $0 + ($1 ? 1 : 0) }
-        guard count > 0 else {
-            statusText = "Không có đỉnh nào trong vùng khoanh"
+        guard count >= 10 else {
+            statusText = "Vùng khoanh quá ít điểm — khoanh rộng hơn"
             return
         }
+        pickedSeeds = []
         selectedMask = mask
         selectedVertexCount = count
         refreshMeshGeometry()
-        statusText = "Đã khoanh \(count) đỉnh • Bấm Phẳng / Trụ / Cầu / Côn"
+        runMaskFit(kind: activeShapeKind, mask: mask)
     }
 
-    // MARK: - Fitting & Manual Overrides
-
-    private func runFit(_ kind: CADPrimitiveKind) {
-        guard selectedVertexCount >= 10 else { return }
+    private func runSeedFit(kind: CADPrimitiveKind, seeds: [Int]) {
         let meshCopy = currentMesh
-        let maskCopy = selectedMask
+        let adjCopy = neighbors
         isBusy = true
-        statusText = "Đang fit \(kind.rawValue)..."
-
+        statusText = "Đang fit lại \(kind.rawValue)..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let fitted: CADPrimitive?
-            switch kind {
-            case .plane: fitted = CADPrimitiveFitter.fitPlane(mesh: meshCopy, mask: maskCopy)
-            case .cylinder: fitted = CADPrimitiveFitter.fitCylinder(mesh: meshCopy, mask: maskCopy)
-            case .sphere: fitted = CADPrimitiveFitter.fitSphere(mesh: meshCopy, mask: maskCopy)
-            case .cone: fitted = CADPrimitiveFitter.fitCone(mesh: meshCopy, mask: maskCopy)
-            }
+            let adj = adjCopy.count == meshCopy.vertices.count ? adjCopy : CADRegionSelector.buildVertexNeighbors(meshCopy)
+            let result = CADPrimitiveFitter.fitFromSeeds(kind: kind, mesh: meshCopy, neighbors: adj, seeds: seeds)
             DispatchQueue.main.async {
+                neighbors = adj
                 isBusy = false
-                guard var prim = fitted else {
-                    statusText = "Vùng chọn chưa đủ rõ để fit \(kind.rawValue)"
+                guard let res = result else {
+                    statusText = "Không fit được \(kind.rawValue) từ vùng hiện tại"
                     return
                 }
-                let nextIdx = primitives.filter { $0.kind == kind }.count + 1
-                prim.name = "\(kind.defaultPrefix) \(nextIdx)"
-                candidateBase = prim
-                candidatePreview = prim
-                axisLock = .free
-                planeRelation = .none
-                refPlaneID = primitives.first(where: { $0.kind == .plane })?.id
-                offsetText = "0"
-                parallelDistText = ""
-                switch kind {
-                case .plane:
-                    d1Text = ""; d2Text = ""; lenText = ""
-                case .cylinder:
-                    d1Text = String(format: "%.2f", prim.diameterMM)
-                    d2Text = ""
-                    lenText = String(format: "%.1f", prim.lengthMM)
-                case .sphere:
-                    d1Text = String(format: "%.2f", prim.diameterMM)
-                    d2Text = ""; lenText = ""
-                case .cone:
-                    d1Text = String(format: "%.2f", prim.diameterMM)
-                    d2Text = String(format: "%.2f", prim.diameter2MM)
-                    lenText = String(format: "%.1f", prim.lengthMM)
-                }
-                interactMode = .orbit
-                rebuildOverlays()
-                statusText = "Đã fit \(prim.name) • Nhập lại số đo thực tế nếu cần"
+                selectedMask = res.mask
+                selectedVertexCount = res.mask.reduce(0) { $0 + ($1 ? 1 : 0) }
+                presentCandidate(res.primitive, switchToOrbit: false)
+                refreshMeshGeometry()
             }
         }
     }
 
-    private func recomputeCandidatePreview() {
-        guard let base = candidateBase else { return }
-        let refPlane = primitives.first(where: { $0.id == refPlaneID && $0.kind == .plane })
-        let updated = CADPrimitiveFitter.applyManualOverrides(
-            base: base,
-            mesh: currentMesh,
-            mask: selectedMask,
-            d1MM: parseMM(d1Text),
-            d2MM: parseMM(d2Text),
-            lengthMM: parseMM(lenText),
-            planeOffsetMM: parseMM(offsetText) ?? 0,
-            axisLock: axisLock,
-            planeRelation: planeRelation,
-            refPlane: refPlane,
-            parallelDistanceMM: parseMM(parallelDistText)
-        )
-        candidatePreview = updated
+    private func runMaskFit(kind: CADPrimitiveKind, mask: [Bool]) {
+        let meshCopy = currentMesh
+        isBusy = true
+        statusText = "Đang fit \(kind.rawValue) trên vùng khoanh..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fitted: CADPrimitive?
+            switch kind {
+            case .plane: fitted = CADPrimitiveFitter.fitPlane(mesh: meshCopy, mask: mask)
+            case .cylinder: fitted = CADPrimitiveFitter.fitCylinder(mesh: meshCopy, mask: mask)
+            case .sphere: fitted = CADPrimitiveFitter.fitSphere(mesh: meshCopy, mask: mask)
+            case .cone: fitted = CADPrimitiveFitter.fitCone(mesh: meshCopy, mask: mask)
+            }
+            DispatchQueue.main.async {
+                isBusy = false
+                guard let prim = fitted else {
+                    statusText = "Vùng khoanh chưa đủ rõ để fit \(kind.rawValue)"
+                    return
+                }
+                presentCandidate(prim, switchToOrbit: true)
+            }
+        }
+    }
+
+    private func presentCandidate(_ rawPrim: CADPrimitive, switchToOrbit: Bool) {
+        var prim = rawPrim
+        let nextIdx = primitives.filter { $0.kind == prim.kind }.count + 1
+        prim.name = "\(prim.kind.defaultPrefix) \(nextIdx)"
+
+        candidateBase = prim
+        candidatePreview = prim
+        lockedSlideAccumMM = 0
+        lockedTopAccumMM = 0
+        lockedBotAccumMM = 0
+        freeMoveAccumMM = SIMD3<Float>()
+        freeRotAccumDeg = SIMD3<Float>()
+        axisLock = .free
+        planeRelation = .none
+        refPlaneID = primitives.first(where: { $0.kind == .plane })?.id
+
+        editTab = .locked
+        lockedParam = (prim.kind == .plane) ? .slideAxis : .diameter
+        scaleRef = (prim.kind == .plane) ? .parallelDist : .diameter
+        syncScalePlaceholder()
+        if switchToOrbit { interactMode = .orbit }
         rebuildOverlays()
     }
 
     private func cancelCandidate() {
         candidateBase = nil
         candidatePreview = nil
+        pickedSeeds = []
+        selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
+        selectedVertexCount = 0
+        refreshMeshGeometry()
         rebuildOverlays()
         statusText = "Đã hủy bản nháp"
     }
 
     private func commitCandidate(snapToMesh: Bool) {
-        recomputeCandidatePreview()
         guard let finalPrim = candidatePreview else { return }
         pushUndo()
         primitives.append(finalPrim)
@@ -867,6 +1422,10 @@ struct CADPrepView: View {
         if !snapToMesh {
             candidateBase = nil
             candidatePreview = nil
+            pickedSeeds = []
+            selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
+            selectedVertexCount = 0
+            refreshMeshGeometry()
             rebuildOverlays()
             statusText = "Đã lưu khung \(finalPrim.name)"
             return
@@ -878,21 +1437,14 @@ struct CADPrepView: View {
         isBusy = true
         statusText = "Đang ép mesh về \(finalPrim.name)..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let adj = adjCopy.count == meshCopy.vertices.count
-                ? adjCopy
-                : CADRegionSelector.buildVertexNeighbors(meshCopy)
-            let snapped = CADMeshEditor.snapMesh(
-                mesh: meshCopy,
-                mask: maskCopy,
-                neighbors: adj,
-                to: finalPrim,
-                featherRings: 2
-            )
+            let adj = adjCopy.count == meshCopy.vertices.count ? adjCopy : CADRegionSelector.buildVertexNeighbors(meshCopy)
+            let snapped = CADMeshEditor.snapMesh(mesh: meshCopy, mask: maskCopy, neighbors: adj, to: finalPrim, featherRings: 2)
             DispatchQueue.main.async {
                 neighbors = adj
                 currentMesh = snapped
                 candidateBase = nil
                 candidatePreview = nil
+                pickedSeeds = []
                 selectedMask = [Bool](repeating: false, count: snapped.vertices.count)
                 selectedVertexCount = 0
                 isBusy = false
@@ -903,7 +1455,7 @@ struct CADPrepView: View {
         }
     }
 
-    // MARK: - Primitive List, Alignment & Smoothing
+    // MARK: - List, Align, Smooth, Undo/Redo, Save & STEP
 
     private func togglePrimitiveSelection(_ id: UUID) {
         if let idx = selectedPrimitiveIDs.firstIndex(of: id) {
@@ -934,12 +1486,7 @@ struct CADPrepView: View {
             : nil
 
         pushUndo()
-        let result = CADMeshEditor.alignWorld(
-            mesh: currentMesh,
-            primitives: primitives,
-            basePlane: basePlane,
-            secondary: sec
-        )
+        let result = CADMeshEditor.alignWorld(mesh: currentMesh, primitives: primitives, basePlane: basePlane, secondary: sec)
         currentMesh = result.0
         primitives = result.1
         hasModified = true
@@ -965,15 +1512,8 @@ struct CADPrepView: View {
         isBusy = true
         statusText = "Đang làm mịn giữ cạnh..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let adj = adjCopy.count == meshCopy.vertices.count
-                ? adjCopy
-                : CADRegionSelector.buildVertexNeighbors(meshCopy)
-            let smoothed = CADMeshEditor.featurePreservingSmooth(
-                mesh: meshCopy,
-                neighbors: adj,
-                iterations: 2,
-                sharpnessDeg: 28.0
-            )
+            let adj = adjCopy.count == meshCopy.vertices.count ? adjCopy : CADRegionSelector.buildVertexNeighbors(meshCopy)
+            let smoothed = CADMeshEditor.featurePreservingSmooth(mesh: meshCopy, neighbors: adj, iterations: 2, sharpnessDeg: 28.0)
             DispatchQueue.main.async {
                 neighbors = adj
                 currentMesh = smoothed
@@ -985,18 +1525,17 @@ struct CADPrepView: View {
         }
     }
 
-    // MARK: - Undo, Save & STEP Export
-
     private func pushUndo() {
         undoStack.append(CADUndoSnapshot(mesh: currentMesh, primitives: primitives))
-        if undoStack.count > 8 { undoStack.removeFirst() }
+        if undoStack.count > 10 { undoStack.removeFirst() }
+        redoStack.removeAll()
     }
 
-    private func performUndo() {
-        guard let snap = undoStack.popLast() else { return }
+    private func restoreSnapshot(_ snap: CADUndoSnapshot) {
         currentMesh = snap.mesh
         primitives = snap.primitives
         selectedPrimitiveIDs.removeAll { id in !primitives.contains(where: { $0.id == id }) }
+        pickedSeeds = []
         selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
         selectedVertexCount = 0
         candidateBase = nil
@@ -1006,7 +1545,22 @@ struct CADPrepView: View {
         defaultEyeZ = bounds.eyeZ
         refreshMeshGeometry()
         rebuildOverlays()
+    }
+
+    private func performUndo() {
+        guard let snap = undoStack.popLast() else { return }
+        redoStack.append(CADUndoSnapshot(mesh: currentMesh, primitives: primitives))
+        if redoStack.count > 10 { redoStack.removeFirst() }
+        restoreSnapshot(snap)
         statusText = "Đã hoàn tác"
+    }
+
+    private func performRedo() {
+        guard let snap = redoStack.popLast() else { return }
+        undoStack.append(CADUndoSnapshot(mesh: currentMesh, primitives: primitives))
+        if undoStack.count > 10 { undoStack.removeFirst() }
+        restoreSnapshot(snap)
+        statusText = "Đã làm lại"
     }
 
     private func saveOverwrite() {
