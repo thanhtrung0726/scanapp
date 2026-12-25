@@ -310,7 +310,7 @@ final class PhysicalMarkerTracker {
                 }
 
                 let areaI = bfsQueue.count
-                guard !touchedBorder, areaI >= 12, areaI <= 3500 else { continue }
+                guard !touchedBorder, areaI >= 9, areaI <= 3500 else { continue }
 
                 let iBW = iMaxX - iMinX + 1
                 let iBH = iMaxY - iMinY + 1
@@ -340,7 +340,7 @@ final class PhysicalMarkerTracker {
                 guard stdI < max(22.0, Float(blobPeakDiff) * 0.55) else { continue }
 
                 // Stage 2: Xác minh topo vòng đen đồng tâm bao kín lõi (O)
-                let rI = max(2.2, sqrt(Float(areaI) / .pi))
+                let rI = max(2.0, sqrt(Float(areaI) / .pi))
                 let rProbe = rI * 1.32 + 1.2
                 var probeSamples: [Float] = []
                 probeSamples.reserveCapacity(8)
@@ -358,7 +358,7 @@ final class PhysicalMarkerTracker {
                 guard probeSamples.count == 8 else { continue }
                 probeSamples.sort()
                 let ringDarkEst = 0.5 * (probeSamples[3] + probeSamples[4])
-                guard meanI - ringDarkEst >= 20.0, ringDarkEst <= 140.0 else { continue }
+                guard meanI - ringDarkEst >= 22.0, ringDarkEst <= 195.0 else { continue }
 
                 let ringThresh = Int(min(meanI - 14.0, ringDarkEst + (meanI - ringDarkEst) * 0.42))
                 let maxRingArea = min(18000, areaI * 8)
@@ -455,10 +455,11 @@ final class PhysicalMarkerTracker {
                             ringContrast = meanI - meanO
                         }
                     }
-                } else if oOverflow || oTouchedBorder {
-                    // Path B: Fallback chặt khi dán marker vòng đen trên nền vật đen kịt
-                    if areaI >= 16 && Float(maxSideI) / Float(minSideI) <= 2.15 &&
-                       axisRatioI <= 2.15 && fillRatioI >= 0.62 && stdI < 20.0 {
+                }
+                if !acceptedMarker {
+                    // Path B: Fallback chặt khi vòng đen bị lóa/chạm bóng/dán trên nền vật đen kịt
+                    if areaI >= 12 && Float(maxSideI) / Float(minSideI) <= 2.15 &&
+                       axisRatioI <= 2.15 && fillRatioI >= 0.58 && stdI < 22.0 {
                         let rFallback = rI * 1.35 + 1.5
                         var fbVals: [Float] = []
                         fbVals.reserveCapacity(8)
@@ -479,7 +480,7 @@ final class PhysicalMarkerTracker {
                             for v in fbVals { let d = v - rMean; rVar += d * d }
                             let rStd = sqrt(rVar / 8.0)
                             let fbContrast = meanI - rMean
-                            if rMean <= 130.0 && fbContrast >= 24.0 && rStd < max(16.0, fbContrast * 0.45) {
+                            if rMean <= 190.0 && fbContrast >= 24.0 && rStd < max(18.0, fbContrast * 0.45) {
                                 acceptedMarker = true
                                 ringContrast = fbContrast
                             }
@@ -585,35 +586,51 @@ final class PhysicalMarkerTracker {
                 }
                 guard ux >= 1.0 && ux < Float(w - 2) && uy >= 1.0 && uy < Float(h - 2) else { continue }
 
-                // Stage 4: Kiểm độ phẳng depth 2 vòng đồng tâm quanh marker (32 điểm)
+                // Stage 4: Lấy mẫu depth ưu tiên lõi trắng (9 điểm) + vành gần (8 điểm), tránh rơi ra ngoài mép vật mỏng
                 let ix = Int(round(ux))
                 let iy = Int(round(uy))
-                let zCenter = sampleFullDepth(ix, iy)
-                let r1Depth = rI * 1.25 + 2.0
-                let r2Depth = rI * 1.85 + 3.5
+                let rInner = max(1.0, rI * 0.45)
+                let rNear = rI * 1.25 + 1.5
 
-                var ringDepths: [Float] = []
-                ringDepths.reserveCapacity(32)
-                for (dx, dy) in Self.rayDirs16 {
-                    let z1 = sampleFullDepth(Int(round(ux + dx * r1Depth)), Int(round(uy + dy * r1Depth)))
-                    if z1 > lo && z1 < hi { ringDepths.append(z1) }
-                    let z2 = sampleFullDepth(Int(round(ux + dx * r2Depth)), Int(round(uy + dy * r2Depth)))
-                    if z2 > lo && z2 < hi { ringDepths.append(z2) }
+                var innerDepths: [Float] = []
+                innerDepths.reserveCapacity(9)
+                let zCenter = sampleFullDepth(ix, iy)
+                if zCenter > lo && zCenter < hi { innerDepths.append(zCenter) }
+                for (ax, ay) in Self.ringAngles8 {
+                    let zi = sampleFullDepth(Int(round(ux + ax * rInner)), Int(round(uy + ay * rInner)))
+                    if zi > lo && zi < hi { innerDepths.append(zi) }
                 }
 
-                guard ringDepths.count >= 10 else { continue }
-                ringDepths.sort()
-                let zMedian = ringDepths[ringDepths.count / 2]
-                let q25 = ringDepths[ringDepths.count / 4]
-                let q75 = ringDepths[(ringDepths.count * 3) / 4]
-                guard (q75 - q25) < 0.012 else { continue }
+                var nearDepths: [Float] = []
+                nearDepths.reserveCapacity(8)
+                for (ax, ay) in Self.ringAngles8 {
+                    let zn = sampleFullDepth(Int(round(ux + ax * rNear)), Int(round(uy + ay * rNear)))
+                    if zn > lo && zn < hi { nearDepths.append(zn) }
+                }
 
                 let zFinal: Float
-                if zCenter > lo && zCenter < hi {
-                    guard abs(zCenter - zMedian) <= 0.006 else { continue }
-                    zFinal = 0.35 * zCenter + 0.65 * zMedian
+                if innerDepths.count >= 4 {
+                    innerDepths.sort()
+                    let c = innerDepths.count
+                    let zInner = innerDepths[c / 2]
+                    guard (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.010 else { continue }
+                    if nearDepths.count >= 4 {
+                        nearDepths.sort()
+                        let n = nearDepths.count
+                        let zNear = nearDepths[n / 2]
+                        guard abs(zInner - zNear) <= 0.008 else { continue }
+                        zFinal = 0.65 * zInner + 0.35 * zNear
+                    } else {
+                        guard c >= 6, (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.008 else { continue }
+                        zFinal = zInner
+                    }
+                } else if nearDepths.count >= 6 {
+                    nearDepths.sort()
+                    let n = nearDepths.count
+                    guard (nearDepths[(n * 3) / 4] - nearDepths[n / 4]) < 0.010 else { continue }
+                    zFinal = nearDepths[n / 2]
                 } else {
-                    zFinal = zMedian
+                    continue
                 }
                 guard zFinal > lo && zFinal < hi else { continue }
 
