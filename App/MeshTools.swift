@@ -30,10 +30,18 @@ enum MeshTrimEngine {
         for i in 0..<vCount {
             let p = flip(mesh.vertices[i]) + offset
             let rawN = (i < mesh.normals.count) ? mesh.normals[i] : SIMD3<Float>(0, 0, 1)
-            let n = flip(rawN)
+            let fn = flip(rawN)
             let base = i * 3
-            vBuf[base] = p.x; vBuf[base + 1] = p.y; vBuf[base + 2] = p.z
-            nBuf[base] = n.x; nBuf[base + 1] = n.y; nBuf[base + 2] = n.z
+            if p.x.isFinite && p.y.isFinite && p.z.isFinite {
+                vBuf[base] = p.x; vBuf[base + 1] = p.y; vBuf[base + 2] = p.z
+            }
+            let nLen = simd_length(fn)
+            if fn.x.isFinite && fn.y.isFinite && fn.z.isFinite && nLen.isFinite && nLen >= 1e-5 {
+                let nn = fn / nLen
+                nBuf[base] = nn.x; nBuf[base + 1] = nn.y; nBuf[base + 2] = nn.z
+            } else {
+                nBuf[base] = 0; nBuf[base + 1] = 0; nBuf[base + 2] = 1
+            }
         }
         let vSrc = SCNGeometrySource(data: vBuf.withUnsafeBytes { Data($0) },
                                      semantic: .vertex, vectorCount: vCount,
@@ -45,10 +53,10 @@ enum MeshTrimEngine {
                                      bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
         let el = SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)
         let mat = SCNMaterial()
-        mat.lightingModel = .physicallyBased
+        mat.lightingModel = .blinn
         mat.diffuse.contents = color
-        mat.roughness.contents = 0.42
-        mat.metalness.contents = 0.0
+        mat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
+        mat.shininess = 0.25
         mat.isDoubleSided = true
         let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
         geom.materials = [mat]
@@ -71,10 +79,18 @@ enum MeshTrimEngine {
         for i in 0..<vCount {
             let p = flip(mesh.vertices[i]) + offset
             let rawN = (i < mesh.normals.count) ? mesh.normals[i] : SIMD3<Float>(0, 0, 1)
-            let n = flip(rawN)
+            let fn = flip(rawN)
             let base = i * 3
-            vBuf[base] = p.x; vBuf[base + 1] = p.y; vBuf[base + 2] = p.z
-            nBuf[base] = n.x; nBuf[base + 1] = n.y; nBuf[base + 2] = n.z
+            if p.x.isFinite && p.y.isFinite && p.z.isFinite {
+                vBuf[base] = p.x; vBuf[base + 1] = p.y; vBuf[base + 2] = p.z
+            }
+            let nLen = simd_length(fn)
+            if fn.x.isFinite && fn.y.isFinite && fn.z.isFinite && nLen.isFinite && nLen >= 1e-5 {
+                let nn = fn / nLen
+                nBuf[base] = nn.x; nBuf[base + 1] = nn.y; nBuf[base + 2] = nn.z
+            } else {
+                nBuf[base] = 0; nBuf[base + 1] = 0; nBuf[base + 2] = 1
+            }
         }
         let vSrc = SCNGeometrySource(data: vBuf.withUnsafeBytes { Data($0) },
                                      semantic: .vertex, vectorCount: vCount,
@@ -100,15 +116,17 @@ enum MeshTrimEngine {
         }
 
         let greenMat = SCNMaterial()
-        greenMat.lightingModel = .physicallyBased
+        greenMat.lightingModel = .blinn
         greenMat.diffuse.contents = UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1.0)
-        greenMat.roughness.contents = 0.42
+        greenMat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
+        greenMat.shininess = 0.25
         greenMat.isDoubleSided = true
 
         let redMat = SCNMaterial()
-        redMat.lightingModel = .physicallyBased
+        redMat.lightingModel = .blinn
         redMat.diffuse.contents = UIColor(red: 0.95, green: 0.22, blue: 0.22, alpha: 0.92)
-        redMat.roughness.contents = 0.35
+        redMat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
+        redMat.shininess = 0.25
         redMat.isDoubleSided = true
 
         var elements: [SCNGeometryElement] = []

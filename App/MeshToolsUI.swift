@@ -9,45 +9,64 @@ private func meshFlip(_ p: SIMD3<Float>) -> SIMD3<Float> {
 }
 
 private func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn: SIMD3<Float>, eyeZ: Float) {
-    guard !points.isEmpty else { return (SIMD3<Float>(), 0.35) }
-    var sum = SIMD3<Float>()
-    for p in points { sum += meshFlip(p) }
-    let center = sum / Float(points.count)
+    var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+    var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+    var validCount = 0
+    for p in points {
+        let fp = meshFlip(p)
+        guard fp.x.isFinite && fp.y.isFinite && fp.z.isFinite else { continue }
+        minP = simd_min(minP, fp)
+        maxP = simd_max(maxP, fp)
+        validCount += 1
+    }
+    guard validCount > 0 else { return (SIMD3<Float>(), 0.35) }
+    let center = (minP + maxP) * 0.5
     var maxR2: Float = 0
     for p in points {
-        let d = meshFlip(p) - center
+        let fp = meshFlip(p)
+        guard fp.x.isFinite && fp.y.isFinite && fp.z.isFinite else { continue }
+        let d = fp - center
         let r2 = simd_length_squared(d)
-        if r2 > maxR2 { maxR2 = r2 }
+        if r2.isFinite && r2 > maxR2 { maxR2 = r2 }
     }
     let eyeZ = max(0.28, min(3.5, sqrt(maxR2) * 2.4))
     return (center, eyeZ)
 }
 
+private let studioBGColor = UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
+
 private func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -> (SCNScene, SCNNode) {
     let scene = SCNScene()
-    scene.background.contents = UIColor(white: 0.08, alpha: 1.0)
-    scene.lightingEnvironment.contents = UIColor(white: 0.65, alpha: 1.0)
-    scene.lightingEnvironment.intensity = 1.0
+    scene.background.contents = studioBGColor
 
     let ambNode = SCNNode()
     let amb = SCNLight()
     amb.type = .ambient
-    amb.intensity = 500
+    amb.intensity = 550
     ambNode.light = amb
     scene.rootNode.addChildNode(ambNode)
 
     let topNode = SCNNode()
     let top = SCNLight()
     top.type = .directional
-    top.intensity = 650
+    top.intensity = 750
     topNode.light = top
     topNode.eulerAngles = SCNVector3(-0.6, 0.4, 0)
     scene.rootNode.addChildNode(topNode)
 
+    let backNode = SCNNode()
+    let back = SCNLight()
+    back.type = .directional
+    back.intensity = 400
+    backNode.light = back
+    backNode.eulerAngles = SCNVector3(0.7, -2.5, 0)
+    scene.rootNode.addChildNode(backNode)
+
     let eye = SCNNode()
     eye.camera = SCNCamera()
-    eye.camera?.zNear = 0.005
-    eye.camera?.zFar = 10.0
+    eye.camera?.zNear = 0.002
+    eye.camera?.zFar = 20.0
+    eye.camera?.automaticallyAdjustsZRange = true
     let headLight = SCNLight()
     headLight.type = .directional
     headLight.intensity = 450
@@ -82,22 +101,59 @@ final class InteractiveSCNProxy {
         guard p.z >= 0.0 && p.z <= 1.0 && p.x.isFinite && p.y.isFinite else { return nil }
         return CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
     }
+
+    func currentCameraTransform() -> simd_float4x4? {
+        scnView?.pointOfView?.simdTransform
+    }
+
+    func resetCamera(to pov: SCNNode) {
+        guard let v = scnView else { return }
+        v.pointOfView = pov
+        v.defaultCameraController.target = SCNVector3Zero
+        v.defaultCameraController.pointOfView = pov
+        v.setNeedsDisplay()
+    }
 }
 
 final class SafeSCNView: SCNView {
-    weak var lastAppliedScene: SCNScene?
-    weak var initialPOV: SCNNode?
-    var pendingInitialLayout = false
+    weak var appliedScene: SCNScene?
+    weak var pendingScene: SCNScene?
+    weak var pendingPOV: SCNNode?
+
+    func applyPendingSceneIfReady() {
+        guard window != nil, bounds.width > 1, bounds.height > 1 else { return }
+        guard let targetScene = pendingScene else { return }
+        guard appliedScene !== targetScene else {
+            pendingScene = nil
+            pendingPOV = nil
+            return
+        }
+        let targetPOV = pendingPOV
+        self.scene = targetScene
+        if let pov = targetPOV {
+            self.pointOfView = pov
+        }
+        self.defaultCameraController.target = SCNVector3Zero
+        if let pov = targetPOV {
+            self.defaultCameraController.pointOfView = pov
+        }
+        self.appliedScene = targetScene
+        self.pendingScene = nil
+        self.pendingPOV = nil
+        self.setNeedsDisplay()
+        DispatchQueue.main.async { [weak self] in
+            self?.setNeedsDisplay()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        applyPendingSceneIfReady()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if pendingInitialLayout && bounds.width > 1 && bounds.height > 1 {
-            pendingInitialLayout = false
-            if let pov = initialPOV {
-                self.pointOfView = pov
-            }
-            self.setNeedsDisplay()
-        }
+        applyPendingSceneIfReady()
     }
 }
 
@@ -126,17 +182,16 @@ struct InteractiveSCNView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SafeSCNView {
         // Khung khởi tạo khác 0 tránh lỗi tỉ lệ 0/0 trong camera controller của SceneKit trên iOS 18
-        let v = SafeSCNView(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
-        v.backgroundColor = UIColor(white: 0.08, alpha: 1.0)
+        let v = SafeSCNView(frame: CGRect(x: 0, y: 0, width: 320, height: 320))
+        v.backgroundColor = studioBGColor
         v.autoenablesDefaultLighting = true
         v.allowsCameraControl = true
-        v.isPlaying = true
-        v.antialiasingMode = .multisampling2X
-        v.scene = scene
-        v.pointOfView = pointOfView
-        v.lastAppliedScene = scene
-        v.initialPOV = pointOfView
-        v.pendingInitialLayout = true
+        v.antialiasingMode = .none
+        v.preferredFramesPerSecond = 30
+        v.rendersContinuously = true
+        v.pendingScene = scene
+        v.pendingPOV = pointOfView
+        v.applyPendingSceneIfReady()
         proxy?.scnView = v
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
@@ -155,21 +210,25 @@ struct InteractiveSCNView: UIViewRepresentable {
         context.coordinator.parent = self
         proxy?.scnView = v
 
-        // Chỉ gán lại scene & pointOfView khi THỰC SỰ đổi sang scene mới -> giữ nguyên góc xoay hiện tại!
-        if v.lastAppliedScene !== scene {
-            v.scene = scene
-            v.pointOfView = pointOfView
-            v.lastAppliedScene = scene
-            v.initialPOV = pointOfView
-            v.pendingInitialLayout = true
-            v.setNeedsLayout()
+        // Chỉ đổi scene khi THỰC SỰ sang scene mới -> giữ nguyên góc xoay hiện tại!
+        if v.appliedScene !== scene && v.pendingScene !== scene {
+            v.pendingScene = scene
+            v.pendingPOV = pointOfView
         }
+        v.applyPendingSceneIfReady()
 
         let tap = context.coordinator.tapRecognizer
         tap?.isEnabled = (onTapWorld != nil)
         for gr in v.gestureRecognizers ?? [] where gr !== tap {
             gr.isEnabled = allowCameraControl
         }
+    }
+
+    static func dismantleUIView(_ v: SafeSCNView, coordinator: Coordinator) {
+        v.rendersContinuously = false
+        v.isPlaying = false
+        v.scene = nil
+        coordinator.parent.proxy?.scnView = nil
     }
 
     final class Coordinator: NSObject {
@@ -186,7 +245,7 @@ struct InteractiveSCNView: UIViewRepresentable {
                   let v = gr.view as? SCNView else { return }
             let pt = gr.location(in: v)
             let hits = v.hitTest(pt, options: [
-                .searchMode: SCNHitTestSearchMode.closest.rawValue,
+                .searchMode: SCNHitTestSearchMode.all.rawValue,
                 .ignoreHiddenNodes: true
             ])
             let meshHit = hits.first(where: { !($0.node.geometry is SCNSphere) }) ?? hits.first
@@ -616,6 +675,11 @@ struct MeshTrimView: View {
 
 // MARK: - Semi-Auto 2-4 Scan Merge (3-Point Picking -> Auto ICP -> TSDF Re-Fusion)
 
+private enum MergePickTab {
+    case base
+    case src
+}
+
 private enum MergeStep {
     case select
     case pick
@@ -655,24 +719,32 @@ struct MeshMergeView: View {
     @State private var currentSrcMesh: MeshData?
     @State private var candidateResult: AlignmentResult?
 
+    @State private var activeTab: MergePickTab = .base
     @State private var pickMode = false
     @State private var pickedBasePts: [SIMD3<Float>] = []
     @State private var pickedSrcPts: [SIMD3<Float>] = []
+    @State private var pickProxy = InteractiveSCNProxy()
+    @State private var previewProxy = InteractiveSCNProxy()
 
     @State private var baseScene = SCNScene()
     @State private var baseEye = SCNNode()
     @State private var baseRootNode = SCNNode()
     @State private var baseMarkersNode = SCNNode()
     @State private var baseCenterScn = SIMD3<Float>()
+    @State private var baseDefaultEyeZ: Float = 0.35
+    @State private var baseTriCount: Int = 0
 
     @State private var srcScene = SCNScene()
     @State private var srcEye = SCNNode()
     @State private var srcMeshNode = SCNNode()
     @State private var srcMarkersNode = SCNNode()
     @State private var srcCenterScn = SIMD3<Float>()
+    @State private var srcDefaultEyeZ: Float = 0.35
+    @State private var srcTriCount: Int = 0
 
     @State private var previewScene = SCNScene()
     @State private var previewEye = SCNNode()
+    @State private var previewDefaultEyeZ: Float = 0.35
 
     @State private var resolution: MergeResolution = .medium
     @State private var isBusy = false
@@ -754,8 +826,19 @@ struct MeshMergeView: View {
             }
             .listStyle(.plain)
 
-            Button("Bắt đầu ghép (\(selectedIDs.count) mẫu)") {
+            Button {
                 startMergeSession()
+            } label: {
+                if isBusy {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("Đang tải...")
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Text("Bắt đầu ghép (\(selectedIDs.count) mẫu)")
+                        .frame(maxWidth: .infinity)
+                }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -765,69 +848,117 @@ struct MeshMergeView: View {
     }
 
     private var pickView: some View {
-        VStack(spacing: 6) {
-            VStack(spacing: 2) {
-                HStack {
-                    Text("GỐC A (xanh lá) • \(pickedBasePts.count) điểm")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.green)
-                    Spacer()
-                    Button("Xóa điểm A") {
-                        pickedBasePts.removeAll()
-                        rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseEye.position.z))
-                    }
-                    .font(.caption2)
-                    .disabled(pickedBasePts.isEmpty)
-                }
-                .padding(.horizontal, 12)
+        let srcName = queueIndex < queueRecords.count ? queueRecords[queueIndex].name : "Mẫu B"
+        let activeScene = (activeTab == .base) ? baseScene : srcScene
+        let activeEye = (activeTab == .base) ? baseEye : srcEye
+        let activePtsCount = (activeTab == .base) ? pickedBasePts.count : pickedSrcPts.count
+        let activeAccent: Color = (activeTab == .base) ? .green : .blue
 
+        return VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    switchPickTab(to: .base)
+                } label: {
+                    VStack(spacing: 2) {
+                        Text("Gốc A • \(pickedBasePts.count) điểm")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                        Text("\(baseTriCount) mặt")
+                            .font(.caption2.monospacedDigit())
+                            .opacity(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(activeTab == .base ? Color.green.opacity(0.85) : Color(.tertiarySystemFill))
+                    .foregroundStyle(activeTab == .base ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button {
+                    switchPickTab(to: .src)
+                } label: {
+                    VStack(spacing: 2) {
+                        Text("\(srcName) • \(pickedSrcPts.count) điểm")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text("\(srcTriCount) mặt")
+                            .font(.caption2.monospacedDigit())
+                            .opacity(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(activeTab == .src ? Color.blue.opacity(0.85) : Color(.tertiarySystemFill))
+                    .foregroundStyle(activeTab == .src ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.horizontal, 8)
+
+            ZStack(alignment: .topTrailing) {
                 InteractiveSCNView(
-                    scene: baseScene,
-                    pointOfView: baseEye,
+                    scene: activeScene,
+                    pointOfView: activeEye,
                     allowCameraControl: !pickMode,
-                    onTapWorld: pickMode ? { worldPt in handlePickBase(worldPt) } : nil
+                    proxy: pickProxy,
+                    onTapWorld: pickMode ? { worldPt in
+                        if activeTab == .base {
+                            handlePickBase(worldPt)
+                        } else {
+                            handlePickSrc(worldPt)
+                        }
+                    } : nil
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(pickMode ? 0.85 : 0.3), lineWidth: 1.5))
-                .padding(.horizontal, 6)
-            }
+                .clipped()
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(activeAccent.opacity(pickMode ? 0.9 : 0.35), lineWidth: 1.5))
 
-            VStack(spacing: 2) {
-                HStack {
-                    let srcName = queueIndex < queueRecords.count ? queueRecords[queueIndex].name : "B"
-                    Text("\(srcName) (xanh dương) • \(pickedSrcPts.count) điểm")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.blue)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Xóa điểm B") {
-                        pickedSrcPts.removeAll()
-                        rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcEye.position.z))
+                HStack(spacing: 6) {
+                    Button {
+                        if activeTab == .base {
+                            baseEye.simdTransform = matrix_identity_float4x4
+                            baseEye.position = SCNVector3(0, 0, baseDefaultEyeZ)
+                            pickProxy.resetCamera(to: baseEye)
+                        } else {
+                            srcEye.simdTransform = matrix_identity_float4x4
+                            srcEye.position = SCNVector3(0, 0, srcDefaultEyeZ)
+                            pickProxy.resetCamera(to: srcEye)
+                        }
+                    } label: {
+                        Label("Đặt lại góc", systemImage: "arrow.counterclockwise")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.62))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
                     }
-                    .font(.caption2)
-                    .disabled(pickedSrcPts.isEmpty)
+
+                    Button {
+                        clearActiveTabPoints()
+                    } label: {
+                        Label("Xóa điểm", systemImage: "trash")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(activePtsCount > 0 ? 0.62 : 0.32))
+                            .foregroundStyle(activePtsCount > 0 ? .white : .gray)
+                            .clipShape(Capsule())
+                    }
+                    .disabled(activePtsCount == 0)
                 }
-                .padding(.horizontal, 12)
-
-                InteractiveSCNView(
-                    scene: srcScene,
-                    pointOfView: srcEye,
-                    allowCameraControl: !pickMode,
-                    onTapWorld: pickMode ? { worldPt in handlePickSrc(worldPt) } : nil
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.blue.opacity(pickMode ? 0.85 : 0.3), lineWidth: 1.5))
-                .padding(.horizontal, 6)
+                .padding(8)
             }
+            .padding(.horizontal, 6)
 
-            Text(statusText.isEmpty ? "Chấm >= 3 cặp điểm tương ứng (cùng thứ tự màu Đỏ → Vàng → Tím)" : statusText)
+            Text(statusText.isEmpty ? "Chấm >= 3 cặp cùng thứ tự màu: Đỏ → Vàng → Tím (trên A rồi đổi sang B)" : statusText)
                 .font(.caption2.monospacedDigit())
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
+                .minimumScaleFactor(0.72)
                 .padding(.horizontal)
 
             HStack(spacing: 10) {
-                Button(pickMode ? "Xoay mô hình" : "Chấm điểm (1-2-3)") {
+                Button(pickMode ? "Chuyển sang Xoay" : "Bật Chấm điểm") {
                     pickMode.toggle()
                 }
                 .buttonStyle(.borderedProminent)
@@ -852,13 +983,31 @@ struct MeshMergeView: View {
 
     private var previewView: some View {
         VStack(spacing: 8) {
-            InteractiveSCNView(
-                scene: previewScene,
-                pointOfView: previewEye,
-                allowCameraControl: true
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+            ZStack(alignment: .topTrailing) {
+                InteractiveSCNView(
+                    scene: previewScene,
+                    pointOfView: previewEye,
+                    allowCameraControl: true,
+                    proxy: previewProxy
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+                Button {
+                    previewEye.simdTransform = matrix_identity_float4x4
+                    previewEye.position = SCNVector3(0, 0, previewDefaultEyeZ)
+                    previewProxy.resetCamera(to: previewEye)
+                } label: {
+                    Label("Đặt lại góc", systemImage: "arrow.counterclockwise")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.62))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                }
+                .padding(8)
+            }
 
             if let res = candidateResult {
                 Text(String(format: "Sai số RMS: %.2f mm • Khớp %.0f%% (%d cặp điểm)", res.rmsMM, res.inlierRatio * 100, res.pairCount))
@@ -963,10 +1112,36 @@ struct MeshMergeView: View {
         }
     }
 
+    private func switchPickTab(to next: MergePickTab) {
+        guard next != activeTab else { return }
+        if let tf = pickProxy.currentCameraTransform() {
+            if activeTab == .base {
+                baseEye.simdTransform = tf
+            } else {
+                srcEye.simdTransform = tf
+            }
+        }
+        activeTab = next
+    }
+
+    private func clearActiveTabPoints() {
+        if activeTab == .base {
+            pickedBasePts.removeAll()
+            rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseDefaultEyeZ))
+            statusText = "Đã xóa các điểm trên Gốc A"
+        } else {
+            pickedSrcPts.removeAll()
+            rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcDefaultEyeZ))
+            statusText = "Đã xóa các điểm trên Mẫu B"
+        }
+    }
+
     private func setupPickScenes() {
         // Build accumulated base scene in A's coordinate frame
         var allBasePts: [SIMD3<Float>] = []
+        var totalBaseTris = 0
         for item in alignedItems {
+            totalBaseTris += item.mesh.indices.count / 3
             let strideStep = max(1, item.mesh.vertices.count / 4000)
             for i in stride(from: 0, to: item.mesh.vertices.count, by: strideStep) {
                 let p4 = item.transform * SIMD4<Float>(item.mesh.vertices[i], 1)
@@ -975,6 +1150,8 @@ struct MeshMergeView: View {
         }
         let bBounds = computeBoundsCenterAndEyeZ(allBasePts)
         baseCenterScn = bBounds.centerScn
+        baseDefaultEyeZ = bBounds.eyeZ
+        baseTriCount = totalBaseTris
 
         let bScenePair = makeStudioScene(eyePosition: SCNVector3(0, 0, bBounds.eyeZ))
         let bRoot = SCNNode()
@@ -1002,6 +1179,8 @@ struct MeshMergeView: View {
         guard let srcMesh = currentSrcMesh else { return }
         let sBounds = computeBoundsCenterAndEyeZ(srcMesh.vertices)
         srcCenterScn = sBounds.centerScn
+        srcDefaultEyeZ = sBounds.eyeZ
+        srcTriCount = srcMesh.indices.count / 3
 
         let sScenePair = makeStudioScene(eyePosition: SCNVector3(0, 0, sBounds.eyeZ))
         let sNode = SCNNode()
@@ -1019,6 +1198,7 @@ struct MeshMergeView: View {
         srcEye = sScenePair.1
         srcMeshNode = sNode
         srcMarkersNode = sMarkers
+        activeTab = .base
     }
 
     private func markerRadius(for center: SIMD3<Float>, eyeZ: Float) -> CGFloat {
@@ -1029,7 +1209,7 @@ struct MeshMergeView: View {
         guard pickedBasePts.count < 4 else { return }
         let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + baseCenterScn)
         pickedBasePts.append(orig)
-        rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseEye.position.z))
+        rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseDefaultEyeZ))
         let colorName = Self.pickColorNames[pickedBasePts.count - 1]
         statusText = "Đã chấm Gốc A #\(pickedBasePts.count) (\(colorName))"
     }
@@ -1038,7 +1218,7 @@ struct MeshMergeView: View {
         guard pickedSrcPts.count < 4 else { return }
         let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + srcCenterScn)
         pickedSrcPts.append(orig)
-        rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcEye.position.z))
+        rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcDefaultEyeZ))
         let colorName = Self.pickColorNames[pickedSrcPts.count - 1]
         statusText = "Đã chấm Mẫu B #\(pickedSrcPts.count) (\(colorName))"
     }
@@ -1128,6 +1308,7 @@ struct MeshMergeView: View {
             allPts.append(srcWorld.vertices[i])
         }
         let bounds = computeBoundsCenterAndEyeZ(allPts)
+        previewDefaultEyeZ = bounds.eyeZ
         let pair = makeStudioScene(eyePosition: SCNVector3(0, 0, bounds.eyeZ))
 
         for item in alignedItems {
