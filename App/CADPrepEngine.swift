@@ -1410,7 +1410,7 @@ enum CADMeshEditor {
         // Align basePlane normal -> +Z (SolidWorks Top Plane) and basePlane.origin -> z = 0
         let zAxis = CADMath.normalizedOrDefault(basePlane.axis)
         let b1 = CADMath.orthonormalBasis(for: zAxis)
-        var rMat = simd_float3x3(rows: (b1.u, b1.v, b1.w))
+        var rMat = simd_float3x3(rows: [b1.u, b1.v, b1.w])
 
         // Optional secondary alignment
         if let sec = secondary, sec.kind == .plane {
@@ -1420,11 +1420,11 @@ enum CADMeshEditor {
             if hLen > 0.2 {
                 let ang = -atan2(h.y, h.x)
                 let c = cos(ang), s = sin(ang)
-                let rz = simd_float3x3(rows: (
+                let rz = simd_float3x3(rows: [
                     SIMD3<Float>(c, -s, 0),
                     SIMD3<Float>(s, c, 0),
                     SIMD3<Float>(0, 0, 1)
-                ))
+                ])
                 rMat = rz * rMat
             }
         }
