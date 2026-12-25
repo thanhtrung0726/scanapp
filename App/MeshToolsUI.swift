@@ -1,0 +1,1158 @@
+import SwiftUI
+import SceneKit
+import UIKit
+import simd
+
+@inline(__always)
+private func meshFlip(_ p: SIMD3<Float>) -> SIMD3<Float> {
+    SIMD3<Float>(p.x, -p.y, -p.z)
+}
+
+private func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn: SIMD3<Float>, eyeZ: Float) {
+    guard !points.isEmpty else { return (SIMD3<Float>(), 0.35) }
+    var sum = SIMD3<Float>()
+    for p in points { sum += meshFlip(p) }
+    let center = sum / Float(points.count)
+    var maxR2: Float = 0
+    for p in points {
+        let d = meshFlip(p) - center
+        let r2 = simd_length_squared(d)
+        if r2 > maxR2 { maxR2 = r2 }
+    }
+    let eyeZ = max(0.28, min(3.5, sqrt(maxR2) * 2.4))
+    return (center, eyeZ)
+}
+
+private func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -> (SCNScene, SCNNode) {
+    let scene = SCNScene()
+    scene.background.contents = UIColor.black
+
+    let ambNode = SCNNode()
+    let amb = SCNLight()
+    amb.type = .ambient
+    amb.intensity = 380
+    ambNode.light = amb
+    scene.rootNode.addChildNode(ambNode)
+
+    let topNode = SCNNode()
+    let top = SCNLight()
+    top.type = .directional
+    top.intensity = 560
+    topNode.light = top
+    topNode.eulerAngles = SCNVector3(-0.6, 0.4, 0)
+    scene.rootNode.addChildNode(topNode)
+
+    let eye = SCNNode()
+    eye.camera = SCNCamera()
+    eye.camera?.zNear = 0.005
+    eye.camera?.zFar = 10.0
+    let headLight = SCNLight()
+    headLight.type = .directional
+    headLight.intensity = 420
+    eye.light = headLight
+    eye.position = eyePosition
+    scene.rootNode.addChildNode(eye)
+
+    return (scene, eye)
+}
+
+private func makeSphereMarkerNode(atScnPos pos: SCNVector3, color: UIColor, radius: CGFloat) -> SCNNode {
+    let sphere = SCNSphere(radius: radius)
+    let mat = SCNMaterial()
+    mat.lightingModel = .constant
+    mat.diffuse.contents = color
+    sphere.materials = [mat]
+    let node = SCNNode(geometry: sphere)
+    node.position = pos
+    return node
+}
+
+final class InteractiveSCNProxy {
+    weak var scnView: SCNView?
+
+    var viewBounds: CGSize {
+        scnView?.bounds.size ?? .zero
+    }
+
+    func projectPoint(_ scnPos: SIMD3<Float>) -> CGPoint? {
+        guard let v = scnView else { return nil }
+        let p = v.projectPoint(SCNVector3(scnPos.x, scnPos.y, scnPos.z))
+        guard p.z >= 0.0 && p.z <= 1.0 && p.x.isFinite && p.y.isFinite else { return nil }
+        return CGPoint(x: CGFloat(p.x), y: CGFloat(p.y))
+    }
+}
+
+struct InteractiveSCNView: UIViewRepresentable {
+    let scene: SCNScene
+    let pointOfView: SCNNode
+    let allowCameraControl: Bool
+    let proxy: InteractiveSCNProxy?
+    let onTapWorld: ((SCNVector3) -> Void)?
+
+    init(scene: SCNScene,
+         pointOfView: SCNNode,
+         allowCameraControl: Bool,
+         proxy: InteractiveSCNProxy? = nil,
+         onTapWorld: ((SCNVector3) -> Void)? = nil) {
+        self.scene = scene
+        self.pointOfView = pointOfView
+        self.allowCameraControl = allowCameraControl
+        self.proxy = proxy
+        self.onTapWorld = onTapWorld
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> SCNView {
+        let v = SCNView()
+        v.backgroundColor = .black
+        v.scene = scene
+        v.pointOfView = pointOfView
+        v.allowsCameraControl = allowCameraControl
+        v.autoenablesDefaultLighting = false
+        v.antialiasingMode = .multisampling2X
+        proxy?.scnView = v
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        v.addGestureRecognizer(tap)
+        context.coordinator.tapRecognizer = tap
+        return v
+    }
+
+    func updateUIView(_ v: SCNView, context: Context) {
+        context.coordinator.parent = self
+        if v.scene !== scene { v.scene = scene }
+        if v.pointOfView !== pointOfView { v.pointOfView = pointOfView }
+        v.allowsCameraControl = allowCameraControl
+        proxy?.scnView = v
+        context.coordinator.tapRecognizer?.isEnabled = (onTapWorld != nil)
+    }
+
+    final class Coordinator: NSObject {
+        var parent: InteractiveSCNView
+        weak var tapRecognizer: UITapGestureRecognizer?
+
+        init(parent: InteractiveSCNView) {
+            self.parent = parent
+        }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended,
+                  let cb = parent.onTapWorld,
+                  let v = gr.view as? SCNView else { return }
+            let pt = gr.location(in: v)
+            let hits = v.hitTest(pt, options: [
+                .searchMode: SCNHitTestSearchMode.closest.rawValue,
+                .ignoreHiddenNodes: true
+            ])
+            guard let first = hits.first else { return }
+            cb(first.worldCoordinates)
+        }
+    }
+}
+
+// MARK: - Trim Tool (Cắt mặt bàn RANSAC + Khoanh xóa Lasso + Dọn mảnh vụn)
+
+private enum TrimToolMode: String, CaseIterable {
+    case floor = "Mặt bàn"
+    case lasso = "Khoanh xóa"
+    case islands = "Mảnh vụn"
+}
+
+struct MeshTrimView: View {
+    let record: SavedScanRecord
+    let initialMesh: MeshData
+    @ObservedObject var store: ScanLibraryStore
+    let onDismiss: () -> Void
+    let onSaved: (SavedScanRecord?) -> Void
+
+    @State private var currentMesh: MeshData
+    @State private var undoStack: [MeshData] = []
+    @State private var mode: TrimToolMode = .floor
+
+    @State private var detectedPlane: DetectedPlane?
+    @State private var planeOffsetMM: Float = 2.0
+    @State private var invertPlane = false
+
+    @State private var lassoDrawing = false
+    @State private var lassoPoints: [CGPoint] = []
+
+    @State private var scene = SCNScene()
+    @State private var eye = SCNNode()
+    @State private var meshNode = SCNNode()
+    @State private var centerScn = SIMD3<Float>()
+    @State private var scnProxy = InteractiveSCNProxy()
+
+    @State private var isBusy = false
+    @State private var statusText = ""
+    @State private var showSaveChoice = false
+
+    init(record: SavedScanRecord,
+         initialMesh: MeshData,
+         store: ScanLibraryStore,
+         onDismiss: @escaping () -> Void,
+         onSaved: @escaping (SavedScanRecord?) -> Void) {
+        self.record = record
+        self.initialMesh = initialMesh
+        self.store = store
+        self.onDismiss = onDismiss
+        self.onSaved = onSaved
+        _currentMesh = State(initialValue: initialMesh)
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button("Hủy", action: onDismiss)
+                Spacer()
+                Text("Sửa / Cắt")
+                    .font(.headline)
+                Spacer()
+                HStack(spacing: 12) {
+                    Button {
+                        performUndo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .disabled(undoStack.isEmpty || isBusy)
+                    .accessibilityLabel("Hoàn tác")
+
+                    Button("Lưu") {
+                        showSaveChoice = true
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isBusy || undoStack.isEmpty || currentMesh.indices.isEmpty)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground))
+
+            ZStack {
+                InteractiveSCNView(
+                    scene: scene,
+                    pointOfView: eye,
+                    allowCameraControl: !(mode == .lasso && lassoDrawing),
+                    proxy: scnProxy
+                )
+
+                if mode == .lasso && lassoDrawing {
+                    Canvas { ctx, _ in
+                        guard lassoPoints.count >= 2 else { return }
+                        var path = Path()
+                        path.addLines(lassoPoints)
+                        if lassoPoints.count >= 3 { path.closeSubpath() }
+                        ctx.fill(path, with: .color(Color.red.opacity(0.24)))
+                        ctx.stroke(path, with: .color(Color.red), lineWidth: 2.2)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { val in
+                                if lassoPoints.isEmpty {
+                                    lassoPoints.append(val.startLocation)
+                                }
+                                if let last = lassoPoints.last {
+                                    let d = hypot(val.location.x - last.x, val.location.y - last.y)
+                                    if d >= 4.0 { lassoPoints.append(val.location) }
+                                }
+                            }
+                            .onEnded { _ in
+                                applyLassoErase()
+                            }
+                    )
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .padding(18)
+                        .background(Color.black.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .tint(.white)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            Text(statusText.isEmpty
+                 ? "\(currentMesh.indices.count / 3) mặt • \(currentMesh.vertices.count) đỉnh"
+                 : statusText)
+                .font(.caption.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal)
+
+            Picker("Công cụ", selection: $mode) {
+                ForEach(TrimToolMode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+
+            Group {
+                switch mode {
+                case .floor:
+                    VStack(spacing: 8) {
+                        if detectedPlane != nil {
+                            HStack(spacing: 8) {
+                                Text("\(Int(planeOffsetMM)) mm")
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 48, alignment: .leading)
+                                Slider(value: $planeOffsetMM, in: -15...25, step: 0.5)
+                                Toggle("Đảo", isOn: $invertPlane)
+                                    .toggleStyle(.button)
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 12) {
+                                Button("Tìm lại") { detectFloor() }
+                                    .buttonStyle(.bordered)
+                                Button("Cắt vùng đỏ", role: .destructive) { applyFloorCut() }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                            }
+                        } else {
+                            Button("Tìm mặt bàn tự động") { detectFloor() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                        }
+                    }
+
+                case .lasso:
+                    VStack(spacing: 6) {
+                        Text(lassoDrawing
+                             ? "Vẽ 1 vòng ngón tay bao vùng rác để xóa ngay"
+                             : "Xoay mô hình tách riêng phần rác, sau đó bật Khoanh xóa")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Button(lassoDrawing ? "Chuyển sang Xoay" : "Bật Khoanh xóa") {
+                                lassoPoints = []
+                                lassoDrawing.toggle()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(lassoDrawing ? .orange : .blue)
+                            .controlSize(.large)
+                        }
+                    }
+
+                case .islands:
+                    VStack(spacing: 6) {
+                        Text("Tự động loại bỏ các cụm lưới vụn rời khỏi vật thể chính")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("Xóa mảnh rác rời") { applyRemoveIslands() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                    }
+                }
+            }
+            .padding(.horizontal)
+            .disabled(isBusy)
+        }
+        .padding(.bottom, 8)
+        .onAppear { setupScene() }
+        .onChange(of: mode) { next in
+            lassoPoints = []
+            lassoDrawing = false
+            if next != .floor {
+                refreshGeometry(cutMask: nil)
+            } else if detectedPlane != nil {
+                updateFloorPreview()
+            }
+        }
+        .onChange(of: planeOffsetMM) { _ in
+            if mode == .floor && detectedPlane != nil { updateFloorPreview() }
+        }
+        .onChange(of: invertPlane) { _ in
+            if mode == .floor && detectedPlane != nil { updateFloorPreview() }
+        }
+        .confirmationDialog("Lưu thay đổi cắt lưới?", isPresented: $showSaveChoice, titleVisibility: .visible) {
+            Button("Lưu đè file gốc") { saveOverwrite() }
+            Button("Lưu thành bản mới") { saveAsCopy() }
+            Button("Hủy", role: .cancel) {}
+        }
+    }
+
+    private func setupScene() {
+        let built = makeStudioScene()
+        let newScene = built.0
+        let newEye = built.1
+        let node = SCNNode()
+        newScene.rootNode.addChildNode(node)
+
+        let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
+        centerScn = bounds.centerScn
+        newEye.position = SCNVector3(0, 0, bounds.eyeZ)
+
+        scene = newScene
+        eye = newEye
+        meshNode = node
+        refreshGeometry(cutMask: nil)
+    }
+
+    private func refreshGeometry(cutMask: [Bool]?) {
+        let geo: SCNGeometry?
+        if let cutMask {
+            geo = MeshTrimEngine.makeCutPreviewGeometry(mesh: currentMesh, cutVertexMask: cutMask, flip: meshFlip, offset: -centerScn)
+        } else {
+            geo = MeshTrimEngine.makeColoredGeometry(
+                mesh: currentMesh,
+                color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1.0),
+                flip: meshFlip,
+                offset: -centerScn
+            )
+        }
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0
+        meshNode.geometry = geo
+        SCNTransaction.commit()
+    }
+
+    private func pushUndo(_ snapshot: MeshData) {
+        undoStack.append(snapshot)
+        if undoStack.count > 8 { undoStack.removeFirst() }
+    }
+
+    private func performUndo() {
+        guard let prev = undoStack.popLast() else { return }
+        currentMesh = prev
+        detectedPlane = nil
+        refreshGeometry(cutMask: nil)
+        statusText = "Đã hoàn tác • \(currentMesh.indices.count / 3) mặt"
+    }
+
+    private func detectFloor() {
+        let meshCopy = currentMesh
+        isBusy = true
+        statusText = "Đang tìm mặt phẳng lớn nhất..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let plane = MeshTrimEngine.detectDominantPlane(in: meshCopy)
+            DispatchQueue.main.async {
+                isBusy = false
+                if let plane {
+                    detectedPlane = plane
+                    planeOffsetMM = 2.0
+                    invertPlane = false
+                    updateFloorPreview()
+                    statusText = String(format: "Đã tìm thấy mặt bàn (%.0f%% điểm) • Kéo thanh chỉnh cao độ", plane.inlierRatio * 100)
+                } else {
+                    statusText = "Không thấy mặt phẳng rõ ràng"
+                }
+            }
+        }
+    }
+
+    private func updateFloorPreview() {
+        guard let plane = detectedPlane else { return }
+        let mask = MeshTrimEngine.planeCutVertexMask(
+            mesh: currentMesh,
+            plane: plane,
+            offsetMeters: planeOffsetMM / 1000.0,
+            invert: invertPlane
+        )
+        refreshGeometry(cutMask: mask)
+    }
+
+    private func applyFloorCut() {
+        guard let plane = detectedPlane else { return }
+        let before = currentMesh
+        let offsetM = planeOffsetMM / 1000.0
+        let inv = invertPlane
+        isBusy = true
+        statusText = "Đang cắt mặt bàn..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cutMask = MeshTrimEngine.planeCutVertexMask(mesh: before, plane: plane, offsetMeters: offsetM, invert: inv)
+            let keepMask = cutMask.map { !$0 }
+            let trimmed = MeshTrimEngine.applyVertexKeepMask(mesh: before, keepVertex: keepMask, removeIslands: true)
+            DispatchQueue.main.async {
+                isBusy = false
+                guard !trimmed.indices.isEmpty else {
+                    statusText = "Không thể cắt hết toàn bộ vật thể"
+                    return
+                }
+                pushUndo(before)
+                currentMesh = trimmed
+                detectedPlane = nil
+                let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
+                centerScn = bounds.centerScn
+                refreshGeometry(cutMask: nil)
+                statusText = "Đã cắt xong • Còn \(currentMesh.indices.count / 3) mặt"
+            }
+        }
+    }
+
+    private func applyLassoErase() {
+        let poly = lassoPoints
+        lassoPoints = []
+        guard poly.count >= 3 else { return }
+
+        let triCount = currentMesh.indices.count / 3
+        guard triCount > 0 else { return }
+
+        // Chiếu tâm từng tam giác sang tọa độ 2D trên main thread (SceneKit projectPoint)
+        var keepTri = [Bool](repeating: true, count: triCount)
+        var removed = 0
+        for t in 0..<triCount {
+            let k = t * 3
+            let v0 = currentMesh.vertices[Int(currentMesh.indices[k])]
+            let v1 = currentMesh.vertices[Int(currentMesh.indices[k + 1])]
+            let v2 = currentMesh.vertices[Int(currentMesh.indices[k + 2])]
+            let cScn = meshFlip((v0 + v1 + v2) / 3.0) - centerScn
+            if let pt2D = scnProxy.projectPoint(cScn), MeshTrimEngine.pointInPolygon2D(pt2D, polygon: poly) {
+                keepTri[t] = false
+                removed += 1
+            }
+        }
+
+        guard removed > 0 else {
+            statusText = "Không có tam giác nào trong vùng khoanh"
+            return
+        }
+        guard removed < triCount else {
+            statusText = "Không thể xóa toàn bộ mô hình"
+            return
+        }
+
+        let before = currentMesh
+        isBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cleaned = MeshTrimEngine.applyTriangleKeepMask(mesh: before, keepTriangle: keepTri, removeIslands: true)
+            DispatchQueue.main.async {
+                isBusy = false
+                guard !cleaned.indices.isEmpty else {
+                    statusText = "Không thể xóa toàn bộ mô hình"
+                    return
+                }
+                pushUndo(before)
+                currentMesh = cleaned
+                refreshGeometry(cutMask: nil)
+                statusText = "Đã xóa \(removed) mặt • Còn \(currentMesh.indices.count / 3) mặt"
+            }
+        }
+    }
+
+    private func applyRemoveIslands() {
+        let before = currentMesh
+        let oldTris = before.indices.count / 3
+        isBusy = true
+        statusText = "Đang dọn mảnh vụn..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cleaned = TSDFMesher.removeSmallIslands(before)
+            DispatchQueue.main.async {
+                isBusy = false
+                let diff = oldTris - (cleaned.indices.count / 3)
+                guard diff > 0 else {
+                    statusText = "Không còn mảnh rác rời nào"
+                    return
+                }
+                pushUndo(before)
+                currentMesh = cleaned
+                refreshGeometry(cutMask: nil)
+                statusText = "Đã dọn \(diff) mặt rác • Còn \(cleaned.indices.count / 3) mặt"
+            }
+        }
+    }
+
+    private func saveOverwrite() {
+        isBusy = true
+        store.updateScan(id: record.id, mesh: currentMesh) { updated in
+            isBusy = false
+            onSaved(updated ?? record)
+        }
+    }
+
+    private func saveAsCopy() {
+        isBusy = true
+        store.saveScan(mesh: currentMesh, modeSummary: record.modeSummary, customName: "\(record.name) (Cắt)") { created in
+            isBusy = false
+            onSaved(created)
+        }
+    }
+}
+
+// MARK: - Semi-Auto 2-4 Scan Merge (3-Point Picking -> Auto ICP -> TSDF Re-Fusion)
+
+private enum MergeStep {
+    case select
+    case pick
+    case preview
+    case fusing
+}
+
+private enum MergeResolution: String, CaseIterable {
+    case fine = "Mịn 1.0mm"
+    case medium = "Vừa 1.35mm"
+    case coarse = "Lớn 1.8mm"
+
+    var voxelSize: Float {
+        switch self {
+        case .fine: return 0.0010
+        case .medium: return 0.00135
+        case .coarse: return 0.0018
+        }
+    }
+}
+
+struct MeshMergeView: View {
+    @ObservedObject var store: ScanLibraryStore
+    let onClose: () -> Void
+    let onMergedSaved: (SavedScanRecord) -> Void
+
+    private static let pickColors: [UIColor] = [.systemRed, .systemYellow, .systemPurple, .systemOrange]
+    private static let pickColorNames = ["Đỏ", "Vàng", "Tím", "Cam"]
+    private static let slotLabels = ["Gốc A", "Ghép B", "Ghép C", "Ghép D"]
+
+    @State private var step: MergeStep = .select
+    @State private var selectedIDs: [String] = []
+
+    @State private var alignedItems: [(record: SavedScanRecord, mesh: MeshData, transform: simd_float4x4)] = []
+    @State private var queueIndex = 1
+    @State private var queueRecords: [SavedScanRecord] = []
+    @State private var currentSrcMesh: MeshData?
+    @State private var candidateResult: AlignmentResult?
+
+    @State private var pickMode = false
+    @State private var pickedBasePts: [SIMD3<Float>] = []
+    @State private var pickedSrcPts: [SIMD3<Float>] = []
+
+    @State private var baseScene = SCNScene()
+    @State private var baseEye = SCNNode()
+    @State private var baseRootNode = SCNNode()
+    @State private var baseMarkersNode = SCNNode()
+    @State private var baseCenterScn = SIMD3<Float>()
+
+    @State private var srcScene = SCNScene()
+    @State private var srcEye = SCNNode()
+    @State private var srcMeshNode = SCNNode()
+    @State private var srcMarkersNode = SCNNode()
+    @State private var srcCenterScn = SIMD3<Float>()
+
+    @State private var previewScene = SCNScene()
+    @State private var previewEye = SCNNode()
+
+    @State private var resolution: MergeResolution = .medium
+    @State private var isBusy = false
+    @State private var statusText = ""
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button(step == .select ? "Đóng" : "Hủy", action: onClose)
+                    .disabled(step == .fusing)
+                Spacer()
+                Text(headerTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Color.clear.frame(width: 44, height: 1)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground))
+
+            switch step {
+            case .select:
+                selectView
+            case .pick:
+                pickView
+            case .preview:
+                previewView
+            case .fusing:
+                fusingView
+            }
+        }
+        .padding(.bottom, 8)
+    }
+
+    private var headerTitle: String {
+        switch step {
+        case .select: return "Chọn 2–4 bản quét để ghép"
+        case .pick: return "Chấm điểm (\(queueIndex)/\(max(1, queueRecords.count - 1)))"
+        case .preview: return "Kiểm tra khớp"
+        case .fusing: return "Đang hòa lưới TSDF"
+        }
+    }
+
+    private var selectView: some View {
+        VStack(spacing: 10) {
+            Text("Chạm theo thứ tự: mẫu đầu là Gốc A (xanh lá), các mẫu tiếp theo (tối đa 3) sẽ ghép lần lượt vào A.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal)
+
+            List(store.records) { rec in
+                let idx = selectedIDs.firstIndex(of: rec.id)
+                Button {
+                    toggleSelect(rec.id)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(idx == 0 ? Color.green : (idx != nil ? Color.blue : Color(.tertiarySystemFill)))
+                                .frame(width: 58, height: 32)
+                            Text(idx.map { Self.slotLabels[$0] } ?? "Chọn")
+                                .font(.caption2.bold())
+                                .foregroundStyle(idx != nil ? .white : .secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rec.name)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(rec.triangleCount) mặt • \(rec.modeSummary)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            .listStyle(.plain)
+
+            Button("Bắt đầu ghép (\(selectedIDs.count) mẫu)") {
+                startMergeSession()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(selectedIDs.count < 2 || isBusy)
+            .padding(.horizontal)
+        }
+    }
+
+    private var pickView: some View {
+        VStack(spacing: 6) {
+            VStack(spacing: 2) {
+                HStack {
+                    Text("GỐC A (xanh lá) • \(pickedBasePts.count) điểm")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.green)
+                    Spacer()
+                    Button("Xóa điểm A") {
+                        pickedBasePts.removeAll()
+                        rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseEye.position.z))
+                    }
+                    .font(.caption2)
+                    .disabled(pickedBasePts.isEmpty)
+                }
+                .padding(.horizontal, 12)
+
+                InteractiveSCNView(
+                    scene: baseScene,
+                    pointOfView: baseEye,
+                    allowCameraControl: !pickMode,
+                    onTapWorld: pickMode ? { worldPt in handlePickBase(worldPt) } : nil
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(pickMode ? 0.85 : 0.3), lineWidth: 1.5))
+                .padding(.horizontal, 6)
+            }
+
+            VStack(spacing: 2) {
+                HStack {
+                    let srcName = queueIndex < queueRecords.count ? queueRecords[queueIndex].name : "B"
+                    Text("\(srcName) (xanh dương) • \(pickedSrcPts.count) điểm")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Xóa điểm B") {
+                        pickedSrcPts.removeAll()
+                        rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcEye.position.z))
+                    }
+                    .font(.caption2)
+                    .disabled(pickedSrcPts.isEmpty)
+                }
+                .padding(.horizontal, 12)
+
+                InteractiveSCNView(
+                    scene: srcScene,
+                    pointOfView: srcEye,
+                    allowCameraControl: !pickMode,
+                    onTapWorld: pickMode ? { worldPt in handlePickSrc(worldPt) } : nil
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.blue.opacity(pickMode ? 0.85 : 0.3), lineWidth: 1.5))
+                .padding(.horizontal, 6)
+            }
+
+            Text(statusText.isEmpty ? "Chấm >= 3 cặp điểm tương ứng (cùng thứ tự màu Đỏ → Vàng → Tím)" : statusText)
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal)
+
+            HStack(spacing: 10) {
+                Button(pickMode ? "Xoay mô hình" : "Chấm điểm (1-2-3)") {
+                    pickMode.toggle()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(pickMode ? .orange : .blue)
+
+                Button {
+                    runAlignmentICP()
+                } label: {
+                    if isBusy {
+                        ProgressView().padding(.horizontal, 8)
+                    } else {
+                        Text("Khớp tự động (ICP)")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(isBusy || pickedBasePts.count < 3 || pickedBasePts.count != pickedSrcPts.count)
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private var previewView: some View {
+        VStack(spacing: 8) {
+            InteractiveSCNView(
+                scene: previewScene,
+                pointOfView: previewEye,
+                allowCameraControl: true
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            if let res = candidateResult {
+                Text(String(format: "Sai số RMS: %.2f mm • Khớp %.0f%% (%d cặp điểm)", res.rmsMM, res.inlierRatio * 100, res.pairCount))
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(res.rmsMM < 1.2 ? .green : .orange)
+            }
+
+            let isLast = (queueIndex + 1 >= queueRecords.count)
+            if isLast {
+                Picker("Độ mịn hòa lưới", selection: $resolution) {
+                    ForEach(MergeResolution.allCases, id: \.self) { r in
+                        Text(r.rawValue).tag(r)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+            }
+
+            HStack(spacing: 12) {
+                Button("Chấm lại") {
+                    pickedBasePts.removeAll()
+                    pickedSrcPts.removeAll()
+                    candidateResult = nil
+                    setupPickScenes()
+                    step = .pick
+                }
+                .buttonStyle(.bordered)
+
+                Button(isLast ? "Hòa lưới & Lưu" : "Xác nhận & ghép mẫu tiếp") {
+                    confirmCurrentAlignment()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private var fusingView: some View {
+        VStack(spacing: 16) {
+            Spacer()
+            ProgressView()
+                .scaleEffect(1.5)
+            Text("Đang hòa lưới Sparse TSDF (\(alignedItems.count) bản quét)...")
+                .font(.headline)
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    private func toggleSelect(_ id: String) {
+        if let i = selectedIDs.firstIndex(of: id) {
+            selectedIDs.remove(at: i)
+        } else if selectedIDs.count < 4 {
+            selectedIDs.append(id)
+        }
+    }
+
+    private func startMergeSession() {
+        let recs = selectedIDs.compactMap { id in store.records.first(where: { $0.id == id }) }
+        guard recs.count >= 2 else { return }
+        queueRecords = recs
+        alignedItems = []
+        queueIndex = 1
+        isBusy = true
+        statusText = "Đang tải mẫu gốc..."
+
+        store.loadMesh(for: recs[0]) { baseMesh in
+            guard let baseMesh, !baseMesh.vertices.isEmpty else {
+                isBusy = false
+                statusText = "Lỗi đọc mẫu gốc"
+                return
+            }
+            alignedItems = [(recs[0], baseMesh, matrix_identity_float4x4)]
+            loadNextSourceAndEnterPick()
+        }
+    }
+
+    private func loadNextSourceAndEnterPick() {
+        guard queueIndex < queueRecords.count else {
+            runFinalFusion()
+            return
+        }
+        let rec = queueRecords[queueIndex]
+        isBusy = true
+        store.loadMesh(for: rec) { mesh in
+            isBusy = false
+            guard let mesh, !mesh.vertices.isEmpty else {
+                statusText = "Lỗi đọc \(rec.name)"
+                return
+            }
+            currentSrcMesh = mesh
+            pickedBasePts = []
+            pickedSrcPts = []
+            pickMode = false
+            candidateResult = nil
+            statusText = ""
+            setupPickScenes()
+            step = .pick
+        }
+    }
+
+    private func setupPickScenes() {
+        // Build accumulated base scene in A's coordinate frame
+        var allBasePts: [SIMD3<Float>] = []
+        for item in alignedItems {
+            let strideStep = max(1, item.mesh.vertices.count / 4000)
+            for i in stride(from: 0, to: item.mesh.vertices.count, by: strideStep) {
+                let p4 = item.transform * SIMD4<Float>(item.mesh.vertices[i], 1)
+                allBasePts.append(SIMD3<Float>(p4.x, p4.y, p4.z))
+            }
+        }
+        let bBounds = computeBoundsCenterAndEyeZ(allBasePts)
+        baseCenterScn = bBounds.centerScn
+
+        let bScenePair = makeStudioScene(eyePosition: SCNVector3(0, 0, bBounds.eyeZ))
+        let bRoot = SCNNode()
+        let bMarkers = SCNNode()
+        bScenePair.0.rootNode.addChildNode(bRoot)
+        bScenePair.0.rootNode.addChildNode(bMarkers)
+
+        for item in alignedItems {
+            let xfMesh = applyTransform(item.mesh, transform: item.transform)
+            if let geo = MeshTrimEngine.makeColoredGeometry(
+                mesh: xfMesh,
+                color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1.0),
+                flip: meshFlip,
+                offset: -bBounds.centerScn
+            ) {
+                bRoot.addChildNode(SCNNode(geometry: geo))
+            }
+        }
+        baseScene = bScenePair.0
+        baseEye = bScenePair.1
+        baseRootNode = bRoot
+        baseMarkersNode = bMarkers
+
+        // Build current source scene
+        guard let srcMesh = currentSrcMesh else { return }
+        let sBounds = computeBoundsCenterAndEyeZ(srcMesh.vertices)
+        srcCenterScn = sBounds.centerScn
+
+        let sScenePair = makeStudioScene(eyePosition: SCNVector3(0, 0, sBounds.eyeZ))
+        let sNode = SCNNode()
+        let sMarkers = SCNNode()
+        sNode.geometry = MeshTrimEngine.makeColoredGeometry(
+            mesh: srcMesh,
+            color: UIColor(red: 0.22, green: 0.56, blue: 0.96, alpha: 1.0),
+            flip: meshFlip,
+            offset: -sBounds.centerScn
+        )
+        sScenePair.0.rootNode.addChildNode(sNode)
+        sScenePair.0.rootNode.addChildNode(sMarkers)
+
+        srcScene = sScenePair.0
+        srcEye = sScenePair.1
+        srcMeshNode = sNode
+        srcMarkersNode = sMarkers
+    }
+
+    private func markerRadius(for center: SIMD3<Float>, eyeZ: Float) -> CGFloat {
+        CGFloat(max(0.0022, min(0.012, eyeZ * 0.012)))
+    }
+
+    private func handlePickBase(_ worldPt: SCNVector3) {
+        guard pickedBasePts.count < 4 else { return }
+        let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + baseCenterScn)
+        pickedBasePts.append(orig)
+        rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseEye.position.z))
+        let colorName = Self.pickColorNames[pickedBasePts.count - 1]
+        statusText = "Đã chấm Gốc A #\(pickedBasePts.count) (\(colorName))"
+    }
+
+    private func handlePickSrc(_ worldPt: SCNVector3) {
+        guard pickedSrcPts.count < 4 else { return }
+        let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + srcCenterScn)
+        pickedSrcPts.append(orig)
+        rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcEye.position.z))
+        let colorName = Self.pickColorNames[pickedSrcPts.count - 1]
+        statusText = "Đã chấm Mẫu B #\(pickedSrcPts.count) (\(colorName))"
+    }
+
+    private func rebuildMarkerSpheres(node: SCNNode, pts: [SIMD3<Float>], center: SIMD3<Float>, radius: CGFloat) {
+        for c in node.childNodes { c.removeFromParentNode() }
+        for (i, p) in pts.enumerated() {
+            let sp = meshFlip(p) - center
+            let color = Self.pickColors[i % Self.pickColors.count]
+            node.addChildNode(makeSphereMarkerNode(atScnPos: SCNVector3(sp.x, sp.y, sp.z), color: color, radius: radius))
+        }
+    }
+
+    private func applyTransform(_ mesh: MeshData, transform xf: simd_float4x4) -> MeshData {
+        var outV: [SIMD3<Float>] = []
+        outV.reserveCapacity(mesh.vertices.count)
+        var outN: [SIMD3<Float>] = []
+        outN.reserveCapacity(mesh.normals.count)
+        for i in 0..<mesh.vertices.count {
+            let p4 = xf * SIMD4<Float>(mesh.vertices[i], 1)
+            outV.append(SIMD3<Float>(p4.x, p4.y, p4.z))
+            let rawN = i < mesh.normals.count ? mesh.normals[i] : SIMD3<Float>(0, 0, 1)
+            let n4 = xf * SIMD4<Float>(rawN, 0)
+            outN.append(SIMD3<Float>(n4.x, n4.y, n4.z))
+        }
+        return MeshData(vertices: outV, normals: outN, indices: mesh.indices)
+    }
+
+    private func buildCombinedTargetMesh() -> MeshData {
+        var outV: [SIMD3<Float>] = []
+        var outN: [SIMD3<Float>] = []
+        var outI: [Int32] = []
+        for item in alignedItems {
+            let baseOffset = Int32(outV.count)
+            let xf = item.transform
+            for i in 0..<item.mesh.vertices.count {
+                let p4 = xf * SIMD4<Float>(item.mesh.vertices[i], 1)
+                outV.append(SIMD3<Float>(p4.x, p4.y, p4.z))
+                let rawN = i < item.mesh.normals.count ? item.mesh.normals[i] : SIMD3<Float>(0, 0, 1)
+                let n4 = xf * SIMD4<Float>(rawN, 0)
+                outN.append(SIMD3<Float>(n4.x, n4.y, n4.z))
+            }
+            for idx in item.mesh.indices {
+                outI.append(idx + baseOffset)
+            }
+        }
+        return MeshData(vertices: outV, normals: outN, indices: outI)
+    }
+
+    private func runAlignmentICP() {
+        guard let srcMesh = currentSrcMesh,
+              pickedBasePts.count >= 3,
+              pickedBasePts.count == pickedSrcPts.count else { return }
+
+        guard let initXF = MeshAlignEngine.solveRigidFromPoints(src: pickedSrcPts, dst: pickedBasePts) else {
+            statusText = "3 điểm gần thẳng hàng quá — hãy chấm lại rộng hơn"
+            return
+        }
+
+        let targetMesh = buildCombinedTargetMesh()
+        isBusy = true
+        statusText = "Đang chạy Point-to-Plane ICP..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = MeshAlignEngine.refineICP(source: srcMesh, target: targetMesh, initTransform: initXF)
+                ?? AlignmentResult(transform: initXF, rmsMM: 99.0, inlierRatio: 0, pairCount: 0)
+            DispatchQueue.main.async {
+                isBusy = false
+                candidateResult = res
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+                step = .preview
+            }
+        }
+    }
+
+    private func buildPreviewScene(alignedSource: MeshData, transform xf: simd_float4x4) {
+        let srcWorld = applyTransform(alignedSource, transform: xf)
+        var allPts: [SIMD3<Float>] = []
+        for item in alignedItems {
+            let st = max(1, item.mesh.vertices.count / 3000)
+            for i in stride(from: 0, to: item.mesh.vertices.count, by: st) {
+                let p4 = item.transform * SIMD4<Float>(item.mesh.vertices[i], 1)
+                allPts.append(SIMD3<Float>(p4.x, p4.y, p4.z))
+            }
+        }
+        let stSrc = max(1, srcWorld.vertices.count / 3000)
+        for i in stride(from: 0, to: srcWorld.vertices.count, by: stSrc) {
+            allPts.append(srcWorld.vertices[i])
+        }
+        let bounds = computeBoundsCenterAndEyeZ(allPts)
+        let pair = makeStudioScene(eyePosition: SCNVector3(0, 0, bounds.eyeZ))
+
+        for item in alignedItems {
+            let xfm = applyTransform(item.mesh, transform: item.transform)
+            if let geo = MeshTrimEngine.makeColoredGeometry(
+                mesh: xfm,
+                color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1.0),
+                flip: meshFlip,
+                offset: -bounds.centerScn
+            ) {
+                pair.0.rootNode.addChildNode(SCNNode(geometry: geo))
+            }
+        }
+        if let geoSrc = MeshTrimEngine.makeColoredGeometry(
+            mesh: srcWorld,
+            color: UIColor(red: 0.22, green: 0.56, blue: 0.96, alpha: 1.0),
+            flip: meshFlip,
+            offset: -bounds.centerScn
+        ) {
+            pair.0.rootNode.addChildNode(SCNNode(geometry: geoSrc))
+        }
+
+        previewScene = pair.0
+        previewEye = pair.1
+    }
+
+    private func confirmCurrentAlignment() {
+        guard let srcMesh = currentSrcMesh, let res = candidateResult else { return }
+        alignedItems.append((queueRecords[queueIndex], srcMesh, res.transform))
+        queueIndex += 1
+        candidateResult = nil
+        if queueIndex < queueRecords.count {
+            loadNextSourceAndEnterPick()
+        } else {
+            runFinalFusion()
+        }
+    }
+
+    private func runFinalFusion() {
+        let itemsToFuse = alignedItems.map { (mesh: $0.mesh, transform: $0.transform) }
+        let voxel = resolution.voxelSize
+        let count = alignedItems.count
+        let modeSummary = "Merged \(count) mẫu • \(resolution.rawValue)"
+        let df = DateFormatter()
+        df.dateFormat = "dd/MM HH:mm"
+        let outName = "Merged \(df.string(from: Date()))"
+
+        step = .fusing
+        statusText = "Giữ nguyên các file gốc, tạo file hợp nhất mới..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let merged = MeshMergeEngine.fuseMeshes(itemsToFuse, voxelSize: voxel)
+            DispatchQueue.main.async {
+                guard !merged.vertices.isEmpty else {
+                    statusText = "Không thể hòa lưới (vui lòng kiểm tra lại căn chỉnh)"
+                    step = .select
+                    return
+                }
+                store.saveScan(mesh: merged, modeSummary: modeSummary, customName: outName) { saved in
+                    if let saved {
+                        onMergedSaved(saved)
+                    } else {
+                        onClose()
+                    }
+                }
+            }
+        }
+    }
+}

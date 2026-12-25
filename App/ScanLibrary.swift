@@ -236,7 +236,7 @@ final class ScanLibraryStore: ObservableObject {
         try? data.write(to: indexURL, options: .atomic)
     }
 
-    func saveScan(mesh: MeshData, modeSummary: String, completion: ((SavedScanRecord?) -> Void)? = nil) {
+    func saveScan(mesh: MeshData, modeSummary: String, customName: String? = nil, completion: ((SavedScanRecord?) -> Void)? = nil) {
         let vCount = mesh.vertices.count
         let triCount = mesh.indices.count / 3
         guard vCount > 0 else {
@@ -245,7 +245,8 @@ final class ScanLibraryStore: ObservableObject {
         }
         let id = UUID().uuidString
         let now = Date()
-        let name = "Scan \(Self.nameFormatter.string(from: now))"
+        let trimmedCustom = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = trimmedCustom.isEmpty ? "Scan \(Self.nameFormatter.string(from: now))" : trimmedCustom
         let url = meshURL(for: id)
         let dir = libraryDir
 
@@ -267,6 +268,42 @@ final class ScanLibraryStore: ObservableObject {
                     self.records.insert(record, at: 0)
                     self.persistIndex(self.records)
                     completion?(record)
+                }
+            } catch {
+                Task { @MainActor in
+                    completion?(nil)
+                }
+            }
+        }
+    }
+
+    func updateScan(id: String, mesh: MeshData, completion: ((SavedScanRecord?) -> Void)? = nil) {
+        let vCount = mesh.vertices.count
+        let triCount = mesh.indices.count / 3
+        guard vCount > 0, let existing = records.first(where: { $0.id == id }) else {
+            completion?(nil)
+            return
+        }
+        let url = meshURL(for: id)
+        ioQueue.async {
+            do {
+                let encoded = BinaryS3DCodec.encode(mesh)
+                try encoded.write(to: url, options: .atomic)
+                let updated = SavedScanRecord(
+                    id: existing.id,
+                    name: existing.name,
+                    createdAt: existing.createdAt,
+                    vertexCount: vCount,
+                    triangleCount: triCount,
+                    modeSummary: existing.modeSummary,
+                    fileSizeBytes: Int64(encoded.count)
+                )
+                Task { @MainActor in
+                    if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                        self.records[idx] = updated
+                        self.persistIndex(self.records)
+                    }
+                    completion?(updated)
                 }
             } catch {
                 Task { @MainActor in
@@ -334,6 +371,7 @@ struct LocalLibraryView: View {
     let onGoScan: () -> Void
 
     @State private var selectedRecord: SavedScanRecord?
+    @State private var showMerge = false
     @State private var renameTarget: SavedScanRecord?
     @State private var renameText = ""
     @State private var deleteTarget: SavedScanRecord?
@@ -345,13 +383,23 @@ struct LocalLibraryView: View {
     }()
 
     var body: some View {
-        if let rec = selectedRecord,
-           let liveRec = store.records.first(where: { $0.id == rec.id }) {
+        if showMerge {
+            MeshMergeView(
+                store: store,
+                onClose: { showMerge = false },
+                onMergedSaved: { rec in
+                    showMerge = false
+                    selectedRecord = rec
+                }
+            )
+        } else if let rec = selectedRecord,
+                  let liveRec = store.records.first(where: { $0.id == rec.id }) {
             SavedScanDetailView(
                 record: liveRec,
                 store: store,
                 onBack: { selectedRecord = nil },
-                onDeleted: { selectedRecord = nil }
+                onDeleted: { selectedRecord = nil },
+                onSelectRecord: { nextRec in selectedRecord = nextRec }
             )
         } else {
             VStack(spacing: 0) {
@@ -367,11 +415,25 @@ struct LocalLibraryView: View {
                     Text("Local (\(store.records.count))")
                         .font(.headline)
                     Spacer()
-                    Button(action: onGoScan) {
-                        Image(systemName: "viewfinder")
-                            .font(.body.weight(.semibold))
+                    HStack(spacing: 12) {
+                        Button {
+                            showMerge = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "square.on.square.intersection.dashed")
+                                Text("Ghép")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        }
+                        .disabled(store.records.count < 2)
+                        .accessibilityLabel("Ghép nhiều bản quét")
+
+                        Button(action: onGoScan) {
+                            Image(systemName: "viewfinder")
+                                .font(.body.weight(.semibold))
+                        }
+                        .accessibilityLabel("Quét mới")
                     }
-                    .accessibilityLabel("Quét mới")
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 10)
@@ -498,9 +560,12 @@ struct SavedScanDetailView: View {
     @ObservedObject var store: ScanLibraryStore
     let onBack: () -> Void
     let onDeleted: () -> Void
+    let onSelectRecord: (SavedScanRecord) -> Void
 
     @State private var scene = SCNScene()
     @State private var inspectEye = SCNNode()
+    @State private var loadedMesh: MeshData?
+    @State private var showTrim = false
     @State private var isLoading = true
     @State private var loadError = false
     @State private var isExporting = false
@@ -512,6 +577,30 @@ struct SavedScanDetailView: View {
     @State private var confirmDelete = false
 
     var body: some View {
+        if showTrim, let mesh = loadedMesh {
+            MeshTrimView(
+                record: record,
+                initialMesh: mesh,
+                store: store,
+                onDismiss: { showTrim = false },
+                onSaved: { saved in
+                    showTrim = false
+                    if let saved {
+                        if saved.id == record.id {
+                            loadScene()
+                            statusText = "Đã lưu bản cắt • \(saved.triangleCount) mặt"
+                        } else {
+                            onSelectRecord(saved)
+                        }
+                    }
+                }
+            )
+        } else {
+            detailContent
+        }
+    }
+
+    private var detailContent: some View {
         VStack(spacing: 8) {
             HStack {
                 Button(action: onBack) {
@@ -562,7 +651,7 @@ struct SavedScanDetailView: View {
                 .minimumScaleFactor(0.75)
                 .padding(.horizontal)
 
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 Menu {
                     ForEach(Format.allCases, id: \.self) { f in
                         Button(f.rawValue) { runExport(f) }
@@ -571,17 +660,19 @@ struct SavedScanDetailView: View {
                     if isExporting {
                         ProgressView().padding(.horizontal, 12)
                     } else {
-                        Label("Xuất & Chia sẻ", systemImage: "square.and.arrow.up")
+                        Label("Xuất", systemImage: "square.and.arrow.up")
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isLoading || loadError || isExporting)
 
-                Button("Đổi tên") {
-                    renameText = record.name
-                    showRename = true
+                Button {
+                    showTrim = true
+                } label: {
+                    Label("Sửa / Cắt", systemImage: "scissors")
                 }
                 .buttonStyle(.bordered)
+                .disabled(loadedMesh == nil || isLoading || loadError || isExporting)
 
                 Button("Xóa", role: .destructive) {
                     confirmDelete = true
@@ -653,10 +744,12 @@ struct SavedScanDetailView: View {
 
         store.loadMesh(for: record) { mesh in
             guard let mesh, !mesh.vertices.isEmpty else {
+                loadedMesh = nil
                 isLoading = false
                 loadError = true
                 return
             }
+            loadedMesh = mesh
             let flip: (SIMD3<Float>) -> SIMD3<Float> = { SIMD3<Float>($0.x, -$0.y, -$0.z) }
             var sum = SIMD3<Float>()
             for v in mesh.vertices { sum += flip(v) }
