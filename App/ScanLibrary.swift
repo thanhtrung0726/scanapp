@@ -566,6 +566,7 @@ struct SavedScanDetailView: View {
     @State private var inspectEye = SCNNode()
     @State private var loadedMesh: MeshData?
     @State private var showTrim = false
+    @State private var showCADPrep = false
     @State private var isLoading = true
     @State private var loadError = false
     @State private var isExporting = false
@@ -589,6 +590,24 @@ struct SavedScanDetailView: View {
                         if saved.id == record.id {
                             loadScene()
                             statusText = "Đã lưu bản cắt • \(saved.triangleCount) mặt"
+                        } else {
+                            onSelectRecord(saved)
+                        }
+                    }
+                }
+            )
+        } else if showCADPrep, let mesh = loadedMesh {
+            CADPrepView(
+                record: record,
+                initialMesh: mesh,
+                store: store,
+                onDismiss: { showCADPrep = false },
+                onSaved: { saved in
+                    showCADPrep = false
+                    if let saved {
+                        if saved.id == record.id {
+                            loadScene()
+                            statusText = "Đã lưu chuẩn CAD • \(saved.triangleCount) mặt"
                         } else {
                             onSelectRecord(saved)
                         }
@@ -672,6 +691,15 @@ struct SavedScanDetailView: View {
                     Label("Sửa / Cắt", systemImage: "scissors")
                 }
                 .buttonStyle(.bordered)
+                .disabled(loadedMesh == nil || isLoading || loadError || isExporting)
+
+                Button {
+                    showCADPrep = true
+                } label: {
+                    Label("Chuẩn CAD", systemImage: "ruler")
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
                 .disabled(loadedMesh == nil || isLoading || loadError || isExporting)
 
                 Button("Xóa", role: .destructive) {

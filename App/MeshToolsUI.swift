@@ -4,11 +4,11 @@ import UIKit
 import simd
 
 @inline(__always)
-private func meshFlip(_ p: SIMD3<Float>) -> SIMD3<Float> {
+func meshFlip(_ p: SIMD3<Float>) -> SIMD3<Float> {
     SIMD3<Float>(p.x, -p.y, -p.z)
 }
 
-private func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn: SIMD3<Float>, eyeZ: Float) {
+func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn: SIMD3<Float>, eyeZ: Float) {
     var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
     var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
     var validCount = 0
@@ -33,9 +33,9 @@ private func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn:
     return (center, eyeZ)
 }
 
-private let studioBGColor = UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
+let studioBGColor = UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1.0)
 
-private func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -> (SCNScene, SCNNode) {
+func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -> (SCNScene, SCNNode) {
     let scene = SCNScene()
     scene.background.contents = studioBGColor
 
