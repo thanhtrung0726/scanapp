@@ -68,6 +68,11 @@ final class PhysicalMarkerTracker {
     private var wCached = 0
     private var hCached = 0
 
+    // Bảng gamma 0.42 nâng vùng tối (ngược sáng / vật đen) tiệm cận cảm nhận mắt người
+    private static let gammaLUT: [UInt8] = (0..<256).map { i in
+        UInt8(min(255, Int(round(255.0 * pow(Double(i) / 255.0, 0.42)))))
+    }
+
     // 16 hướng tia hướng tâm cho tinh chỉnh sub-pixel
     private static let rayDirs16: [(Float, Float)] = (0..<16).map { k in
         let a = Float(k) * (.pi / 8.0)
@@ -159,7 +164,7 @@ final class PhysicalMarkerTracker {
             for i in 0..<intStride { integral[i] = 0 }
         }
 
-        // 1. Chép ảnh xám đầy đủ (w × h) và dựng bảng tổng tích phân 2D
+        // 1. Chép ảnh xám đầy đủ (w × h) qua LUT nâng vùng tối và dựng bảng tổng tích phân 2D
         for y in 0..<h {
             let vy = min(vh - 1, y * vh / h)
             let srcLine = yPtr.advanced(by: vy * yRow)
@@ -170,7 +175,7 @@ final class PhysicalMarkerTracker {
             var rowSum: Int32 = 0
             for x in 0..<w {
                 let vx = min(vw - 1, x * vw / w)
-                let val = srcLine[vx]
+                let val = Self.gammaLUT[Int(srcLine[vx])]
                 grayFull[gBase + x] = val
                 rowSum += Int32(val)
                 integral[iCur + x + 1] = integral[iPrev + x + 1] + rowSum
@@ -178,29 +183,16 @@ final class PhysicalMarkerTracker {
         }
 
         @inline(__always)
-        func localMean25(_ x: Int, _ y: Int) -> Int {
-            let x0 = x - 12
-            let y0 = y - 12
-            let x1 = x + 13
-            let y1 = y + 13
+        func localMean(_ x: Int, _ y: Int, _ halfR: Int) -> Int {
+            let x0 = max(0, x - halfR)
+            let y0 = max(0, y - halfR)
+            let x1 = min(w, x + halfR + 1)
+            let y1 = min(h, y + halfR + 1)
             let sum = integral[y1 * intStride + x1]
                     - integral[y0 * intStride + x1]
                     - integral[y1 * intStride + x0]
                     + integral[y0 * intStride + x0]
-            return Int(sum) / 625
-        }
-
-        @inline(__always)
-        func localMean15(_ x: Int, _ y: Int) -> Int {
-            let x0 = x - 7
-            let y0 = y - 7
-            let x1 = x + 8
-            let y1 = y + 8
-            let sum = integral[y1 * intStride + x1]
-                    - integral[y0 * intStride + x1]
-                    - integral[y1 * intStride + x0]
-                    + integral[y0 * intStride + x0]
-            return Int(sum) / 225
+            return Int(sum) / max(1, (x1 - x0) * (y1 - y0))
         }
 
         @inline(__always)
@@ -240,7 +232,7 @@ final class PhysicalMarkerTracker {
             return ringStamp
         }
 
-        let margin = 14
+        let margin = 10
         var results: [DetectedPhysicalMarker] = []
         results.reserveCapacity(40)
 
@@ -252,10 +244,10 @@ final class PhysicalMarkerTracker {
                 if (visited[sIdx] & 1) != 0 { continue }
 
                 let g0 = Int(grayFull[sIdx])
-                guard g0 >= 85 else { continue }
-                let lm0 = min(localMean25(sx, sy), localMean15(sx, sy))
+                guard g0 >= 42 else { continue }
+                let lm0 = min(localMean(sx, sy, 24), localMean(sx, sy, 10))
                 let diff0 = g0 - lm0
-                guard diff0 >= 18 else { continue }
+                guard diff0 >= 16 else { continue }
 
                 visited[sIdx] |= 1
                 bfsQueue.removeAll(keepingCapacity: true)
@@ -296,7 +288,7 @@ final class PhysicalMarkerTracker {
                     blobSum += gv
                     blobSumSq += gv * gv
 
-                    if bfsQueue.count >= 2800 { continue }
+                    if bfsQueue.count >= 3600 { continue }
 
                     let nbs = [cur - 1, cur + 1, cur - w, cur + w]
                     for nb in nbs {
@@ -305,20 +297,20 @@ final class PhysicalMarkerTracker {
                         if nx < margin || nx >= w - margin || ny < margin || ny >= h - margin { continue }
                         if (visited[nb] & 1) != 0 { continue }
                         let gn = Int(grayFull[nb])
-                        let lmn = min(localMean25(nx, ny), localMean15(nx, ny))
+                        let lmn = min(localMean(nx, ny, 24), localMean(nx, ny, 10))
                         let dn = gn - lmn
-                        if dn >= 11 {
+                        if dn >= 9 {
                             visited[nb] |= 1
                             bfsQueue.append(nb)
                             if dn > blobPeakDiff { blobPeakDiff = dn }
-                        } else if gn <= g0 - 16 && borderDarkSeeds.count < 32 {
+                        } else if gn <= g0 - 14 && borderDarkSeeds.count < 32 {
                             borderDarkSeeds.append(nb)
                         }
                     }
                 }
 
                 let areaI = bfsQueue.count
-                guard !touchedBorder, areaI >= 12, areaI <= 2600 else { continue }
+                guard !touchedBorder, areaI >= 12, areaI <= 3500 else { continue }
 
                 let iBW = iMaxX - iMinX + 1
                 let iBH = iMaxY - iMinY + 1
@@ -345,11 +337,11 @@ final class PhysicalMarkerTracker {
                 let meanI = Float(blobSum) / Float(areaI)
                 let varI = max(0.0, Float(blobSumSq) / Float(areaI) - meanI * meanI)
                 let stdI = sqrt(varI)
-                guard meanI >= 95.0, stdI < max(26.0, Float(blobPeakDiff) * 0.55) else { continue }
+                guard stdI < max(22.0, Float(blobPeakDiff) * 0.55) else { continue }
 
                 // Stage 2: Xác minh topo vòng đen đồng tâm bao kín lõi (O)
                 let rI = max(2.2, sqrt(Float(areaI) / .pi))
-                let rProbe = rI * 1.35 + 1.0
+                let rProbe = rI * 1.32 + 1.2
                 var probeSamples: [Float] = []
                 probeSamples.reserveCapacity(8)
                 var probeCoords: [Int] = []
@@ -366,10 +358,10 @@ final class PhysicalMarkerTracker {
                 guard probeSamples.count == 8 else { continue }
                 probeSamples.sort()
                 let ringDarkEst = 0.5 * (probeSamples[3] + probeSamples[4])
-                guard meanI - ringDarkEst >= 26.0, ringDarkEst <= 135.0 else { continue }
+                guard meanI - ringDarkEst >= 20.0, ringDarkEst <= 140.0 else { continue }
 
-                let ringThresh = Int(min(meanI - 20.0, ringDarkEst + (meanI - ringDarkEst) * 0.42))
-                let maxRingArea = min(14000, areaI * 8)
+                let ringThresh = Int(min(meanI - 14.0, ringDarkEst + (meanI - ringDarkEst) * 0.42))
+                let maxRingArea = min(18000, areaI * 8)
                 let stamp = nextRingStamp()
 
                 ringQueue.removeAll(keepingCapacity: true)
@@ -453,21 +445,21 @@ final class PhysicalMarkerTracker {
                         let fillTotal = Float(totalArea) / Float(max(1, oBW * oBH))
                         let meanO = Float(oGraySum) / Float(areaO)
 
-                        if centerDist <= Double(max(2.2, 0.38 * rI)),
-                           ratioOI >= 0.55 && ratioOI <= 7.0,
+                        if centerDist <= Double(max(2.5, 0.38 * rI)),
+                           ratioOI >= 0.50 && ratioOI <= 7.5,
                            fillTotal >= 0.54 && fillTotal <= 0.96,
                            oAspect <= 2.45,
-                           (meanI - meanO) >= 28.0 {
+                           (meanI - meanO) >= 22.0 {
                             isConcentric = true
                             acceptedMarker = true
                             ringContrast = meanI - meanO
                         }
                     }
-                } else if oOverflow {
+                } else if oOverflow || oTouchedBorder {
                     // Path B: Fallback chặt khi dán marker vòng đen trên nền vật đen kịt
-                    if areaI >= 18 && meanI >= 115.0 && Float(maxSideI) / Float(minSideI) <= 1.85 &&
-                       axisRatioI <= 1.85 && fillRatioI >= 0.62 && stdI < 22.0 {
-                        let rFallback = rI * 1.45 + 1.0
+                    if areaI >= 16 && Float(maxSideI) / Float(minSideI) <= 2.15 &&
+                       axisRatioI <= 2.15 && fillRatioI >= 0.62 && stdI < 20.0 {
+                        let rFallback = rI * 1.35 + 1.5
                         var fbVals: [Float] = []
                         fbVals.reserveCapacity(8)
                         var fbPass = 0
@@ -477,18 +469,19 @@ final class PhysicalMarkerTracker {
                             guard rx >= 1 && rx < w - 1 && ry >= 1 && ry < h - 1 else { continue }
                             let rv = Float(grayFull[ry * w + rx])
                             fbVals.append(rv)
-                            if meanI - rv >= 42.0 { fbPass += 1 }
+                            if meanI - rv >= 22.0 { fbPass += 1 }
                         }
-                        if fbVals.count == 8 && fbPass == 8 {
+                        if fbVals.count == 8 && fbPass >= 7 {
                             var rSum: Float = 0
                             for v in fbVals { rSum += v }
                             let rMean = rSum / 8.0
                             var rVar: Float = 0
                             for v in fbVals { let d = v - rMean; rVar += d * d }
                             let rStd = sqrt(rVar / 8.0)
-                            if rMean <= 105.0 && rStd < 22.0 {
+                            let fbContrast = meanI - rMean
+                            if rMean <= 130.0 && fbContrast >= 24.0 && rStd < max(16.0, fbContrast * 0.45) {
                                 acceptedMarker = true
-                                ringContrast = meanI - rMean
+                                ringContrast = fbContrast
                             }
                         }
                     }
@@ -540,7 +533,7 @@ final class PhysicalMarkerTracker {
                         s += 0.5
                     }
 
-                    if bestGrad >= 10.0 {
+                    if bestGrad >= 7.0 {
                         var sRefined = bestS
                         let denom = bestPrevG - 2.0 * bestGrad + bestNextG
                         if abs(denom) > 1e-4 {
@@ -683,7 +676,7 @@ final class PhysicalMarkerTracker {
                 w: w, h: h, margin: margin, lo: lo, hi: hi,
                 rayLUTX: rayLUTX, rayLUTY: rayLUTY,
                 sampleDepth: sampleFullDepth,
-                localMean25: localMean25,
+                localMean25: { localMean($0, $1, 12) },
                 results: &results
             )
         }

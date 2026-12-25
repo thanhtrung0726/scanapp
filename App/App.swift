@@ -1114,8 +1114,16 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             .filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat32 }
             .max { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
                  < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }
-        if let best = best, (try? dev.lockForConfiguration()) != nil {
-            dev.activeDepthDataFormat = best
+        if (try? dev.lockForConfiguration()) != nil {
+            if let best = best {
+                dev.activeDepthDataFormat = best
+            }
+            if dev.isExposurePointOfInterestSupported {
+                dev.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                if dev.isExposureModeSupported(.continuousAutoExposure) {
+                    dev.exposureMode = .continuousAutoExposure
+                }
+            }
             dev.unlockForConfiguration()
         }
 
