@@ -323,9 +323,11 @@ struct ContentView: View {
                 .foregroundStyle(s.phase == .scanning ? .white : .primary)
                 .background(
                     s.phase == .scanning
-                        ? (s.isRecording
-                            ? Color.green.opacity(0.85)
-                            : (!s.hasStartedFirstShot ? Color.blue.opacity(0.85) : (s.isTrackingLocked ? Color.green.opacity(0.80) : Color.orange.opacity(0.90))))
+                        ? (s.isMarkerPreScan
+                            ? Color.purple.opacity(0.88)
+                            : (s.isRecording
+                                ? Color.green.opacity(0.85)
+                                : (!s.hasStartedFirstShot ? Color.blue.opacity(0.85) : (s.isTrackingLocked ? Color.green.opacity(0.80) : Color.orange.opacity(0.90)))))
                         : Color.clear
                 )
                 .clipShape(Capsule())
@@ -375,6 +377,11 @@ struct ContentView: View {
                             Toggle("Gương 45° (Lật ngang + Gyro)", isOn: $s.mirror45)
                                 .font(.caption)
 
+                            if s.markerMode == .marker {
+                                Toggle("Quét khung Marker trước (Khóa cứng)", isOn: $s.preScanMarkers)
+                                    .font(.caption)
+                            }
+
                             Text(s.modeDescription)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -398,20 +405,38 @@ struct ContentView: View {
                 }
 
             case .scanning:
-                HStack(spacing: 12) {
-                    Button(s.isRecording ? "Tạm dừng (-)" : "Bắn tia (-)") {
-                        s.toggleRecording()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(s.isRecording ? .orange : (!s.hasStartedFirstShot ? .blue : (s.isTrackingLocked ? .green : .orange)))
-                    .controlSize(.large)
-
-                    Button("Hoàn tất (+)") { s.stopScan() }
+                if s.isMarkerPreScan {
+                    HStack(spacing: 12) {
+                        Button("Khóa khung (\(s.lockedPhysicalMarkerCount) mốc) (-)") {
+                            s.lockMarkerFramework()
+                        }
                         .buttonStyle(.borderedProminent)
-                        .tint(.red)
+                        .tint(.green)
                         .controlSize(.large)
+                        .disabled(s.lockedPhysicalMarkerCount < 3)
+
+                        Button("Hủy (+)") { s.reset() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.large)
+                    }
+                    .padding(.horizontal)
+                } else {
+                    HStack(spacing: 12) {
+                        Button(s.isRecording ? "Tạm dừng (-)" : "Bắn tia (-)") {
+                            s.toggleRecording()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(s.isRecording ? .orange : (!s.hasStartedFirstShot ? .blue : (s.isTrackingLocked ? .green : .orange)))
+                        .controlSize(.large)
+
+                        Button("Hoàn tất (+)") { s.stopScan() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.large)
+                    }
+                    .padding(.horizontal)
                 }
-                .padding(.horizontal)
 
             case .finished:
                 HStack(spacing: 12) {
@@ -825,6 +850,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     @Published var markerMode: ScanMarkerMode = .noMarker
     @Published var scaleMode: ScanScaleMode = .small
     @Published var mirror45 = false
+    @Published var preScanMarkers = true
+    @Published var isMarkerPreScan = false
+    @Published var isMarkerMapLocked = false
+    @Published var lockedPhysicalMarkerCount = 0
     @Published var isRecording = false
     @Published var isTrackingLocked = false
     @Published var hasStartedFirstShot = false
@@ -881,6 +910,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private var activeScaleMode: ScanScaleMode = .small
     private var currentMirror45 = false
     private var activeMirror45 = false
+    private var activeMarkerPreScan = false
+    private var preScanInitialized = false
+    private var activeMarkerMapLocked = false
     private var isRecordingActive = false
     private var lastDeltaPose = matrix_identity_float4x4
     private var lastIntegratedPose = matrix_identity_float4x4
@@ -1151,7 +1183,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         case .idle:
             if isCurrentModeReady { startScan() }
         case .scanning:
-            stopScan()
+            if isMarkerPreScan { reset() } else { stopScan() }
         case .finished:
             break
         }
@@ -1159,18 +1191,77 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
     func volumeDownPressed() {
         if phase == .scanning {
-            toggleRecording()
+            if isMarkerPreScan {
+                lockMarkerFramework()
+            } else {
+                toggleRecording()
+            }
         }
     }
 
     func toggleRecording() {
-        guard phase == .scanning else { return }
+        guard phase == .scanning, !isMarkerPreScan else { return }
         let next = !isRecording
         isRecording = next
         queue.async {
             self.isRecordingActive = next
             if next {
                 self.framesSinceIntegrate = 99
+            }
+        }
+    }
+
+    func lockMarkerFramework() {
+        guard phase == .scanning, isMarkerPreScan else { return }
+        queue.async {
+            let locked = self.physicalTracker.lockAndOptimizeMap()
+            guard locked >= 3 else {
+                DispatchQueue.main.async {
+                    self.lockedPhysicalMarkerCount = locked
+                    self.status = "Cần ít nhất 3 marker ổn định (#1, #2, #3) để khóa!"
+                }
+                return
+            }
+            let lockedPts = self.physicalTracker.consumeConfirmedWorldPositionsIfChanged()
+                ?? self.physicalTracker.globalMarkers.map { $0.pWorld }
+            self.meshQueue.sync {}
+            self.resetTrackingBuffers()
+            self.gpuMesher?.reset()
+            self.fallbackMesher.reset()
+            self.relocQueue.async { self.relocalizer.reset() }
+            self.cachedYellowWorldPts.removeAll(keepingCapacity: true)
+            self.cachedRedWorldPts = lockedPts
+            self.lastMesh = MeshData()
+            self.liveTriCount = 0
+            self.goodFrameCount = 0
+            self.isRelocBusy = false
+            self.lockedMarkerCount = 0
+            self.storedKeyframeCount = 0
+            self.storedBranchCount = 0
+            self.hasLastRelocPose = false
+            self.lastRelocPose = matrix_identity_float4x4
+            self.lostFrames = 0
+            self.framesSinceIntegrate = 0
+            self.pendingRelocCandidates.removeAll(keepingCapacity: true)
+            self.pendingVerifyPose = nil
+            self.activeMarkerPreScan = false
+            self.preScanInitialized = false
+            self.activeMarkerMapLocked = true
+            self.isRecordingActive = false
+            self.lastDeltaPose = matrix_identity_float4x4
+            self.lastIntegratedPose = matrix_identity_float4x4
+            self.lastQuat = self.currentQuat()
+
+            DispatchQueue.main.async {
+                self.isMarkerPreScan = false
+                self.isMarkerMapLocked = true
+                self.lockedPhysicalMarkerCount = locked
+                self.hasStartedFirstShot = false
+                self.isRecording = false
+                self.isTrackingLocked = false
+                self.liveOverlayImage = nil
+                self.yellowDots = []
+                self.status = "ĐÃ KHÓA \(locked) MỐC • Bấm (-) để bắn tia quét vật"
             }
         }
     }
@@ -1183,7 +1274,11 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let chosenMarkerMode = markerMode
         let chosenScaleMode = scaleMode
         let chosenMirror = mirror45
+        let usePreScan = (chosenMarkerMode == .marker && preScanMarkers)
         phase = .scanning
+        isMarkerPreScan = usePreScan
+        isMarkerMapLocked = false
+        lockedPhysicalMarkerCount = 0
         isRecording = false
         isTrackingLocked = false
         hasStartedFirstShot = false
@@ -1197,6 +1292,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.activeMarkerMode = chosenMarkerMode
             self.activeScaleMode = chosenScaleMode
             self.activeMirror45 = chosenMirror
+            self.activeMarkerPreScan = usePreScan
+            self.preScanInitialized = false
+            self.activeMarkerMapLocked = false
             self.isRecordingActive = false
             self.currentSavedScanID = nil
             self.currentDepthLimit = chosenDepth
@@ -1249,7 +1347,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 self.yellowDots = []
                 self.memorizedRedDots = []
                 self.detectedOverlayMarkers = []
-                self.status = "Sẵn sàng • Bấm (-) để bắt đầu bắn tia"
+                self.status = usePreScan
+                    ? "Quét khung Marker • Lia máy lấy >=3 mốc rồi bấm (-)"
+                    : "Sẵn sàng • Bấm (-) để bắt đầu bắn tia"
             }
         }
     }
@@ -1257,6 +1357,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     func stopScan() {
         guard phase == .scanning else { return }
         phase = .finished
+        isMarkerPreScan = false
+        isMarkerMapLocked = false
         isRecording = false
         isTrackingLocked = false
         file = nil
@@ -1264,6 +1366,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
         queue.async {
             self.currentPhase = .finished
+            self.activeMarkerPreScan = false
+            self.preScanInitialized = false
+            self.activeMarkerMapLocked = false
             self.isRecordingActive = false
             let useGPU = (self.gpuMesher != nil)
             let denseSnap = useGPU ? nil : self.fallbackMesher.makeSnapshot()
@@ -1371,6 +1476,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
 
     func reset() {
         phase = .idle
+        isMarkerPreScan = false
+        isMarkerMapLocked = false
+        lockedPhysicalMarkerCount = 0
         isRecording = false
         isTrackingLocked = false
         hasStartedFirstShot = false
@@ -1380,6 +1488,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         queue.async {
             self.scanGeneration += 1
             self.currentPhase = .idle
+            self.activeMarkerPreScan = false
+            self.preScanInitialized = false
+            self.activeMarkerMapLocked = false
             self.isRecordingActive = false
             self.currentSavedScanID = nil
             self.meshQueue.sync {}
@@ -1827,9 +1938,115 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var hasFirstShotNow = !icpCloud.isEmpty
         let qNow = currentQuat()
 
-        if currentPhase == .scanning {
+        if currentPhase == .scanning && activeMarkerPreScan {
+            // Bước 1: Quét khung Marker trước (KHÔNG ghi TSDF, gom quan sát đa góc để Bundle Adjustment)
+            let depthDetCount = detectedPhysical.filter { $0.hasValidDepth }.count
+            if !preScanInitialized {
+                if depthDetCount >= 3 {
+                    pose = matrix_identity_float4x4
+                    lastDeltaPose = matrix_identity_float4x4
+                    lastQuat = qNow
+                    preScanInitialized = true
+                    fuse(samples)
+                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: true)
+                    physicalTracker.recordObservation(detected: detectedPhysical, pose: pose)
+                    if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                        cachedRedWorldPts = updatedRed
+                    }
+                    let conf = physicalTracker.confirmedCount
+                    trackingLockedNow = true
+                    message = "KHUNG MARKER: \(conf) mốc ổn định • Lia chậm quanh vật • Bấm (-) để khóa"
+                    DispatchQueue.main.async { self.lockedPhysicalMarkerCount = conf }
+                } else {
+                    message = "KHUNG MARKER: Đưa thấy >=3 marker đỏ rõ ràng (hiện có \(depthDetCount))"
+                }
+            } else {
+                let pred = predictedPose(qNow: qNow)
+                if let mEst = physicalTracker.estimatePose(
+                    detected: &detectedPhysical,
+                    predictedPose: pred,
+                    allowGlobalSearch: true,
+                    widePredRadius: 0.030
+                ) {
+                    var chosenPose = mEst.pose
+                    if samples.count > 120,
+                       let icp = align(samples, initPose: mEst.pose, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, maxDepth: hi,
+                                       roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1),
+                       !icp.isDegenerate, icp.rms < 0.0022,
+                       simd_distance(SIMD3(icp.pose.columns.3.x, icp.pose.columns.3.y, icp.pose.columns.3.z),
+                                     SIMD3(mEst.pose.columns.3.x, mEst.pose.columns.3.y, mEst.pose.columns.3.z)) < 0.005 {
+                        chosenPose = icp.pose
+                    }
+                    lastDeltaPose = chosenPose * pose.inverse
+                    pose = chosenPose
+                    lastQuat = qNow
+                    lostFrames = 0
+                    trackingLockedNow = true
+                    let allowAdd = (mEst.meanErr < 0.0038 && mEst.inliers >= 3)
+                    physicalTracker.updateMap(detected: &detectedPhysical, pose: pose, frameIndex: frame, allowAddNew: allowAdd)
+                    physicalTracker.recordObservation(detected: detectedPhysical, pose: pose)
+                    if let updatedRed = physicalTracker.consumeConfirmedWorldPositionsIfChanged() {
+                        cachedRedWorldPts = updatedRed
+                    }
+                    let conf = physicalTracker.confirmedCount
+                    message = "KHUNG MARKER: \(conf) mốc (đang thấy \(mEst.inliers)) • Bấm (-) khóa khung"
+                    DispatchQueue.main.async { self.lockedPhysicalMarkerCount = conf }
+                } else {
+                    lostFrames += 1
+                    let conf = physicalTracker.confirmedCount
+                    message = "KHUNG MARKER: \(conf) mốc • Đưa thấy >=3 mốc đã nhớ để nối tiếp"
+                    DispatchQueue.main.async { self.lockedPhysicalMarkerCount = conf }
+                }
+            }
+            hasFirstShotNow = false
+        } else if currentPhase == .scanning {
             if icpCloud.isEmpty {
-                if !recordingNow {
+                if activeMarkerMapLocked {
+                    let pred = predictedPose(qNow: qNow)
+                    let mEst = physicalTracker.estimatePose(
+                        detected: &detectedPhysical,
+                        predictedPose: pred,
+                        allowGlobalSearch: true,
+                        widePredRadius: 0.035
+                    )
+                    if let mEst {
+                        pose = mEst.pose
+                        lastQuat = qNow
+                        trackingLockedNow = true
+                        if recordingNow && samples.count > 120 {
+                            goodFrameCount = 1
+                            fuse(samples)
+                            hasFirstShotNow = true
+                            if let gpu = gpuMesher {
+                                gpuLiveImg = gpu.integrateAndRenderLive(
+                                    samples: samples, pose: pose,
+                                    w: w, h: h, cal: cal, lo: lo, hi: hi,
+                                    minDepth: 0.08, maxDepth: hi + 0.08,
+                                    roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1,
+                                    renderLive: wantLiveRender, liveDownscale: liveDownscale,
+                                    mirrorX: mirrorNow
+                                )
+                                integratedThisFrame = true
+                                lastIntegratedPose = pose
+                                framesSinceIntegrate = 0
+                            } else {
+                                fallbackMesher.integrate(samples: samples, pose: pose)
+                            }
+                            if !isRelocBusy,
+                               let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
+                                                         w: w, h: h, lo: lo, hi: hi, roiX0: roiX0, roiX1: roiX1, roiY0: roiY0, roiY1: roiY1) {
+                                lastRelocPose = pose
+                                hasLastRelocPose = true
+                                scheduleRelocUpdate(visualFrame: vf, pose: pose, attitude: qNow, gen: scanGeneration)
+                            }
+                            message = "ĐANG QUÉT (Khóa \(mEst.inliers)/\(physicalTracker.confirmedCount) đỏ) • \(blockSummary())" + thermalNote
+                        } else {
+                            message = "ĐÃ BÁM KHUNG (\(mEst.inliers)/\(physicalTracker.confirmedCount) đỏ) • Bấm (-) bắn tia" + thermalNote
+                        }
+                    } else {
+                        message = "CHỜ KHUNG • Đưa thấy >=3 mốc đỏ đã khóa (\(physicalTracker.confirmedCount) mốc)" + thermalNote
+                    }
+                } else if !recordingNow {
                     message = (shouldRunPhysicalMarkers && !detectedPhysical.isEmpty
                         ? "Sẵn sàng • \(samples.count) điểm • \(detectedPhysical.count) marker đỏ • Bấm (-)"
                         : "Sẵn sàng • \(samples.count) điểm • Bấm (-) để bắn tia") + thermalNote

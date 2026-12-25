@@ -16,6 +16,7 @@ struct DetectedPhysicalMarker {
     var radiusNorm: Float
     var pCam: SIMD3<Float>
     var rayNorm: SIMD2<Float> // (X/Z, Y/Z) đã khử méo thấu kính & gương 45° cho PnP
+    var hasValidDepth: Bool = true
     var isDark: Bool
     var physRadius: Float
     var score: Float
@@ -45,6 +46,21 @@ struct MarkerPoseEstimate {
 /// 4) Giải tư thế lai 2D-Ray PnP + mỏ neo 3D mềm, triệt nhiễu chiều sâu Z của TrueDepth
 final class PhysicalMarkerTracker {
     private(set) var globalMarkers: [GlobalPhysicalMarker] = []
+    private(set) var isMapLocked = false
+
+    private struct MarkerObsItem {
+        var id: Int
+        var rayNorm: SIMD2<Float>
+        var pCam: SIMD3<Float>
+        var hasDepth: Bool
+    }
+
+    private struct MarkerObsFrame {
+        var pose: simd_float4x4
+        var obs: [MarkerObsItem]
+    }
+
+    private var obsFrames: [MarkerObsFrame] = []
 
     var confirmedCount: Int {
         var c = 0
@@ -100,10 +116,123 @@ final class PhysicalMarkerTracker {
     func reset() {
         globalMarkers.removeAll(keepingCapacity: true)
         triCache.removeAll(keepingCapacity: true)
+        obsFrames.removeAll(keepingCapacity: false)
+        isMapLocked = false
         nextID = 1
         mapVersion = 0
         lastEmittedVersion = -1
         triCacheDirty = true
+    }
+
+    func recordObservation(detected: [DetectedPhysicalMarker], pose: simd_float4x4) {
+        guard !isMapLocked, obsFrames.count < 120 else { return }
+        if let last = obsFrames.last {
+            let t0 = SIMD3<Float>(last.pose.columns.3.x, last.pose.columns.3.y, last.pose.columns.3.z)
+            let t1 = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+            let dAng = Self.rotationAngle(last.pose, pose)
+            if dAng < 0.08 && simd_distance(t0, t1) < 0.020 { return }
+        }
+        var items: [MarkerObsItem] = []
+        items.reserveCapacity(detected.count)
+        for d in detected where d.matchedID >= 1 {
+            items.append(MarkerObsItem(id: d.matchedID, rayNorm: d.rayNorm, pCam: d.pCam, hasDepth: d.hasValidDepth))
+        }
+        if items.count >= 3 {
+            obsFrames.append(MarkerObsFrame(pose: pose, obs: items))
+        }
+    }
+
+    /// Xóa mốc nhiễu (obsCount < 2), chạy 3 vòng tinh chỉnh Bundle Adjustment nhẹ từ góc nhìn đa hướng,
+    /// rồi KHÓA CỨNG khung marker (tuyệt đối không thêm hoặc xê dịch tọa độ mốc nữa).
+    @discardableResult
+    func lockAndOptimizeMap() -> Int {
+        globalMarkers.removeAll { $0.obsCount < 2 }
+        guard globalMarkers.count >= 3 else {
+            return globalMarkers.count
+        }
+
+        var idToIdx: [Int: Int] = [:]
+        idToIdx.reserveCapacity(globalMarkers.count)
+        for (idx, m) in globalMarkers.enumerated() {
+            idToIdx[m.id] = idx
+        }
+
+        if obsFrames.count >= 3 {
+            for _ in 0..<3 {
+                // Step A: Tinh chỉnh lại tư thế camera từng frame quan sát theo bản đồ mốc hiện tại
+                for f in 0..<obsFrames.count {
+                    var matches: [PairMatch] = []
+                    matches.reserveCapacity(obsFrames[f].obs.count)
+                    for o in obsFrames[f].obs {
+                        guard let gIdx = idToIdx[o.id] else { continue }
+                        matches.append(PairMatch(
+                            detIdx: 0,
+                            gIdx: gIdx,
+                            cam: o.pCam,
+                            rayNorm: o.rayNorm,
+                            hasValidDepth: o.hasDepth,
+                            world: globalMarkers[gIdx].pWorld
+                        ))
+                    }
+                    if matches.count >= 3,
+                       let ref = refineSE3(initPose: obsFrames[f].pose, inliers: matches, thresh3D: 0.015, threshRay: 0.0045, lockedMode: true) {
+                        obsFrames[f].pose = ref.pose
+                    }
+                }
+
+                // Step B: Tam giác hóa đa tia có mỏ neo 3D mềm để khử nhiễu độ sâu Z cho từng marker
+                var hList = [simd_double3x3](repeating: simd_double3x3(0), count: globalMarkers.count)
+                var bList = [SIMD3<Double>](repeating: SIMD3<Double>(), count: globalMarkers.count)
+                var obsCounts = [Int](repeating: 0, count: globalMarkers.count)
+
+                for fr in obsFrames {
+                    let p = fr.pose
+                    let r = simd_double3x3(columns: (
+                        SIMD3<Double>(Double(p.columns.0.x), Double(p.columns.0.y), Double(p.columns.0.z)),
+                        SIMD3<Double>(Double(p.columns.1.x), Double(p.columns.1.y), Double(p.columns.1.z)),
+                        SIMD3<Double>(Double(p.columns.2.x), Double(p.columns.2.y), Double(p.columns.2.z))
+                    ))
+                    let camC = SIMD3<Double>(Double(p.columns.3.x), Double(p.columns.3.y), Double(p.columns.3.z))
+
+                    for o in fr.obs {
+                        guard let gIdx = idToIdx[o.id] else { continue }
+                        let dCam = simd_normalize(SIMD3<Double>(Double(o.rayNorm.x), Double(o.rayNorm.y), 1.0))
+                        let d = r * dCam
+                        let proj = simd_double3x3(1.0) - simd_double3x3(columns: (d * d.x, d * d.y, d * d.z))
+                        hList[gIdx] = hList[gIdx] + proj
+                        bList[gIdx] += proj * camC
+                        obsCounts[gIdx] += 1
+                    }
+                }
+
+                for g in 0..<globalMarkers.count where obsCounts[g] >= 2 {
+                    let oldP = globalMarkers[g].pWorld
+                    let oldD = SIMD3<Double>(Double(oldP.x), Double(oldP.y), Double(oldP.z))
+                    let H = hList[g] + simd_double3x3(diagonal: SIMD3<Double>(repeating: 0.15))
+                    let b = bList[g] + oldD * 0.15
+                    let det = simd_determinant(H)
+                    guard abs(det) > 1e-6 else { continue }
+                    let newD = H.inverse * b
+                    let newP = SIMD3<Float>(Float(newD.x), Float(newD.y), Float(newD.z))
+                    if newP.x.isFinite && newP.y.isFinite && newP.z.isFinite && simd_distance(newP, oldP) < 0.008 {
+                        globalMarkers[g].pWorld = newP
+                    }
+                }
+            }
+        }
+
+        obsFrames.removeAll(keepingCapacity: false)
+        isMapLocked = true
+        triCacheDirty = true
+        mapVersion += 1
+        return globalMarkers.count
+    }
+
+    private static func rotationAngle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
+        let t0: Float = a.columns.0.x * b.columns.0.x + a.columns.0.y * b.columns.0.y + a.columns.0.z * b.columns.0.z
+        let t1: Float = a.columns.1.x * b.columns.1.x + a.columns.1.y * b.columns.1.y + a.columns.1.z * b.columns.1.z
+        let t2: Float = a.columns.2.x * b.columns.2.x + a.columns.2.y * b.columns.2.y + a.columns.2.z * b.columns.2.z
+        return acos(max(Float(-1), min(Float(1), ((t0 + t1 + t2) - 1.0) * 0.5)))
     }
 
     func consumeConfirmedWorldPositionsIfChanged() -> [SIMD3<Float>]? {
@@ -608,33 +737,47 @@ final class PhysicalMarkerTracker {
                     if zn > lo && zn < hi { nearDepths.append(zn) }
                 }
 
-                let zFinal: Float
+                var zFinal: Float = 0.35
+                var hasValidDepth = true
+                var depthOK = false
                 if innerDepths.count >= 4 {
                     innerDepths.sort()
                     let c = innerDepths.count
                     let zInner = innerDepths[c / 2]
-                    guard (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.010 else { continue }
-                    if nearDepths.count >= 4 {
-                        nearDepths.sort()
-                        let n = nearDepths.count
-                        let zNear = nearDepths[n / 2]
-                        guard abs(zInner - zNear) <= 0.008 else { continue }
-                        zFinal = 0.65 * zInner + 0.35 * zNear
-                    } else {
-                        guard c >= 6, (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.008 else { continue }
-                        zFinal = zInner
+                    if (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.010 {
+                        if nearDepths.count >= 4 {
+                            nearDepths.sort()
+                            let n = nearDepths.count
+                            let zNear = nearDepths[n / 2]
+                            if abs(zInner - zNear) <= 0.008 {
+                                zFinal = 0.65 * zInner + 0.35 * zNear
+                                depthOK = true
+                            }
+                        } else if c >= 6 && (innerDepths[(c * 3) / 4] - innerDepths[c / 4]) < 0.008 {
+                            zFinal = zInner
+                            depthOK = true
+                        }
                     }
                 } else if nearDepths.count >= 6 {
                     nearDepths.sort()
                     let n = nearDepths.count
-                    guard (nearDepths[(n * 3) / 4] - nearDepths[n / 4]) < 0.010 else { continue }
-                    zFinal = nearDepths[n / 2]
+                    if (nearDepths[(n * 3) / 4] - nearDepths[n / 4]) < 0.010 {
+                        zFinal = nearDepths[n / 2]
+                        depthOK = true
+                    }
+                }
+
+                if depthOK && zFinal > lo && zFinal < hi {
+                    hasValidDepth = true
+                } else if isMapLocked && (isConcentric || ringContrast >= 28.0) {
+                    // Khi đã KHÓA khung marker: giữ lại marker góc nghiêng sát sàn bị rớt depth để giải bằng 2D-Ray PnP
+                    hasValidDepth = false
+                    zFinal = 0.35
                 } else {
                     continue
                 }
-                guard zFinal > lo && zFinal < hi else { continue }
 
-                // Kiểm đường kính vật lý của lõi trắng/xám (2 mm .. 25 mm)
+                // Kiểm đường kính vật lý của lõi trắng/xám (2 mm .. 25 mm) khi có depth thật
                 let x0LUT = max(0, min(w - 2, Int(floor(ux))))
                 let y0LUT = max(0, min(h - 2, Int(floor(uy))))
                 let idx00 = y0LUT * w + x0LUT
@@ -642,8 +785,11 @@ final class PhysicalMarkerTracker {
                 let dyStep = abs(rayLUTY[idx00 + w] - rayLUTY[idx00])
                 let avgRayStep = max(1e-4, 0.5 * (dxStep + dyStep))
                 let diamPxFull = sqrt(Float(areaI) * 4.0 / .pi)
-                let physDiam = diamPxFull * zFinal * avgRayStep
-                guard physDiam >= 0.0020 && physDiam <= 0.025 else { continue }
+                var physDiam: Float = 0.008
+                if hasValidDepth {
+                    physDiam = diamPxFull * zFinal * avgRayStep
+                    guard physDiam >= 0.0020 && physDiam <= 0.025 else { continue }
+                }
 
                 // Nội suy song tuyến tia chiếu đã khử méo thấu kính (+ gương 45°)
                 let tx = ux - Float(x0LUT)
@@ -664,6 +810,7 @@ final class PhysicalMarkerTracker {
                     radiusNorm: (rI * 1.45) / Float(min(w, h)),
                     pCam: pCam,
                     rayNorm: SIMD2<Float>(rayX, rayY),
+                    hasValidDepth: hasValidDepth,
                     isDark: false,
                     physRadius: physDiam * 0.5,
                     score: score,
@@ -672,7 +819,14 @@ final class PhysicalMarkerTracker {
 
                 var dupIdx = -1
                 for i in 0..<results.count {
-                    if simd_distance(results[i].pCam, cand.pCam) < 0.006 {
+                    let isDup: Bool
+                    if !cand.hasValidDepth || !results[i].hasValidDepth {
+                        isDup = hypot(results[i].screenNorm.x - cand.screenNorm.x,
+                                      results[i].screenNorm.y - cand.screenNorm.y) < 0.025
+                    } else {
+                        isDup = simd_distance(results[i].pCam, cand.pCam) < 0.006
+                    }
+                    if isDup {
                         dupIdx = i
                         break
                     }
@@ -876,7 +1030,36 @@ final class PhysicalMarkerTracker {
                    pose: simd_float4x4,
                    frameIndex: Int,
                    allowAddNew: Bool) {
+        if isMapLocked {
+            // Chế độ khung đã khóa: CHỈ ĐỌC để gán ID hiển thị, tuyệt đối không thêm/sửa mốc
+            let invPose = pose.inverse
+            for i in 0..<detected.count {
+                var bestG = -1
+                var bestErr: Float = 0.012
+                for g in 0..<globalMarkers.count {
+                    let q4 = invPose * SIMD4<Float>(globalMarkers[g].pWorld, 1.0)
+                    let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                    guard q.z > 0.05 else { continue }
+                    let err: Float
+                    if detected[i].hasValidDepth {
+                        err = simd_distance(q, detected[i].pCam)
+                    } else {
+                        err = hypot(q.x - detected[i].rayNorm.x * q.z, q.y - detected[i].rayNorm.y * q.z)
+                    }
+                    if err < bestErr {
+                        bestErr = err
+                        bestG = g
+                    }
+                }
+                if bestG >= 0 {
+                    detected[i].matchedID = globalMarkers[bestG].id
+                }
+            }
+            return
+        }
+
         for i in 0..<detected.count {
+            guard detected[i].hasValidDepth else { continue }
             let pW4 = pose * SIMD4<Float>(detected[i].pCam, 1.0)
             let pW = SIMD3<Float>(pW4.x, pW4.y, pW4.z)
 
@@ -961,6 +1144,7 @@ final class PhysicalMarkerTracker {
         var gIdx: Int
         var cam: SIMD3<Float>
         var rayNorm: SIMD2<Float>
+        var hasValidDepth: Bool = true
         var world: SIMD3<Float>
     }
 
@@ -971,22 +1155,46 @@ final class PhysicalMarkerTracker {
         let gCount = globalMarkers.count
 
         var bestGForD = [Int](repeating: -1, count: detCount)
-        var bestDistForD = [Float](repeating: radius, count: detCount)
+        let matchThresh: Float = isMapLocked ? 0.018 : radius
+        var bestDistForD = [Float](repeating: matchThresh, count: detCount)
         var bestDForG = [Int](repeating: -1, count: gCount)
-        var bestDistForG = [Float](repeating: radius, count: gCount)
+        var bestDistForG = [Float](repeating: matchThresh, count: gCount)
 
-        for i in 0..<detCount {
-            let p4 = predictedPose * SIMD4<Float>(detected[i].pCam, 1.0)
-            let pPred = SIMD3<Float>(p4.x, p4.y, p4.z)
-            for g in 0..<gCount {
-                let d = simd_distance(pPred, globalMarkers[g].pWorld)
-                if d < bestDistForD[i] {
-                    bestDistForD[i] = d
-                    bestGForD[i] = g
+        if isMapLocked {
+            let predInv = predictedPose.inverse
+            for i in 0..<detCount {
+                let d = detected[i]
+                for g in 0..<gCount {
+                    let q4 = predInv * SIMD4<Float>(globalMarkers[g].pWorld, 1.0)
+                    let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                    guard q.z > 0.05 else { continue }
+                    if d.hasValidDepth && abs(q.z - d.pCam.z) >= 0.025 { continue }
+                    let rayErr = hypot(q.x - d.rayNorm.x * q.z, q.y - d.rayNorm.y * q.z)
+                    if rayErr < bestDistForD[i] {
+                        bestDistForD[i] = rayErr
+                        bestGForD[i] = g
+                    }
+                    if rayErr < bestDistForG[g] {
+                        bestDistForG[g] = rayErr
+                        bestDForG[g] = i
+                    }
                 }
-                if d < bestDistForG[g] {
-                    bestDistForG[g] = d
-                    bestDForG[g] = i
+            }
+        } else {
+            for i in 0..<detCount {
+                guard detected[i].hasValidDepth else { continue }
+                let p4 = predictedPose * SIMD4<Float>(detected[i].pCam, 1.0)
+                let pPred = SIMD3<Float>(p4.x, p4.y, p4.z)
+                for g in 0..<gCount {
+                    let d = simd_distance(pPred, globalMarkers[g].pWorld)
+                    if d < bestDistForD[i] {
+                        bestDistForD[i] = d
+                        bestGForD[i] = g
+                    }
+                    if d < bestDistForG[g] {
+                        bestDistForG[g] = d
+                        bestDForG[g] = i
+                    }
                 }
             }
         }
@@ -1001,13 +1209,14 @@ final class PhysicalMarkerTracker {
                     gIdx: g,
                     cam: detected[i].pCam,
                     rayNorm: detected[i].rayNorm,
+                    hasValidDepth: detected[i].hasValidDepth,
                     world: globalMarkers[g].pWorld
                 ))
             }
         }
         guard matches.count >= 3 else { return nil }
 
-        guard let res = solveFromMatchesRansac(matches: matches, detList: detected) else { return nil }
+        guard let res = solveFromMatchesRansac(matches: matches, detList: detected, predictedPose: predictedPose) else { return nil }
 
         let spread = maxTriangleSpan(inliers: res.inliers)
         let ok = (res.inliers.count >= 4 && res.meanErr < 0.0038)
@@ -1115,9 +1324,10 @@ final class PhysicalMarkerTracker {
 
     private func estimateGlobalConstellation(detected: inout [DetectedPhysicalMarker]) -> MarkerPoseEstimate? {
         rebuildTriangleCacheIfNeeded()
-        guard !triCache.isEmpty, detected.count >= 3 else { return nil }
+        let depthIndices = detected.indices.filter { detected[$0].hasValidDepth }
+        guard !triCache.isEmpty, depthIndices.count >= 3 else { return nil }
 
-        let dLimit = min(14, detected.count)
+        let dLimit = min(14, depthIndices.count)
         let nCache = triCache.count
 
         func lowerBound(_ target: Float) -> Int {
@@ -1140,14 +1350,14 @@ final class PhysicalMarkerTracker {
         var hypEvaluated = 0
         let sideTol: Float = 0.006 // 6 mm (phù hợp sai số chiều sâu TrueDepth)
 
-        for a in 0..<(dLimit - 2) {
-            let ca = detected[a].pCam
-            for b in (a + 1)..<(dLimit - 1) {
-                let cb = detected[b].pCam
+        for ai in 0..<(dLimit - 2) {
+            let ca = detected[depthIndices[ai]].pCam
+            for bi in (ai + 1)..<(dLimit - 1) {
+                let cb = detected[depthIndices[bi]].pCam
                 let d01 = simd_distance(ca, cb)
                 if d01 < 0.014 || d01 > 0.32 { continue }
-                for c in (b + 1)..<dLimit {
-                    let cc = detected[c].pCam
+                for ci in (bi + 1)..<dLimit {
+                    let cc = detected[depthIndices[ci]].pCam
                     let d12 = simd_distance(cb, cc)
                     let d02 = simd_distance(ca, cc)
                     if d12 < 0.014 || d12 > 0.32 || d02 < 0.014 || d02 > 0.32 { continue }
@@ -1186,7 +1396,7 @@ final class PhysicalMarkerTracker {
 
                             var hits = 0
                             var errSum: Float = 0
-                            for det in detected {
+                            for det in detected where det.hasValidDepth {
                                 let q4 = hyp * SIMD4<Float>(det.pCam, 1.0)
                                 let q = SIMD3<Float>(q4.x, q4.y, q4.z)
                                 var minD: Float = 0.0070
@@ -1222,7 +1432,7 @@ final class PhysicalMarkerTracker {
         let matched = gatherMutualInliers(pose: winPose, detected: detected, thresh: 0.0075)
         guard matched.count >= minReq else { return nil }
 
-        guard let refined = refineSE3(initPose: winPose, inliers: matched, thresh3D: 0.0070, threshRay: 0.0032) else {
+        guard let refined = refineSE3(initPose: winPose, inliers: matched, thresh3D: 0.0070, threshRay: 0.0032, lockedMode: isMapLocked) else {
             return nil
         }
 
@@ -1242,69 +1452,90 @@ final class PhysicalMarkerTracker {
     }
 
     private func solveFromMatchesRansac(matches: [PairMatch],
-                                        detList: [DetectedPhysicalMarker]) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
+                                        detList: [DetectedPhysicalMarker],
+                                        predictedPose: simd_float4x4) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
         let n = matches.count
         guard n >= 3 else { return nil }
 
-        var bestPose: simd_float4x4?
-        var bestHits = 0
-        var bestErrSum = Float.greatestFiniteMagnitude
-        let thresh: Float = 0.0070
+        var directRes: (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? = nil
+        if isMapLocked {
+            directRes = refineSE3(initPose: predictedPose, inliers: matches, thresh3D: 0.012, threshRay: 0.0032, lockedMode: true)
+        }
 
-        if n == 3 {
-            bestPose = solveRigidTriplet(
-                c0: matches[0].cam, c1: matches[1].cam, c2: matches[2].cam,
-                w0: matches[0].world, w1: matches[1].world, w2: matches[2].world
-            )
-            if bestPose != nil { bestHits = 3 }
-        } else {
-            var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
-            @inline(__always)
-            func nextIdx(_ bound: Int) -> Int {
-                rng = rng &* 6364136223846793005 &+ 1
-                return Int((rng >> 33) % UInt64(bound))
-            }
-            let maxIter = min(120, max(24, n * n))
-            for _ in 0..<maxIter {
-                let i0 = nextIdx(n)
-                var i1 = nextIdx(n); if i1 == i0 { i1 = (i0 + 1) % n }
-                var i2 = nextIdx(n)
-                if i2 == i0 || i2 == i1 { i2 = (i1 + 1) % n }
-                if i2 == i0 { i2 = (i1 + 2) % n }
-                if i0 == i1 || i1 == i2 || i0 == i2 { continue }
+        let depthMatches = matches.filter { $0.hasValidDepth }
+        var ransacRes: (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? = nil
+        let dn = depthMatches.count
+        if dn >= 3 {
+            var bestPose: simd_float4x4?
+            var bestHits = 0
+            var bestErrSum = Float.greatestFiniteMagnitude
+            let thresh: Float = 0.0070
 
-                let m0 = matches[i0], m1 = matches[i1], m2 = matches[i2]
-                guard let hyp = solveRigidTriplet(
-                    c0: m0.cam, c1: m1.cam, c2: m2.cam,
-                    w0: m0.world, w1: m1.world, w2: m2.world
-                ) else { continue }
+            if dn == 3 {
+                bestPose = solveRigidTriplet(
+                    c0: depthMatches[0].cam, c1: depthMatches[1].cam, c2: depthMatches[2].cam,
+                    w0: depthMatches[0].world, w1: depthMatches[1].world, w2: depthMatches[2].world
+                )
+                if bestPose != nil { bestHits = 3 }
+            } else {
+                var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+                @inline(__always)
+                func nextIdx(_ bound: Int) -> Int {
+                    rng = rng &* 6364136223846793005 &+ 1
+                    return Int((rng >> 33) % UInt64(bound))
+                }
+                let maxIter = min(120, max(24, dn * dn))
+                for _ in 0..<maxIter {
+                    let i0 = nextIdx(dn)
+                    var i1 = nextIdx(dn); if i1 == i0 { i1 = (i0 + 1) % dn }
+                    var i2 = nextIdx(dn)
+                    if i2 == i0 || i2 == i1 { i2 = (i1 + 1) % dn }
+                    if i2 == i0 { i2 = (i1 + 2) % dn }
+                    if i0 == i1 || i1 == i2 || i0 == i2 { continue }
 
-                var hits = 0
-                var eSum: Float = 0
-                for m in matches {
-                    let q4 = hyp * SIMD4<Float>(m.cam, 1.0)
-                    let d = simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world)
-                    if d < thresh {
-                        hits += 1
-                        eSum += d
+                    let m0 = depthMatches[i0], m1 = depthMatches[i1], m2 = depthMatches[i2]
+                    guard let hyp = solveRigidTriplet(
+                        c0: m0.cam, c1: m1.cam, c2: m2.cam,
+                        w0: m0.world, w1: m1.world, w2: m2.world
+                    ) else { continue }
+
+                    var hits = 0
+                    var eSum: Float = 0
+                    for m in depthMatches {
+                        let q4 = hyp * SIMD4<Float>(m.cam, 1.0)
+                        let d = simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), m.world)
+                        if d < thresh {
+                            hits += 1
+                            eSum += d
+                        }
+                    }
+                    if hits > bestHits || (hits == bestHits && eSum < bestErrSum) {
+                        bestHits = hits
+                        bestErrSum = eSum
+                        bestPose = hyp
                     }
                 }
-                if hits > bestHits || (hits == bestHits && eSum < bestErrSum) {
-                    bestHits = hits
-                    bestErrSum = eSum
-                    bestPose = hyp
+            }
+
+            if bestHits >= 3, let winPose = bestPose {
+                let gathered = gatherMutualInliers(pose: winPose, detected: detList, thresh: 0.0075)
+                let baseInliers = gathered.count >= bestHits ? gathered : depthMatches.filter {
+                    let q4 = winPose * SIMD4<Float>($0.cam, 1.0)
+                    return simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), $0.world) < thresh
+                }
+                if baseInliers.count >= 3 {
+                    ransacRes = refineSE3(initPose: winPose, inliers: baseInliers, thresh3D: 0.0070, threshRay: 0.0032, lockedMode: isMapLocked)
                 }
             }
         }
 
-        guard bestHits >= 3, let winPose = bestPose else { return nil }
-        let gathered = gatherMutualInliers(pose: winPose, detected: detList, thresh: 0.0075)
-        let baseInliers = gathered.count >= bestHits ? gathered : matches.filter {
-            let q4 = winPose * SIMD4<Float>($0.cam, 1.0)
-            return simd_distance(SIMD3<Float>(q4.x, q4.y, q4.z), $0.world) < thresh
+        if let dR = directRes, let rR = ransacRes {
+            if dR.inliers.count != rR.inliers.count {
+                return dR.inliers.count > rR.inliers.count ? dR : rR
+            }
+            return dR.meanErr <= rR.meanErr ? dR : rR
         }
-        guard baseInliers.count >= 3 else { return nil }
-        return refineSE3(initPose: winPose, inliers: baseInliers, thresh3D: 0.0070, threshRay: 0.0032)
+        return directRes ?? ransacRes
     }
 
     private func gatherMutualInliers(pose: simd_float4x4,
@@ -1312,18 +1543,36 @@ final class PhysicalMarkerTracker {
                                      thresh: Float) -> [PairMatch] {
         let detCount = detected.count
         let gCount = globalMarkers.count
+        let useThresh = isMapLocked ? min(thresh, 0.0065) : thresh
         var bestGForD = [Int](repeating: -1, count: detCount)
-        var bestDistD = [Float](repeating: thresh, count: detCount)
+        var bestDistD = [Float](repeating: useThresh, count: detCount)
         var bestDForG = [Int](repeating: -1, count: gCount)
-        var bestDistG = [Float](repeating: thresh, count: gCount)
+        var bestDistG = [Float](repeating: useThresh, count: gCount)
 
-        for i in 0..<detCount {
-            let q4 = pose * SIMD4<Float>(detected[i].pCam, 1.0)
-            let q = SIMD3<Float>(q4.x, q4.y, q4.z)
-            for g in 0..<gCount {
-                let d = simd_distance(q, globalMarkers[g].pWorld)
-                if d < bestDistD[i] { bestDistD[i] = d; bestGForD[i] = g }
-                if d < bestDistG[g] { bestDistG[g] = d; bestDForG[g] = i }
+        if isMapLocked {
+            let tInv = pose.inverse
+            for i in 0..<detCount {
+                let det = detected[i]
+                for g in 0..<gCount {
+                    let q4 = tInv * SIMD4<Float>(globalMarkers[g].pWorld, 1.0)
+                    let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                    guard q.z > 0.05 else { continue }
+                    if det.hasValidDepth && abs(q.z - det.pCam.z) >= 0.025 { continue }
+                    let d = hypot(q.x - det.rayNorm.x * q.z, q.y - det.rayNorm.y * q.z)
+                    if d < bestDistD[i] { bestDistD[i] = d; bestGForD[i] = g }
+                    if d < bestDistG[g] { bestDistG[g] = d; bestDForG[g] = i }
+                }
+            }
+        } else {
+            for i in 0..<detCount {
+                guard detected[i].hasValidDepth else { continue }
+                let q4 = pose * SIMD4<Float>(detected[i].pCam, 1.0)
+                let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                for g in 0..<gCount {
+                    let d = simd_distance(q, globalMarkers[g].pWorld)
+                    if d < bestDistD[i] { bestDistD[i] = d; bestGForD[i] = g }
+                    if d < bestDistG[g] { bestDistG[g] = d; bestDForG[g] = i }
+                }
             }
         }
 
@@ -1337,6 +1586,7 @@ final class PhysicalMarkerTracker {
                     gIdx: g,
                     cam: detected[i].pCam,
                     rayNorm: detected[i].rayNorm,
+                    hasValidDepth: detected[i].hasValidDepth,
                     world: globalMarkers[g].pWorld
                 ))
             }
@@ -1386,14 +1636,14 @@ final class PhysicalMarkerTracker {
         ))
     }
 
-    /// Tối ưu SE(3) lai: trọng số chính theo tia 2D sub-pixel (X/Z, Y/Z) + mỏ neo 3D chiều sâu Z mềm (0.28)
+    /// Tối ưu SE(3) lai: chế độ khóa cứng dùng thuần 2D-Ray PnP (+ gợi ý Z rất nhẹ 0.08 khi có depth)
     private func refineSE3(initPose: simd_float4x4,
                            inliers: [PairMatch],
                            thresh3D: Float,
-                           threshRay: Float) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
+                           threshRay: Float,
+                           lockedMode: Bool = false) -> (pose: simd_float4x4, inliers: [PairMatch], meanErr: Float)? {
         var tInv = initPose.inverse // camFromWorld
         var A = [Double](repeating: 0, count: 42)
-        let wZ: Double = 0.28
 
         for _ in 0..<5 {
             for i in 0..<42 { A[i] = 0 }
@@ -1406,18 +1656,21 @@ final class PhysicalMarkerTracker {
 
                 let rx = Double(m.rayNorm.x)
                 let ry = Double(m.rayNorm.y)
+                let wZ: Double = lockedMode ? (m.hasValidDepth ? 0.08 : 0.0) : 0.28
                 let g0 = SIMD3<Double>(1.0, 0.0, -rx)
                 let g1 = SIMD3<Double>(0.0, 1.0, -ry)
-                let g2 = SIMD3<Double>(0.0, 0.0, wZ)
                 let r0 = q.x - rx * q.z
                 let r1 = q.y - ry * q.z
-                let r2 = wZ * (q.z - Double(m.cam.z))
 
-                let rows: [(SIMD3<Double>, SIMD3<Double>, Double)] = [
+                var rows: [(SIMD3<Double>, SIMD3<Double>, Double)] = [
                     (simd_cross(q, g0), g0, r0),
-                    (simd_cross(q, g1), g1, r1),
-                    (simd_cross(q, g2), g2, r2)
+                    (simd_cross(q, g1), g1, r1)
                 ]
+                if wZ > 0.0 {
+                    let g2 = SIMD3<Double>(0.0, 0.0, wZ)
+                    let r2 = wZ * (q.z - Double(m.cam.z))
+                    rows.append((simd_cross(q, g2), g2, r2))
+                }
                 for (jRot, jTr, r) in rows {
                     let J = [jRot.x, jRot.y, jRot.z, jTr.x, jTr.y, jTr.z]
                     for a in 0..<6 {
@@ -1464,9 +1717,10 @@ final class PhysicalMarkerTracker {
             guard q.z > 0.05 else { continue }
             let rayErr = hypot(q.x - m.rayNorm.x * q.z, q.y - m.rayNorm.y * q.z)
             let d3 = simd_distance(q, m.cam)
-            if rayErr < threshRay && d3 < thresh3D {
+            let depthOK = lockedMode ? (!m.hasValidDepth || abs(q.z - m.cam.z) < 0.012) : (!m.hasValidDepth || d3 < thresh3D)
+            if rayErr < threshRay && depthOK {
                 finalInliers.append(m)
-                errSum += rayErr + 0.35 * abs(q.z - m.cam.z)
+                errSum += rayErr + (m.hasValidDepth ? 0.35 * abs(q.z - m.cam.z) : 0.0)
             }
         }
         guard finalInliers.count >= 3 else { return nil }

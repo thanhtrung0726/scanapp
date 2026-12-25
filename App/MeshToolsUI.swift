@@ -25,19 +25,21 @@ private func computeBoundsCenterAndEyeZ(_ points: [SIMD3<Float>]) -> (centerScn:
 
 private func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -> (SCNScene, SCNNode) {
     let scene = SCNScene()
-    scene.background.contents = UIColor.black
+    scene.background.contents = UIColor(white: 0.08, alpha: 1.0)
+    scene.lightingEnvironment.contents = UIColor(white: 0.65, alpha: 1.0)
+    scene.lightingEnvironment.intensity = 1.0
 
     let ambNode = SCNNode()
     let amb = SCNLight()
     amb.type = .ambient
-    amb.intensity = 380
+    amb.intensity = 500
     ambNode.light = amb
     scene.rootNode.addChildNode(ambNode)
 
     let topNode = SCNNode()
     let top = SCNLight()
     top.type = .directional
-    top.intensity = 560
+    top.intensity = 650
     topNode.light = top
     topNode.eulerAngles = SCNVector3(-0.6, 0.4, 0)
     scene.rootNode.addChildNode(topNode)
@@ -48,7 +50,7 @@ private func makeStudioScene(eyePosition: SCNVector3 = SCNVector3(0, 0, 0.35)) -
     eye.camera?.zFar = 10.0
     let headLight = SCNLight()
     headLight.type = .directional
-    headLight.intensity = 420
+    headLight.intensity = 450
     eye.light = headLight
     eye.position = eyePosition
     scene.rootNode.addChildNode(eye)
@@ -82,6 +84,23 @@ final class InteractiveSCNProxy {
     }
 }
 
+final class SafeSCNView: SCNView {
+    weak var lastAppliedScene: SCNScene?
+    weak var initialPOV: SCNNode?
+    var pendingInitialLayout = false
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if pendingInitialLayout && bounds.width > 1 && bounds.height > 1 {
+            pendingInitialLayout = false
+            if let pov = initialPOV {
+                self.pointOfView = pov
+            }
+            self.setNeedsDisplay()
+        }
+    }
+}
+
 struct InteractiveSCNView: UIViewRepresentable {
     let scene: SCNScene
     let pointOfView: SCNNode
@@ -105,30 +124,52 @@ struct InteractiveSCNView: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> SCNView {
-        let v = SCNView()
-        v.backgroundColor = .black
+    func makeUIView(context: Context) -> SafeSCNView {
+        // Khung khởi tạo khác 0 tránh lỗi tỉ lệ 0/0 trong camera controller của SceneKit trên iOS 18
+        let v = SafeSCNView(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+        v.backgroundColor = UIColor(white: 0.08, alpha: 1.0)
+        v.autoenablesDefaultLighting = true
+        v.allowsCameraControl = true
+        v.isPlaying = true
+        v.antialiasingMode = .multisampling2X
         v.scene = scene
         v.pointOfView = pointOfView
-        v.allowsCameraControl = allowCameraControl
-        v.autoenablesDefaultLighting = false
-        v.antialiasingMode = .multisampling2X
+        v.lastAppliedScene = scene
+        v.initialPOV = pointOfView
+        v.pendingInitialLayout = true
         proxy?.scnView = v
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
         v.addGestureRecognizer(tap)
         context.coordinator.tapRecognizer = tap
+        tap.isEnabled = (onTapWorld != nil)
+
+        for gr in v.gestureRecognizers ?? [] where gr !== tap {
+            gr.isEnabled = allowCameraControl
+        }
         return v
     }
 
-    func updateUIView(_ v: SCNView, context: Context) {
+    func updateUIView(_ v: SafeSCNView, context: Context) {
         context.coordinator.parent = self
-        if v.scene !== scene { v.scene = scene }
-        if v.pointOfView !== pointOfView { v.pointOfView = pointOfView }
-        v.allowsCameraControl = allowCameraControl
         proxy?.scnView = v
-        context.coordinator.tapRecognizer?.isEnabled = (onTapWorld != nil)
+
+        // Chỉ gán lại scene & pointOfView khi THỰC SỰ đổi sang scene mới -> giữ nguyên góc xoay hiện tại!
+        if v.lastAppliedScene !== scene {
+            v.scene = scene
+            v.pointOfView = pointOfView
+            v.lastAppliedScene = scene
+            v.initialPOV = pointOfView
+            v.pendingInitialLayout = true
+            v.setNeedsLayout()
+        }
+
+        let tap = context.coordinator.tapRecognizer
+        tap?.isEnabled = (onTapWorld != nil)
+        for gr in v.gestureRecognizers ?? [] where gr !== tap {
+            gr.isEnabled = allowCameraControl
+        }
     }
 
     final class Coordinator: NSObject {
@@ -148,7 +189,8 @@ struct InteractiveSCNView: UIViewRepresentable {
                 .searchMode: SCNHitTestSearchMode.closest.rawValue,
                 .ignoreHiddenNodes: true
             ])
-            guard let first = hits.first else { return }
+            let meshHit = hits.first(where: { !($0.node.geometry is SCNSphere) }) ?? hits.first
+            guard let first = meshHit else { return }
             cb(first.worldCoordinates)
         }
     }
@@ -477,8 +519,6 @@ struct MeshTrimView: View {
                 pushUndo(before)
                 currentMesh = trimmed
                 detectedPlane = nil
-                let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
-                centerScn = bounds.centerScn
                 refreshGeometry(cutMask: nil)
                 statusText = "Đã cắt xong • Còn \(currentMesh.indices.count / 3) mặt"
             }
