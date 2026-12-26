@@ -267,6 +267,8 @@ struct CADPrepView: View {
     @State private var isBusy = false
     @State private var statusText = ""
     @State private var showSaveDialog = false
+    @State private var contactPlane: CADPrimitive?
+    @State private var showSection = false
     @State private var shareItem: ExportedShareItem?
     @State private var hasModified = false
 
@@ -323,6 +325,12 @@ struct CADPrepView: View {
                 .keyboardType(.decimalPad)
             Button("Áp dụng") { applyExactValueFromAlert() }
             Button("Hủy", role: .cancel) {}
+        }
+        .sheet(item: $contactPlane) { ref in
+            ContactPartWorkshop(mesh: currentMesh, mask: selectedMask, plane: ref)
+        }
+        .sheet(isPresented: $showSection) {
+            SectionWorkshop(mesh: currentMesh, primitives: primitives)
         }
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(url: item.url)
@@ -626,6 +634,12 @@ struct CADPrepView: View {
                 }
                 .buttonStyle(.bordered)
                 .frame(maxWidth: .infinity)
+
+                if cand.kind == .plane && selectedVertexCount >= 3 {
+                    Button("Phôi") { contactPlane = cand }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Phôi theo vết gãy")
+                }
 
                 Button("Chỉ lưu khung") {
                     dismissKeyboard()
@@ -949,8 +963,9 @@ struct CADPrepView: View {
                 .disabled(!canAlignXYZ)
                 .font(.caption.bold())
 
-                Button("Mịn giữ cạnh") {
-                    applyFeatureSmooth()
+                Menu("Công cụ") {
+                    Button("Mặt cắt / DXF / PCD") { showSection = true }
+                    Button("Mịn giữ cạnh") { applyFeatureSmooth() }
                 }
                 .buttonStyle(.bordered)
                 .font(.caption.bold())

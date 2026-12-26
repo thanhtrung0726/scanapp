@@ -13,13 +13,20 @@ jobs:
       cancel-in-progress: true
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: |
           curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xcodegen.zip
           unzip -q xcodegen.zip -d xcodegen_bin
           XCODEGEN_BIN=$(find xcodegen_bin -name xcodegen -type f | head -n 1)
           chmod +x "$XCODEGEN_BIN"
           "$XCODEGEN_BIN" generate
+      - name: Verify geometry and scan files
+        run: |
+          set -o pipefail
+          if ! python3 Tests/geometry.py 2>&1 | tee "$RUNNER_TEMP/tests.log"; then
+            head -25 "$RUNNER_TEMP/tests.log" | sed 's/^/::error::/'
+            exit 1
+          fi
       - name: Build iOS
         run: |
           set -o pipefail
@@ -31,7 +38,7 @@ jobs:
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Scan3D.app Payload/
           zip -r _gpt_Scan3D.ipa Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: _gpt_Scan3D-ipa
           path: _gpt_Scan3D.ipa
@@ -45,3 +52,4 @@ jobs:
           else
             gh release create "$tag" _gpt_Scan3D.ipa --target "$GITHUB_SHA" --prerelease --latest=false \
               --title "_gpt_Scan3D ${GITHUB_SHA::10}" --notes "Unsigned IPA · $GITHUB_SHA"
+          fi
