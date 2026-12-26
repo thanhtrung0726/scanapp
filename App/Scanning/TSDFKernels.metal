@@ -13,6 +13,7 @@ struct BilateralParams {
     int roiX1;
     int roiY0;
     int roiY1;
+    int protectEdges;
 };
 
 struct IntegrateSparseParams {
@@ -29,6 +30,7 @@ struct IntegrateSparseParams {
     int roiX1;
     int roiY0;
     int roiY1;
+    int protectEdges;
 };
 
 struct RaycastSparseParams {
@@ -44,7 +46,7 @@ struct RaycastSparseParams {
     int lutH;
     int minWeight;
     int stepScale;
-    int pad0;
+    int coverage;
     int roiOutX0;
     int roiOutX1;
     int roiOutY0;
@@ -124,6 +126,13 @@ kernel void bilateralFilterDepth(
         return;
     }
 
+    // Reduce the footprint near a depth step. Never replace invalid centers.
+    bool nearEdge = false;
+    if (p.protectEdges != 0 && x > 0 && x+1 < p.width && y > 0 && y+1 < p.height) {
+        float4 around = float4(inDepth[idx-1], inDepth[idx+1],
+                               inDepth[idx-p.width], inDepth[idx+p.width]);
+        nearEdge = !all(fabs(around - zc) < 0.0025f);
+    }
     float sumZ = 0.0f;
     float sumW = 0.0f;
     int y0 = max(0, y - 2);
@@ -139,7 +148,8 @@ kernel void bilateralFilterDepth(
             float zn = inDepth[rowBase + xx];
             if (!(zn > p.lo && zn < p.hi)) continue;
             float dz = zn - zc;
-            if (fabs(dz) < 0.003f) {
+            if (nearEdge && (abs(xx-x) > 1 || abs(yy-y) > 1)) continue;
+            if (fabs(dz) < (nearEdge ? 0.0015f : 0.003f)) {
                 float dx = float(xx - x);
                 float ws = exp(-(dx * dx + dy2) * 0.1953125f);
                 float wr = exp(-(dz * dz) * 154320.98765f);
@@ -150,6 +160,19 @@ kernel void bilateralFilterDepth(
         }
     }
     outDepth[idx] = (sumW > 0.0f) ? (sumZ / sumW) : zc;
+}
+
+// Use only contiguous support on the same surface. A one-sided estimate
+// requires two samples on that side. Never span a missing pixel or the far wall.
+inline int2 edgeSpan(device const float* depth, int i, int stride, float z) {
+    bool l = fabs(depth[i-stride] - z) < 0.0035f && depth[i-stride] > 0.0f;
+    bool r = fabs(depth[i+stride] - z) < 0.0035f && depth[i+stride] > 0.0f;
+    bool ll = l && fabs(depth[i-2*stride] - z) < 0.005f && depth[i-2*stride] > 0.0f;
+    bool rr = r && fabs(depth[i+2*stride] - z) < 0.005f && depth[i+2*stride] > 0.0f;
+    if (l && r) return int2(ll ? -2 : -1, rr ? 2 : 1);
+    if (ll) return int2(-2,0);
+    if (rr) return int2(0,2);
+    return int2(0);
 }
 
 kernel void integrateSparseTSDF(
@@ -235,19 +258,20 @@ kernel void integrateSparseTSDF(
     float diff = z - pCam.z;
     if (diff < -truncBack || diff > truncFront) return;
 
-    float a = filtDepth[row + u - 2];
-    float b = filtDepth[row + u + 2];
-    float c = filtDepth[(v - 2) * p.width + u];
-    float d = filtDepth[(v + 2) * p.width + u];
-    if (!(a > lo && a < hi && b > lo && b < hi && c > lo && c < hi && d > lo && d < hi)) return;
-    if (fabs(a - z) >= 0.005f || fabs(b - z) >= 0.005f ||
-        fabs(c - z) >= 0.005f || fabs(d - z) >= 0.005f) return;
-
     int iCenter = row + u;
-    int iA = row + u - 2;
-    int iB = row + u + 2;
-    int iC = (v - 2) * p.width + u;
-    int iD = (v + 2) * p.width + u;
+    int2 xs = int2(-2,2), ys = int2(-2,2);
+    if (p.protectEdges != 0) {
+        xs = edgeSpan(filtDepth, iCenter, 1, z);
+        ys = edgeSpan(filtDepth, iCenter, p.width, z);
+        if (xs.x == xs.y || ys.x == ys.y) return;
+    }
+    bool oneSided = xs.x == 0 || xs.y == 0 || ys.x == 0 || ys.y == 0;
+    int iA = iCenter + xs.x, iB = iCenter + xs.y;
+    int iC = iCenter + ys.x * p.width, iD = iCenter + ys.y * p.width;
+    float a = filtDepth[iA], b = filtDepth[iB], c = filtDepth[iC], d = filtDepth[iD];
+    if (!(a > lo && a < hi && b > lo && b < hi && c > lo && c < hi && d > lo && d < hi)) return;
+    if (fabs(a-z) >= 0.005f || fabs(b-z) >= 0.005f ||
+        fabs(c-z) >= 0.005f || fabs(d-z) >= 0.005f) return;
 
     float3 pSurf = float3(rayLUTX[iCenter] * z, rayLUTY[iCenter] * z, z);
     float3 pA = float3(rayLUTX[iA] * a, rayLUTY[iA] * a, a);
@@ -257,7 +281,7 @@ kernel void integrateSparseTSDF(
 
     float3 rawN = cross(pB - pA, pD - pC);
     float nLen = length(rawN);
-    if (nLen <= 1e-6f) return;
+    if (nLen <= (p.protectEdges != 0 ? 1e-9f : 1e-6f)) return;
     float3 nrm = rawN / nLen;
     if (dot(nrm, pSurf) > 0.0f) nrm = -nrm;
 
@@ -266,6 +290,7 @@ kernel void integrateSparseTSDF(
 
     float tsdf = clamp(diff / truncFront, -1.0f, 1.0f);
     float wAdd = max(1.5f, 8.0f * cosTheta * cosTheta);
+    if (oneSided) wAdd = max(1.0f, 0.45f * wAdd);
     float oldW = float(rawW);
     float oldSdf = float(sdfPool[voxelIdx]) * INV_INT16_MAX;
     float totalW = oldW + wAdd;
@@ -436,6 +461,7 @@ kernel void raycastSparseLive(
     device const float* rayLUTY [[buffer(4)]],
     device uchar4* outBGRA [[buffer(5)]],
     constant RaycastSparseParams& p [[buffer(6)]],
+    device const float* liveDepth [[buffer(7)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int u = int(gid.x);
@@ -453,6 +479,27 @@ kernel void raycastSparseLive(
         int xFull = clamp(u * p.stepScale, 0, p.lutW - 1);
         int yFull = clamp(v * p.stepScale, 0, p.lutH - 1);
         int li = yFull * p.lutW + xFull;
+        if (p.coverage != 0) {
+            // Project the actual measured point, not the nearest unrelated
+            // surface along its ray. No measurement stays transparent.
+            float z = liveDepth[li];
+            if (!(z > 0.0f && isfinite(z))) { outBGRA[outIdx] = uchar4(0); return; }
+            float3 cam = float3(rayLUTX[li]*z, rayLUTY[li]*z, z);
+            float3 world = (p.camPose * float4(cam,1.0f)).xyz;
+            float voxel = p.boxMinAndVoxel.w;
+            int3 g = int3(floor(world / voxel));
+            int ptr = lookupBlock(hashTable, g >> 3);
+            int support = 0;
+            if (ptr >= 0) {
+                int3 l = g & 7;
+                int id = ptr*512 + (l.z << 6) + (l.y << 3) + l.x;
+                float residual = fabs(float(sdfPool[id]) * INV_INT16_MAX * p.boxMaxAndTrunc.w);
+                if (residual <= 1.5f * voxel) support = int(weightPool[id]);
+            }
+            outBGRA[outIdx] = support < 12 ? uchar4(36,43,201,206)
+                : (support < 48 ? uchar4(14,163,205,206) : uchar4(82,184,21,206));
+            return;
+        }
         dCam = normalize(float3(rayLUTX[li], rayLUTY[li], 1.0f));
     } else {
         float px = float(u) * float(p.stepScale) + 0.5f * float(p.stepScale);

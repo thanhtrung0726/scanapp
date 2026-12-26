@@ -14,6 +14,7 @@ private struct BilateralParamsGPU {
     var roiX1: Int32
     var roiY0: Int32
     var roiY1: Int32
+    var protectEdges: Int32 = 1
 }
 
 private struct IntegrateSparseParamsGPU {
@@ -30,6 +31,7 @@ private struct IntegrateSparseParamsGPU {
     var roiX1: Int32
     var roiY0: Int32
     var roiY1: Int32
+    var protectEdges: Int32 = 1
 }
 
 private struct RaycastSparseParamsGPU {
@@ -45,7 +47,7 @@ private struct RaycastSparseParamsGPU {
     var lutH: Int32
     var minWeight: Int32
     var stepScale: Int32
-    var pad0: Int32 = 0
+    var coverage: Int32 = 0
     var roiOutX0: Int32
     var roiOutX1: Int32
     var roiOutY0: Int32
@@ -64,6 +66,8 @@ final class MetalTSDFEngine {
     static let voxelsPerBlock = 512
     static let maxBlocks = 81920
 
+    var showCoverage = false
+    var protectEdges = true
     private(set) var voxelSize: Float = 0.0010
     private(set) var truncFront: Float = 0.0045
     private(set) var truncBack: Float = 0.0024
@@ -283,8 +287,9 @@ final class MetalTSDFEngine {
         )
         guard let cb = cmdQueue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else {
-            return UnsafePointer(dst)
+            return nil
         }
+        params.protectEdges = protectEdges ? 1 : 0
         enc.setComputePipelineState(bilateralPSO)
         enc.setBuffer(rawBuf, offset: 0, index: 0)
         enc.setBuffer(filtBuf, offset: 0, index: 1)
@@ -296,6 +301,7 @@ final class MetalTSDFEngine {
         cb.commit()
         cb.waitUntilCompleted()
 
+        guard cb.status == .completed else { return nil }
         return UnsafePointer(filtBuf.contents().assumingMemoryBound(to: Float.self))
     }
 
@@ -409,6 +415,7 @@ final class MetalTSDFEngine {
                 roiX0: Int32(roiX0), roiX1: Int32(roiX1),
                 roiY0: Int32(roiY0), roiY1: Int32(roiY1)
             )
+            iParams.protectEdges = protectEdges ? 1 : 0
             encInt.setComputePipelineState(integratePSO)
             encInt.setBuffer(sdfPoolBuffer, offset: 0, index: 0)
             encInt.setBuffer(weightPoolBuffer, offset: 0, index: 1)
@@ -445,6 +452,8 @@ final class MetalTSDFEngine {
                 roiOutY0: max(0, roiY0 / ds - 1),
                 roiOutY1: min(outH - 1, roiY1 / ds + 1)
             )
+            rParams.coverage = showCoverage ? 1 : 0
+            encRay.setBuffer(filtBuf, offset: 0, index: 7)
             encRay.setComputePipelineState(raycastLivePSO)
             encRay.setBuffer(hashTableBuffer, offset: 0, index: 0)
             encRay.setBuffer(sdfPoolBuffer, offset: 0, index: 1)
@@ -591,6 +600,9 @@ final class MetalTSDFEngine {
 
         guard let cb = cmdQueue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else { return nil }
+        guard let filtered = filtDepthBuffer else { return nil }
+        params.coverage = showCoverage && hasLUT ? 1 : 0
+        enc.setBuffer(filtered, offset: 0, index: 7)
         enc.setComputePipelineState(raycastLivePSO)
         enc.setBuffer(hashTableBuffer, offset: 0, index: 0)
         enc.setBuffer(sdfPoolBuffer, offset: 0, index: 1)

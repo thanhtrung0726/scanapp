@@ -855,12 +855,14 @@ private enum MergeStep {
 }
 
 private enum MergeResolution: String, CaseIterable {
+    case detail = "0.8 mm"
     case fine = "Mịn 1.0mm"
     case medium = "Vừa 1.35mm"
     case coarse = "Lớn 1.8mm"
 
     var voxelSize: Float {
         switch self {
+        case .detail: return 0.0008
         case .fine: return 0.0010
         case .medium: return 0.00135
         case .coarse: return 0.0018
@@ -914,7 +916,7 @@ struct MeshMergeView: View {
     @State private var previewEye = SCNNode()
     @State private var previewDefaultEyeZ: Float = 0.35
 
-    @State private var resolution: MergeResolution = .medium
+    @State private var resolution: MergeResolution = .fine
     @State private var isBusy = false
     @State private var statusText = ""
 
@@ -1684,7 +1686,7 @@ struct MeshMergeView: View {
             let merged = MeshMergeEngine.fuseMeshes(itemsToFuse, voxelSize: voxel)
             DispatchQueue.main.async {
                 guard !merged.vertices.isEmpty else {
-                    statusText = "Không thể hòa lưới (vui lòng kiểm tra lại căn chỉnh)"
+                    statusText = "Không thể ghép trọn lưới • Thử voxel lớn hơn hoặc kiểm tra căn chỉnh"
                     step = .select
                     return
                 }

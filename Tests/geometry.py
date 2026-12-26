@@ -21,7 +21,14 @@ parts = [
     (root / "App/MeshTools/Repair.swift").read_text(),
     (root / "App/CADPrep/Section.swift").read_text(),
     (root / "App/CADPrep/ContactPart.swift").read_text(),
+    (root / "App/Scanning/ScanQuality.swift").read_text(),
+    part("Scanning/Mesher.swift", "struct SparseTSDFSnapshot", "final class TSDFMesher"),
+    "enum TSDFMesher {",
+    part("Scanning/Mesher.swift", "private static let cubeEdges", "    init()"),
+    part("Scanning/Mesher.swift", "static func extractSparseMesh(from", "static func makeSceneGeometry") + "}",
+    "enum MeshMergeEngine {" + (root / "App/MeshTools/MeshTools.swift").read_text().split("enum MeshMergeEngine {", 1)[1],
     (root / "Tests/GeometryChecks.swift").read_text(),
+    (root / "Tests/ScanChecks.swift").read_text(),
 ]
 with tempfile.TemporaryDirectory() as folder:
     main = Path(folder) / "main.swift"

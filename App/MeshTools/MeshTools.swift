@@ -1098,6 +1098,7 @@ enum MeshMergeEngine {
         var sdfPool = [Int16](repeating: 32767, count: chunkBlocks * 512)
         var weightPool = [UInt8](repeating: 0, count: chunkBlocks * 512)
         var blockCount = 0
+        var incomplete = false
 
         func getOrAllocBlock(_ bx: Int32, _ by: Int32, _ bz: Int32) -> Int {
             var slot = Int(((UInt32(bitPattern: bx) &* 73856093)
@@ -1156,7 +1157,7 @@ enum MeshMergeEngine {
 
                         let bx = gx >> 3
                         let ptr = getOrAllocBlock(bx, by, bz)
-                        if ptr < 0 { continue }
+                        if ptr < 0 { incomplete = true; return }
                         let vIdx = ptr * 512 + (lz | ly | Int(gx & 7))
                         let oldW = Float(weightPool[vIdx])
                         let oldSdf = Float(sdfPool[vIdx]) * invInt16
@@ -1183,6 +1184,7 @@ enum MeshMergeEngine {
             var validN = [Bool](repeating: false, count: vCount)
 
             for i in 0..<vCount {
+                if incomplete { return MeshData() }
                 let lv = mesh.vertices[i]
                 guard lv.x.isFinite && lv.y.isFinite && lv.z.isFinite else { continue }
                 let p4 = xf * SIMD4<Float>(lv, 1)
@@ -1203,6 +1205,7 @@ enum MeshMergeEngine {
 
             // Nội suy trọng tâm tam giác (barycentric grid) cho mặt lớn hơn 1.25× voxelSize
             for k in stride(from: 0, to: mesh.indices.count, by: 3) {
+                if incomplete { return MeshData() }
                 let i0 = Int(mesh.indices[k]), i1 = Int(mesh.indices[k + 1]), i2 = Int(mesh.indices[k + 2])
                 guard i0 >= 0, i0 < vCount, i1 >= 0, i1 < vCount, i2 >= 0, i2 < vCount else { continue }
                 guard validN[i0], validN[i1], validN[i2] else { continue }
@@ -1231,7 +1234,7 @@ enum MeshMergeEngine {
             }
         }
 
-        guard blockCount > 0 else { return MeshData() }
+        guard blockCount > 0, !incomplete else { return MeshData() }
         let snap = SparseTSDFSnapshot(
             voxelSize: voxelSize,
             blockCount: blockCount,

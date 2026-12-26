@@ -28,7 +28,7 @@ enum ScanMarkerMode: String, CaseIterable {
 }
 
 enum ScanScaleMode: String, CaseIterable {
-    case detail = "Chi tiết"
+    case detail = "0.8 mm"
     case small = "Nhỏ 1.0"
     case medium = "Vừa 1.35"
     case large = "Lớn 1.8"
@@ -214,6 +214,7 @@ struct ContentView: View {
     @State private var screen: AppScreen = .home
     @State private var confirmDelete = false
     @State private var showOptions = false
+    @State private var qualitySettings = false
 
     var body: some View {
         Group {
@@ -268,12 +269,26 @@ struct ContentView: View {
             case .idle:
                 idleControls
             case .scanning:
-                scanningControls
+                if !s.isMarkerPreScan {
+                HStack {
+                    if s.hasMetal {
+                        Button(s.coverage ? "Độ phủ" : "Bề mặt") { s.toggleCoverage() }
+                            .buttonStyle(.bordered)
+                        if s.coverage { Text("🔴 Thiếu  🟡 Ít  🟢 Dày") }
+                    }
+                    Spacer()
+                    Text(s.liveQuality)
+                }
+                .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.68)
+                .padding(.horizontal)
+            }
+            scanningControls
             case .finished:
                 finishedControls
             }
         }
         .padding(.bottom, 8)
+        .sheet(isPresented: $qualitySettings) { QualitySettings(scanner: s) }
         .sheet(item: $s.shareItem) { item in
             ActivityShareSheet(url: item.url)
         }
@@ -454,6 +469,12 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
+            Button {
+                qualitySettings = true
+            } label: {
+                Label(String(format: "Chất lượng & hiệu chuẩn  ×%.5f", s.applyScale ? s.savedScale : 1),
+                      systemImage: "slider.horizontal.3")
+            }.font(.caption.bold()).buttonStyle(.bordered)
             Text(s.modeDescription)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -517,6 +538,9 @@ struct ContentView: View {
 
                 Button("Xóa", role: .destructive) { confirmDelete = true }
                     .buttonStyle(.bordered)
+            }
+            if !s.qualityReport.isEmpty {
+                ShareLink("Chia sẻ báo cáo quét", item: s.qualityReport).font(.caption)
             }
             if let url = s.file {
                 ShareLink("Gửi \(url.lastPathComponent)", item: url)
@@ -889,6 +913,46 @@ enum Format: String, CaseIterable {
 struct Sample { var p: SIMD3<Float>; var n: SIMD3<Float> }
 
 final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate {
+    @Published var coverage = true
+    @Published var protectEdges = true
+    @Published var enableLoop = true
+    @Published var applyScale = !UserDefaults.standard.bool(forKey: "scan.scale.disabled") {
+        didSet { UserDefaults.standard.set(!applyScale, forKey: "scan.scale.disabled") }
+    }
+    @Published var liveQuality = ""
+    @Published var qualityReport = ""
+    var hasMetal: Bool { gpuMesher != nil }
+    private var calibrationKey: String {
+        "scan.depth.scale.v1.\(Int((scaleMode.voxelSize*1_000_000).rounded())).\(mirror45)"
+    }
+    var savedScale: Float {
+        let value = UserDefaults.standard.float(forKey: calibrationKey)
+        return (0.95...1.05).contains(value) ? value : 1
+    }
+    func setScale(_ factor: Float) {
+        UserDefaults.standard.set(factor, forKey: calibrationKey)
+        applyScale = true
+    }
+    func toggleCoverage() {
+        coverage.toggle()
+        liveOverlayImage = nil
+        let enabled = coverage
+        queue.async { self.gpuMesher?.showCoverage = enabled }
+    }
+    private let workspace = DepthWorkspace()
+    private var activeScale: Float = 1
+    private var activeLoop = true
+    private var orbit = ScanOrbit()
+    private var anchor = [Sample]()
+    private var pivot = SIMD3<Float>.zero
+    private var fpsTime: Double = 0
+    private var fpsFrames = 0
+    private var fps = 0
+    private var dropouts = 0
+    private var wasLost = false
+    private var qualityFrames = 0
+    private var integratedFrames = 0
+
     @Published var depth: Float = 450
     @Published var phase: ScanPhase = .idle
     @Published var objectMode: ScanObjectMode = .staticModel
@@ -1216,6 +1280,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     private func resetTrackingBuffers() {
+        orbit = ScanOrbit()
+        anchor.removeAll(keepingCapacity: false)
         icpCloud.removeAll(keepingCapacity: true)
         icpCloud.reserveCapacity(maxICPPoints)
         icpSum = SIMD3<Float>()
@@ -1319,6 +1385,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let chosenMarkerMode = markerMode
         let chosenScaleMode = scaleMode
         let chosenMirror = mirror45
+        let factor: Float = applyScale ? savedScale : 1
+        let edges = protectEdges, heat = coverage, loop = enableLoop
+        qualityReport = ""
+        liveQuality = ""
         let usePreScan = (chosenMarkerMode == .marker && preScanMarkers)
         phase = .scanning
         isMarkerPreScan = usePreScan
@@ -1336,6 +1406,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.activeObjectMode = chosenObjectMode
             self.activeMarkerMode = chosenMarkerMode
             self.activeScaleMode = chosenScaleMode
+            self.activeScale = factor
+            self.activeLoop = loop
+            self.gpuMesher?.showCoverage = heat
+            self.gpuMesher?.protectEdges = edges
+            self.fpsTime = CACurrentMediaTime()
+            self.fpsFrames = 0
+            self.fps = 0
+            self.dropouts = 0
+            self.wasLost = false
+            self.qualityFrames = 0
+            self.integratedFrames = 0
             self.activeMirror45 = chosenMirror
             self.activeMarkerPreScan = usePreScan
             self.preScanInitialized = false
@@ -1419,7 +1500,17 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             let denseSnap = useGPU ? nil : self.fallbackMesher.makeSnapshot()
             let gen = self.scanGeneration
             let scale = useGPU ? self.activeScaleMode.shortLabel : "CPU • voxel 1.5 mm"
-            let modeSummary = "\(self.activeObjectMode.rawValue) • \(self.activeMarkerMode.rawValue) • \(scale)"
+            let gain = String(format: "×%.6f", self.activeScale)
+            let modeSummary = "\(self.activeObjectMode.rawValue) • \(self.activeMarkerMode.rawValue) • \(scale) • \(gain)"
+            let orbitState = !self.activeLoop ? "tắt" : (self.orbit.closed ? "đã khớp" : "chưa xác nhận")
+            let report = """
+            _gpt_Scan3D • \(Date())
+            \(modeSummary) • Gương \(self.activeMirror45)
+            Giới hạn \(Int(self.currentDepthLimit)) mm • Giữ mép \(self.gpuMesher?.protectEdges == true)
+            Khung đang ghi \(self.qualityFrames) • Lượt tích hợp \(self.integratedFrames) • Lượt mất bám \(self.dropouts)
+            Góc ước tính \(self.orbit.degrees)° • Khép vòng \(orbitState)
+            \(self.blockSummary())
+            """
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -1480,6 +1571,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     SCNTransaction.animationDuration = 0
                     if let geo { self.modelNode.geometry = geo }
                     SCNTransaction.commit()
+                    self.qualityReport = report + "\n\(triCount) tam giác • \(finalMesh.vertices.count) đỉnh"
                     self.inspectEye.position = SCNVector3(0, 0, eyeZ)
                     self.status = triCount > 0 ? "Hoàn tất: \(triCount) mặt (\(finalMesh.vertices.count) đỉnh)" : "Chưa thu được bề mặt"
                 }
@@ -1489,7 +1581,10 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     guard !finalMesh.vertices.isEmpty else { return }
                     Task { @MainActor in
                         ScanLibraryStore.shared.saveScan(mesh: finalMesh, modeSummary: modeSummary) { record in
-                            guard let record else { return }
+                            guard let record else {
+                                self.status = "Không lưu được vào Local • Hãy xuất file"
+                                return
+                            }
                             self.queue.async {
                                 guard self.scanGeneration == gen else { return }
                                 self.currentSavedScanID = record.id
@@ -1784,16 +1879,19 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         let map = data.depthDataMap
         CVPixelBufferLockBaseAddress(map, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(map) else { return }
+        guard let inputDepth = CVPixelBufferGetBaseAddress(map) else { return }
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let row = CVPixelBufferGetBytesPerRow(map)
+        let base = workspace.corrected(inputDepth, width: w, height: h, row: row,
+                                       factor: currentPhase == .scanning ? activeScale : 1)
 
         let mirrorNow = (currentPhase == .idle) ? currentMirror45 : activeMirror45
         ensureRayLUT(w: w, h: h, cal: cal, mirrorX: mirrorNow)
 
         let k = cal.intrinsicMatrix
-        let s = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
-        let fx = k[0][0] * s, fy = k[1][1] * s, cx = k[2][0] * s, cy = k[2][1] * s
+        let sx = Float(w) / Float(cal.intrinsicMatrixReferenceDimensions.width)
+        let sy = Float(h) / Float(cal.intrinsicMatrixReferenceDimensions.height)
+        let fx = k[0][0] * sx, fy = k[1][1] * sy, cx = k[2][0] * sx, cy = k[2][1] * sy
         let fxSigned: Float = mirrorNow ? -fx : fx
         let lo: Float = 0.14
         let hi = currentDepthLimit / 1000
@@ -1837,15 +1935,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                     let z = filtPtr[fRow + x]
                     guard z > lo, z < hi else { continue }
                     let p = point(x, y, z)
-                    let a = filtPtr[fRow + x - 2]
-                    let b = filtPtr[fRow + x + 2]
-                    let c = filtPtr[(y - 2) * w + x]
-                    let d = filtPtr[(y + 2) * w + x]
+                    let i = fRow + x
+                    var xs = SIMD2<Int>(-2,2), ys = SIMD2<Int>(-2,2)
+                    if gpu.protectEdges {
+                        guard let a = ScanQuality.span(filtPtr,i,1,z),
+                              let b = ScanQuality.span(filtPtr,i,w,z) else { continue }
+                        xs = a; ys = b
+                    }
+                    let a = filtPtr[i+xs.x], b = filtPtr[i+xs.y]
+                    let c = filtPtr[i+ys.x*w], d = filtPtr[i+ys.y*w]
                     guard a > lo, b > lo, c > lo, d > lo,
-                          abs(a - z) < 0.005, abs(b - z) < 0.005,
-                          abs(c - z) < 0.005, abs(d - z) < 0.005 else { continue }
-                    var n = simd_normalize(simd_cross(point(x + 2, y, b) - point(x - 2, y, a),
-                                                      point(x, y + 2, d) - point(x, y - 2, c)))
+                          abs(a-z) < 0.005, abs(b-z) < 0.005,
+                          abs(c-z) < 0.005, abs(d-z) < 0.005 else { continue }
+                    let dx = point(x+xs.y,y,b) - point(x+xs.x,y,a)
+                    let dy = point(x,y+ys.y,d) - point(x,y+ys.x,c)
+                    var n = simd_normalize(simd_cross(dx,dy))
                     if simd_dot(n, p) > 0 { n = -n }
                     if -simd_dot(n, simd_normalize(p)) > 0.34 {
                         samples.append(Sample(p: p, n: n))
@@ -1856,6 +1960,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 }
             }
         } else {
+            // A failed Metal frame must never fuse the prior depth buffer.
+            if gpuMesher != nil { return }
             let hw = w / 2, hh = h / 2
             if filtW != hw || filtH != hh || filtDepth.count != hw * hh {
                 filtDepth = [Float](repeating: 0, count: hw * hh)
@@ -2079,6 +2185,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 framesSinceIntegrate = 0
                             } else {
                                 fallbackMesher.integrate(samples: samples, pose: pose)
+                                integratedThisFrame = true
                             }
                             if !isRelocBusy,
                                let vf = buildVisualFrame(videoBuffer: videoBuffer, filtPtr: activeFiltPtr, depthBase: base, depthRow: row,
@@ -2117,6 +2224,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         framesSinceIntegrate = 0
                     } else {
                         fallbackMesher.integrate(samples: samples, pose: pose)
+                        integratedThisFrame = true
                     }
                     lastQuat = qNow
                     if shouldRunPhysicalMarkers && !detectedPhysical.isEmpty {
@@ -2165,6 +2273,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                         }
                     }
 
+                    if recordingNow && mEst.meanErr < 0.0038 {
+                        chosenPose = loopPose(chosenPose, samples: samples, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, hi: hi)
+                    }
                     lastDeltaPose = chosenPose * prevPose.inverse
                     pose = chosenPose
                     lastQuat = qNow
@@ -2198,6 +2309,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                 }
                             } else if doIntegrate {
                                 fallbackMesher.integrate(samples: samples, pose: pose)
+                                integratedThisFrame = true
                                 lastIntegratedPose = pose
                                 framesSinceIntegrate = 0
                             } else {
@@ -2235,7 +2347,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                             : nil)
                     if let res {
                         let prevPose = pose
-                        pose = res.pose
+                        pose = recordingNow && res.rms < 0.0022
+                                ? loopPose(res.pose, samples: samples, fx: fxSigned, fy: fy, cx: cx, cy: cy, w: w, h: h, hi: hi)
+                                : res.pose
                         lastDeltaPose = pose * prevPose.inverse
                         lastQuat = qNow
                         lostFrames = 0
@@ -2266,6 +2380,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                                     }
                                 } else if doIntegrate {
                                     fallbackMesher.integrate(samples: samples, pose: pose)
+                                    integratedThisFrame = true
                                     lastIntegratedPose = pose
                                     framesSinceIntegrate = 0
                                 } else {
@@ -2372,9 +2487,31 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             }
         }
 
+        if currentPhase == .scanning && recordingNow && !activeMarkerPreScan {
+            qualityFrames += 1
+            if integratedThisFrame { integratedFrames += 1 }
+            if hasFirstShotNow && !trackingLockedNow {
+                if !wasLost { dropouts += 1 }
+                wasLost = true
+                orbit.reject()
+            } else { wasLost = false }
+            if activeLoop && anchor.isEmpty && trackingLockedNow && hasFirstShotNow && samples.count > 120 {
+                let step = max(1,(samples.count+47999)/48000)
+                pivot = .zero
+                for i in stride(from: 0, to: samples.count, by: step) {
+                    let a = pose * SIMD4<Float>(samples[i].p,1)
+                    let b = pose * SIMD4<Float>(samples[i].n,0)
+                    let point = SIMD3<Float>(a.x,a.y,a.z)
+                    anchor.append(Sample(p: point,n: SIMD3(b.x,b.y,b.z)))
+                    pivot += point
+                }
+                pivot /= Float(anchor.count)
+                _ = orbit.observe(pose)
+            }
+        }
         if currentPhase == .scanning && hasFirstShotNow {
             if let gpu = gpuMesher {
-                if !integratedThisFrame && wantLiveRender && !skippedLiveRenderForHold {
+                if !integratedThisFrame && wantLiveRender && (!skippedLiveRenderForHold || gpu.showCoverage) {
                     gpuLiveImg = gpu.renderLiveWaxImage(
                         camPose: pose,
                         fx: fxSigned, fy: fy, cx: cx, cy: cy,
@@ -2451,6 +2588,15 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             for i in 0..<redMemUpdate.count { redMemUpdate[i].x = 1.0 - redMemUpdate[i].x }
         }
 
+        fpsFrames += 1
+        if now - fpsTime >= 1 {
+            fps = Int((Double(fpsFrames)/(now-fpsTime)).rounded())
+            fpsFrames = 0
+            fpsTime = now
+        }
+        let orbitNote = activeLoop ? (orbit.closed ? " • Khớp đầu" : " • \(orbit.degrees)°") : ""
+        let metrics = "\(fps) fps" + orbitNote
+        let heat = gpuMesher?.showCoverage == true
         let frameCopy = frame
         let lockedCopy = trackingLockedNow
         let firstShotCopy = hasFirstShotNow
@@ -2466,7 +2612,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             if self.phase == .scanning {
                 if self.isTrackingLocked != lockedCopy { self.isTrackingLocked = lockedCopy }
                 if self.hasStartedFirstShot != firstShotCopy { self.hasStartedFirstShot = firstShotCopy }
-                if let gpuLiveImg { self.liveOverlayImage = gpuLiveImg }
+                if self.liveQuality != metrics { self.liveQuality = metrics }
+                if heat && !lockedCopy { self.liveOverlayImage = nil }
+                else if let gpuLiveImg, self.coverage == heat { self.liveOverlayImage = gpuLiveImg }
             }
             if frameCopy % 2 == 0 || self.phase == .scanning {
                 if self.status != message { self.status = message }
@@ -2656,11 +2804,30 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     }
 
     // ICP point-to-plane Frame-to-Model TSDF Raycast (có fallback icpCloud khi khởi tạo / wideCapture)
+    private func loopPose(_ estimate: simd_float4x4, samples: [Sample], fx: Float, fy: Float,
+                          cx: Float, cy: Float, w: Int, h: Int, hi: Float) -> simd_float4x4 {
+        guard activeLoop, !anchor.isEmpty else { return estimate }
+        guard orbit.observe(estimate), frame % 2 == 0 else { return estimate }
+        // Fit against immutable first-view points. Using the live volume here
+        // would compare the current pose against its own accumulated drift.
+        guard let fit = align(samples, initPose: estimate, fx: fx, fy: fy, cx: cx, cy: cy,
+                              w: w, h: h, maxDepth: hi, roiX0: 0, roiX1: w-1, roiY0: 0, roiY1: h-1,
+                              useAnchor: true) else {
+            orbit.reject()
+            return estimate
+        }
+        guard let corrected = orbit.confirm(current: estimate, fit: fit.pose, frame: frame,
+                                             pivot: pivot, rms: fit.rms, ratio: fit.inlierRatio,
+                                             count: fit.count, degenerate: fit.isDegenerate) else { return estimate }
+        // A locked external reference takes precedence over geometry.
+        return activeMarkerMapLocked ? estimate : corrected
+    }
+
     private func align(_ samples: [Sample], initPose: simd_float4x4,
                        fx: Float, fy: Float, cx: Float, cy: Float, w: Int, h: Int,
                        maxDepth: Float,
                        roiX0: Int, roiX1: Int, roiY0: Int, roiY1: Int,
-                       wideCapture: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, overlapRatio: Float, count: Int, isDegenerate: Bool)? {
+                       wideCapture: Bool = false, useAnchor: Bool = false) -> (rms: Float, pose: simd_float4x4, inlierRatio: Float, overlapRatio: Float, count: Int, isDegenerate: Bool)? {
         let gw = w / 4, gh = h / 4
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
@@ -2673,7 +2840,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             let rX1 = wideCapture ? (w - 1) : roiX1
             let rY0 = wideCapture ? 0 : roiY0
             let rY1 = wideCapture ? (h - 1) : roiY1
-            if let gpu = gpuMesher {
+            if useAnchor {
+                hits = 0
+            } else if let gpu = gpuMesher {
                 hits = gpu.raycastForICP(camPose: camPose, fx: fx, fy: fy, cx: cx, cy: cy,
                                          gw: gw, gh: gh, minDepth: 0.08, maxDepth: maxDepth + 0.08,
                                          roiX0: rX0, roiX1: rX1, roiY0: rY0, roiY1: rY1,
@@ -2687,7 +2856,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             for i in 0..<ref.count { ref[i] = nil; zbuf[i] = .greatestFiniteMagnitude }
             let toCam = camPose.inverse
             let camPos = SIMD3<Float>(camPose.columns.3.x, camPose.columns.3.y, camPose.columns.3.z)
-            for m in icpCloud {
+            for m in (useAnchor ? anchor : icpCloud) {
                 if simd_dot(camPos - m.p, m.n) <= 0 { continue }
                 let q = toCam * SIMD4(m.p, 1)
                 guard q.z > 0.04 else { continue }
@@ -2719,7 +2888,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             } else if iter == 0 {
                 projectRef(using: t)
             }
-            let maxDist: Float = wideCapture
+            let maxDist: Float = useAnchor ? (iter < 3 ? 0.010 : 0.0045) : wideCapture
                 ? (iter < 4 ? 0.045 : 0.012)
                 : (iter < 3 ? 0.045 : 0.012)
             var center = SIMD3<Float>()
