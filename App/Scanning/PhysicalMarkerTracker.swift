@@ -21,6 +21,11 @@ struct DetectedPhysicalMarker {
     var physRadius: Float
     var score: Float
     var matchedID: Int
+    var checkPrintedSize = false
+
+    func matchesSize(of marker: GlobalPhysicalMarker) -> Bool {
+        !checkPrintedSize || PrintedRing.compatible(physRadius * 2, marker.physRadius * 2)
+    }
 }
 
 struct GlobalPhysicalMarker {
@@ -249,13 +254,14 @@ final class PhysicalMarkerTracker {
                 filtPtr: UnsafePointer<Float>?,
                 depthBase: UnsafeMutableRawPointer,
                 depthRow: Int,
-                w: Int, h: Int,
+                w depthW: Int, h depthH: Int,
                 lo: Float, hi: Float,
                 rayLUTX: [Float], rayLUTY: [Float],
-                markerPriorityMode: Bool = false) -> [DetectedPhysicalMarker] {
-        guard w >= 48, h >= 48,
-              rayLUTX.count == w * h,
-              rayLUTY.count == w * h,
+                markerPriorityMode: Bool = false,
+                staticRings: Bool = false) -> [DetectedPhysicalMarker] {
+        guard depthW >= 48, depthH >= 48,
+              rayLUTX.count == depthW * depthH,
+              rayLUTY.count == depthW * depthH,
               let vb = videoBuffer,
               CVPixelBufferGetPlaneCount(vb) > 0 else {
             return []
@@ -270,6 +276,14 @@ final class PhysicalMarkerTracker {
         let yRow = CVPixelBufferGetBytesPerRowOfPlane(vb, 0)
         guard vw >= 32, vh >= 32 else { return [] }
 
+        // Keep small white cores visible even if TrueDepth supplies a smaller depth map.
+        // Bound the search cost. Refine edges on the original video plane below.
+        guard !staticRings || vw * depthH == vh * depthW else { return [] }
+        let scale = staticRings ? min(1.0, 1280.0 / Double(max(vw, vh))) : 1.0
+        let w = staticRings ? Int((Double(vw) * scale).rounded()) : depthW
+        let h = staticRings ? Int((Double(vh) * scale).rounded()) : depthH
+        let toDepthX = Float(depthW) / Float(w)
+        let toDepthY = Float(depthH) / Float(h)
         let total = w * h
         let intStride = w + 1
         let intCount = intStride * (h + 1)
@@ -325,6 +339,18 @@ final class PhysicalMarkerTracker {
 
         @inline(__always)
         func sampleBilinearGray(_ fx: Float, _ fy: Float) -> Float {
+            if staticRings {
+                // Native luminance for the ring and its edges, in search-grid coordinates.
+                let x = min(Float(vw - 1), max(0, fx * Float(vw) / Float(w)))
+                let y = min(Float(vh - 1), max(0, fy * Float(vh) / Float(h)))
+                let ix = min(vw - 2, Int(x)), iy = min(vh - 2, Int(y))
+                let p = iy * yRow + ix
+                let u = x - Float(ix), v = y - Float(iy)
+                func gray(_ i: Int) -> Float { Float(Self.gammaLUT[Int(yPtr[i])]) }
+                let top = gray(p) * (1 - u) + gray(p + 1) * u
+                let bottom = gray(p + yRow) * (1 - u) + gray(p + yRow + 1) * u
+                return top * (1 - v) + bottom * v
+            }
             let x0 = max(0, min(w - 2, Int(floor(fx))))
             let y0 = max(0, min(h - 2, Int(floor(fy))))
             let tx = fx - Float(x0)
@@ -338,10 +364,10 @@ final class PhysicalMarkerTracker {
 
         @inline(__always)
         func sampleFullDepth(_ px: Int, _ py: Int) -> Float {
-            let cx = max(0, min(w - 1, px))
-            let cy = max(0, min(h - 1, py))
+            let cx = max(0, min(depthW - 1, Int((Float(px) * toDepthX).rounded())))
+            let cy = max(0, min(depthH - 1, Int((Float(py) * toDepthY).rounded())))
             if let fp = filtPtr {
-                let fz = fp[cy * w + cx]
+                let fz = fp[cy * depthW + cx]
                 if fz > lo && fz < hi { return fz }
             }
             return depthBase.advanced(by: cy * depthRow).assumingMemoryBound(to: Float32.self)[cx]
@@ -361,13 +387,14 @@ final class PhysicalMarkerTracker {
         }
 
         let margin = 10
+        let seedStep = staticRings && max(w,h) <= 640 ? 1 : 2
         var results: [DetectedPhysicalMarker] = []
         results.reserveCapacity(40)
 
         // Stage 1: Tìm lõi tròn trắng/xám (I) của marker vòng đồng tâm kiểu WhyCon
-        for sy in stride(from: margin, to: h - margin, by: 2) {
+        for sy in stride(from: margin, to: h - margin, by: seedStep) {
             let rowOff = sy * w
-            for sx in stride(from: margin, to: w - margin, by: 2) {
+            for sx in stride(from: margin, to: w - margin, by: seedStep) {
                 let sIdx = rowOff + sx
                 if (visited[sIdx] & 1) != 0 { continue }
 
@@ -444,10 +471,10 @@ final class PhysicalMarkerTracker {
                 let iBH = iMaxY - iMinY + 1
                 let minSideI = max(1, min(iBW, iBH))
                 let maxSideI = max(iBW, iBH)
-                guard Float(maxSideI) / Float(minSideI) <= 2.35 else { continue }
+                guard Float(maxSideI) / Float(minSideI) <= (staticRings ? 5.2 : 2.35) else { continue }
 
                 let fillRatioI = Float(areaI) / Float(iBW * iBH)
-                guard fillRatioI >= 0.54 && fillRatioI <= 0.96 else { continue }
+                guard fillRatioI >= (staticRings ? 0.25 : 0.54) && fillRatioI <= (staticRings ? 1.0 : 0.96) else { continue }
 
                 let nFI = Double(areaI)
                 let iMeanX = sumX / nFI
@@ -460,7 +487,9 @@ final class PhysicalMarkerTracker {
                 let eig1I = (mu20I + mu02I + discI) * 0.5
                 let eig2I = max(0.05, (mu20I + mu02I - discI) * 0.5)
                 let axisRatioI = sqrt(eig1I / eig2I)
-                guard axisRatioI <= 2.35 else { continue }
+                guard axisRatioI <= (staticRings ? 5.2 : 2.35) else { continue }
+                let ellipse = PrintedRing(aspect: staticRings ? Float(axisRatioI) : 1,
+                                          angle: staticRings ? Float(0.5 * atan2(2 * mu11I, diffMI)) : 0)
 
                 let meanI = Float(blobSum) / Float(areaI)
                 let varI = max(0.0, Float(blobSumSq) / Float(areaI) - meanI * meanI)
@@ -469,24 +498,45 @@ final class PhysicalMarkerTracker {
 
                 // Stage 2: Xác minh topo vòng đen đồng tâm bao kín lõi (O)
                 let rI = max(2.0, sqrt(Float(areaI) / .pi))
-                let rProbe = rI * 1.32 + 1.2
+                let rProbe = staticRings ? rI * 1.22 : rI * 1.32 + 1.2
                 var probeSamples: [Float] = []
                 probeSamples.reserveCapacity(8)
                 var probeCoords: [Int] = []
                 probeCoords.reserveCapacity(8)
 
                 for (ax, ay) in Self.ringAngles8 {
-                    let rx = Int(round(Float(iMeanX) + ax * rProbe))
-                    let ry = Int(round(Float(iMeanY) + ay * rProbe))
+                    let offset = ellipse.direction(ax, ay) * rProbe
+                    let x = Float(iMeanX) + offset.x
+                    let y = Float(iMeanY) + offset.y
+                    let rx = Int(round(x))
+                    let ry = Int(round(y))
                     guard rx >= 1 && rx < w - 1 && ry >= 1 && ry < h - 1 else { continue }
                     let idxP = ry * w + rx
-                    probeSamples.append(Float(grayFull[idxP]))
+                    probeSamples.append(staticRings ? sampleBilinearGray(x,y) : Float(grayFull[idxP]))
                     probeCoords.append(idxP)
                 }
                 guard probeSamples.count == 8 else { continue }
                 probeSamples.sort()
                 let ringDarkEst = 0.5 * (probeSamples[3] + probeSamples[4])
                 guard meanI - ringDarkEst >= 22.0, ringDarkEst <= 195.0 else { continue }
+
+                var verifiedRing = false
+                if staticRings {
+                    // Both print profiles have a dark band from 1.0 to 1.43–1.50.
+                    var sectors = 0
+                    for (dx, dy) in Self.rayDirs16 {
+                        let axis = ellipse.direction(dx, dy) * rI
+                        func intensity(_ r: Float) -> Float {
+                            sampleBilinearGray(Float(iMeanX) + r * axis.x, Float(iMeanY) + r * axis.y)
+                        }
+                        let band = min(intensity(1.15), intensity(1.30))
+                        if PrintedRing.hasBand(core: intensity(0.60), band: band, outside: intensity(1.80)) {
+                            sectors += 1
+                        }
+                    }
+                    verifiedRing = sectors >= 12
+                    if axisRatioI > 2.15 && !verifiedRing { continue }
+                }
 
                 let ringThresh = Int(min(meanI - 14.0, ringDarkEst + (meanI - ringDarkEst) * 0.42))
                 let maxRingArea = min(18000, areaI * 8)
@@ -515,7 +565,7 @@ final class PhysicalMarkerTracker {
                 var oTouchedBorder = false
                 var oOverflow = false
 
-                while oHead < ringQueue.count {
+                while !verifiedRing && oHead < ringQueue.count {
                     if ringQueue.count > maxRingArea {
                         oOverflow = true
                         break
@@ -553,8 +603,8 @@ final class PhysicalMarkerTracker {
                     if oOverflow { break }
                 }
 
-                var isConcentric = false
-                var acceptedMarker = false
+                var isConcentric = verifiedRing
+                var acceptedMarker = verifiedRing
                 var ringContrast: Float = meanI - ringDarkEst
 
                 if !oOverflow && !oTouchedBorder && oHead >= 10 {
@@ -628,7 +678,9 @@ final class PhysicalMarkerTracker {
                 let fcy0 = Float(iMeanY)
 
                 for k in 0..<16 {
-                    let (dx, dy) = Self.rayDirs16[k]
+                    let (ax, ay) = Self.rayDirs16[k]
+                    let direction = ellipse.direction(ax, ay)
+                    let dx = direction.x, dy = direction.y
                     var bestGrad: Float = 0
                     var bestS: Float = 0
                     var prevG: Float = 0
@@ -689,6 +741,7 @@ final class PhysicalMarkerTracker {
                 let ux: Float
                 let uy: Float
                 let edgePairCount = midXs.count
+                if staticRings && axisRatioI > 2.15 && edgePairCount < 5 { continue }
                 if edgePairCount >= 5 {
                     midXs.sort()
                     midYs.sort()
@@ -725,14 +778,16 @@ final class PhysicalMarkerTracker {
                 let zCenter = sampleFullDepth(ix, iy)
                 if zCenter > lo && zCenter < hi { innerDepths.append(zCenter) }
                 for (ax, ay) in Self.ringAngles8 {
-                    let zi = sampleFullDepth(Int(round(ux + ax * rInner)), Int(round(uy + ay * rInner)))
+                    let offset = ellipse.direction(ax, ay) * rInner
+                    let zi = sampleFullDepth(Int(round(ux + offset.x)), Int(round(uy + offset.y)))
                     if zi > lo && zi < hi { innerDepths.append(zi) }
                 }
 
                 var nearDepths: [Float] = []
                 nearDepths.reserveCapacity(8)
                 for (ax, ay) in Self.ringAngles8 {
-                    let zn = sampleFullDepth(Int(round(ux + ax * rNear)), Int(round(uy + ay * rNear)))
+                    let offset = ellipse.direction(ax, ay) * rNear
+                    let zn = sampleFullDepth(Int(round(ux + offset.x)), Int(round(uy + offset.y)))
                     if zn > lo && zn < hi { nearDepths.append(zn) }
                 }
 
@@ -777,26 +832,28 @@ final class PhysicalMarkerTracker {
                 }
 
                 // Kiểm đường kính vật lý của lõi trắng/xám (2 mm .. 25 mm) khi có depth thật
-                let x0LUT = max(0, min(w - 2, Int(floor(ux))))
-                let y0LUT = max(0, min(h - 2, Int(floor(uy))))
-                let idx00 = y0LUT * w + x0LUT
+                let lutX = ux * toDepthX, lutY = uy * toDepthY
+                let x0LUT = max(0, min(depthW - 2, Int(floor(lutX))))
+                let y0LUT = max(0, min(depthH - 2, Int(floor(lutY))))
+                let idx00 = y0LUT * depthW + x0LUT
                 let dxStep = abs(rayLUTX[idx00 + 1] - rayLUTX[idx00])
-                let dyStep = abs(rayLUTY[idx00 + w] - rayLUTY[idx00])
-                let avgRayStep = max(1e-4, 0.5 * (dxStep + dyStep))
-                let diamPxFull = sqrt(Float(areaI) * 4.0 / .pi)
+                let dyStep = abs(rayLUTY[idx00 + depthW] - rayLUTY[idx00])
+                let avgRayStep = max(1e-4, 0.5 * (dxStep * toDepthX + dyStep * toDepthY))
+                let diamPxFull = sqrt(Float(areaI) * 4.0 / .pi) * simd_length(ellipse.major)
                 var physDiam: Float = 0.008
                 if hasValidDepth {
                     physDiam = diamPxFull * zFinal * avgRayStep
                     guard physDiam >= 0.0020 && physDiam <= 0.025 else { continue }
+                    if staticRings && !(0.0045...0.014).contains(physDiam) { continue }
                 }
 
                 // Nội suy song tuyến tia chiếu đã khử méo thấu kính (+ gương 45°)
-                let tx = ux - Float(x0LUT)
-                let ty = uy - Float(y0LUT)
+                let tx = lutX - Float(x0LUT)
+                let ty = lutY - Float(y0LUT)
                 let rxTop = rayLUTX[idx00] * (1.0 - tx) + rayLUTX[idx00 + 1] * tx
-                let rxBot = rayLUTX[idx00 + w] * (1.0 - tx) + rayLUTX[idx00 + w + 1] * tx
+                let rxBot = rayLUTX[idx00 + depthW] * (1.0 - tx) + rayLUTX[idx00 + depthW + 1] * tx
                 let ryTop = rayLUTY[idx00] * (1.0 - tx) + rayLUTY[idx00 + 1] * tx
-                let ryBot = rayLUTY[idx00 + w] * (1.0 - tx) + rayLUTY[idx00 + w + 1] * tx
+                let ryBot = rayLUTY[idx00 + depthW] * (1.0 - tx) + rayLUTY[idx00 + depthW + 1] * tx
                 let rayX = rxTop * (1.0 - ty) + rxBot * ty
                 let rayY = ryTop * (1.0 - ty) + ryBot * ty
                 let pCam = SIMD3<Float>(rayX * zFinal, rayY * zFinal, zFinal)
@@ -813,7 +870,7 @@ final class PhysicalMarkerTracker {
                     isDark: false,
                     physRadius: physDiam * 0.5,
                     score: score,
-                    matchedID: -1
+                    matchedID: -1, checkPrintedSize: staticRings && hasValidDepth
                 )
 
                 var dupIdx = -1
@@ -841,7 +898,7 @@ final class PhysicalMarkerTracker {
         }
 
         // Bàn xoay / No-Marker phụ trợ: nhận thêm chấm đen đặc trên nền sáng (không chạy ở Marker mode để tránh nhiễu)
-        if !markerPriorityMode && results.count < 32 {
+        if !staticRings && !markerPriorityMode && results.count < 32 {
             detectStrictDarkDots(
                 w: w, h: h, margin: margin, lo: lo, hi: hi,
                 rayLUTX: rayLUTX, rayLUTY: rayLUTY,
@@ -1073,6 +1130,7 @@ final class PhysicalMarkerTracker {
             }
 
             if bestG >= 0 {
+                guard detected[i].matchesSize(of: globalMarkers[bestG]) else { continue }
                 let c = globalMarkers[bestG].obsCount
                 if c < 60 {
                     let fc = Float(c)
@@ -1154,7 +1212,7 @@ final class PhysicalMarkerTracker {
         let gCount = globalMarkers.count
 
         var bestGForD = [Int](repeating: -1, count: detCount)
-        let matchThresh: Float = isMapLocked ? 0.018 : radius
+        let matchThresh: Float = isMapLocked ? min(0.018, radius) : radius
         var bestDistForD = [Float](repeating: matchThresh, count: detCount)
         var bestDForG = [Int](repeating: -1, count: gCount)
         var bestDistForG = [Float](repeating: matchThresh, count: gCount)
@@ -1164,6 +1222,7 @@ final class PhysicalMarkerTracker {
             for i in 0..<detCount {
                 let d = detected[i]
                 for g in 0..<gCount {
+                    guard detected[i].matchesSize(of: globalMarkers[g]) else { continue }
                     let q4 = predInv * SIMD4<Float>(globalMarkers[g].pWorld, 1.0)
                     let q = SIMD3<Float>(q4.x, q4.y, q4.z)
                     guard q.z > 0.05 else { continue }
@@ -1185,6 +1244,7 @@ final class PhysicalMarkerTracker {
                 let p4 = predictedPose * SIMD4<Float>(detected[i].pCam, 1.0)
                 let pPred = SIMD3<Float>(p4.x, p4.y, p4.z)
                 for g in 0..<gCount {
+                    guard detected[i].matchesSize(of: globalMarkers[g]) else { continue }
                     let d = simd_distance(pPred, globalMarkers[g].pWorld)
                     if d < bestDistForD[i] {
                         bestDistForD[i] = d
@@ -1553,6 +1613,7 @@ final class PhysicalMarkerTracker {
             for i in 0..<detCount {
                 let det = detected[i]
                 for g in 0..<gCount {
+                    guard detected[i].matchesSize(of: globalMarkers[g]) else { continue }
                     let q4 = tInv * SIMD4<Float>(globalMarkers[g].pWorld, 1.0)
                     let q = SIMD3<Float>(q4.x, q4.y, q4.z)
                     guard q.z > 0.05 else { continue }
@@ -1568,6 +1629,7 @@ final class PhysicalMarkerTracker {
                 let q4 = pose * SIMD4<Float>(detected[i].pCam, 1.0)
                 let q = SIMD3<Float>(q4.x, q4.y, q4.z)
                 for g in 0..<gCount {
+                    guard detected[i].matchesSize(of: globalMarkers[g]) else { continue }
                     let d = simd_distance(q, globalMarkers[g].pWorld)
                     if d < bestDistD[i] { bestDistD[i] = d; bestGForD[i] = g }
                     if d < bestDistG[g] { bestDistG[g] = d; bestDForG[g] = i }

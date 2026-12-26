@@ -124,3 +124,91 @@ final class DepthWorkspace {
         return out
     }
 }
+
+// The two printed rings are 15/10 and 10/7 mm (outer/inner diameters).
+// An oblique projection preserves the relative radii along each ellipse axis.
+struct PrintedRing {
+    let major: SIMD2<Float>
+    let minor: SIMD2<Float>
+
+    init(aspect: Float, angle: Float) {
+        let axis = SIMD2<Float>(cos(angle), sin(angle))
+        let stretch = sqrt(aspect)
+        major = axis * stretch
+        minor = SIMD2(-axis.y, axis.x) / stretch
+    }
+
+    func direction(_ x: Float, _ y: Float) -> SIMD2<Float> {
+        major * x + minor * y
+    }
+
+    static func hasBand(core: Float, band: Float, outside: Float) -> Bool {
+        core - band >= 22 && outside - band >= 16
+    }
+
+    // Only veto clearly incompatible sizes. Depth and edge blur can bias diameter.
+    static func compatible(_ a: Float, _ b: Float) -> Bool {
+        let small: ClosedRange<Float> = 0.0055...0.0078
+        let large: ClosedRange<Float> = 0.0092...0.012
+        return !(small.contains(min(a,b)) && large.contains(max(a,b)))
+    }
+}
+
+// Owned by the capture queue. Observations can only enable the resume button.
+struct MarkerResumeGate {
+    static let minimum = 4
+    static let maxGap = 0.40
+    private(set) var lastTime: Double?
+    private(set) var ready = false
+    private(set) var elapsed = 0.0
+    private var reference: simd_float4x4?
+    private var referenceIDs = Set<Int>()
+    private var start = 0.0
+    private var count = 0
+
+    func fresh(_ now: Double) -> Bool {
+        guard let lastTime else { return false }
+        return now >= lastTime && now - lastTime <= Self.maxGap
+    }
+
+    static func close(_ a: simd_float4x4, _ b: simd_float4x4, meters: Float, radians: Float) -> Bool {
+        let trace = simd_dot(a.columns.0, b.columns.0) + simd_dot(a.columns.1, b.columns.1)
+                  + simd_dot(a.columns.2, b.columns.2)
+        return simd_distance(a.columns.3, b.columns.3) <= meters && trace >= 1 + 2 * cos(radians)
+    }
+
+    static func spread(_ points: [SIMD2<Float>]) -> Bool {
+        guard points.count >= minimum, let a = points.first,
+              let b = points.max(by: { simd_length_squared($0 - a) < simd_length_squared($1 - a) })
+        else { return false }
+        let ab = b - a
+        let length = simd_length(ab)
+        guard length >= 0.10 else { return false }
+        return points.contains {
+            let ac = $0 - a
+            return abs(ab.x * ac.y - ab.y * ac.x) >= 0.035 * length
+        }
+    }
+
+    func acceptsFirstFrame(_ pose: simd_float4x4, ids: Set<Int>, now: Double) -> Bool {
+        guard let reference, ready, fresh(now), ids.count >= Self.minimum else { return false }
+        return referenceIDs.intersection(ids).count >= 3 &&
+            Self.close(pose, reference, meters: 0.016, radians: 0.055)
+    }
+
+    mutating func observe(_ pose: simd_float4x4, ids: Set<Int>, now: Double, resuming: Bool) {
+        guard ids.count >= Self.minimum else { self = Self(); return }
+        if let reference, fresh(now), referenceIDs.intersection(ids).count >= 3,
+           Self.close(pose, reference, meters: 0.009, radians: 0.035) {
+            count += 1
+        } else {
+            self.reference = pose
+            referenceIDs = ids
+            start = now
+            count = 1
+        }
+        lastTime = now
+        elapsed = now - start
+        ready = elapsed >= (resuming ? 3.0 : 0.5) && count >= (resuming ? 10 : 4)
+    }
+}

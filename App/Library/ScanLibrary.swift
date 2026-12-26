@@ -416,6 +416,7 @@ struct LocalLibraryView: View {
                 onDeleted: { selectedRecord = nil },
                 onSelectRecord: { nextRec in selectedRecord = nextRec }
             )
+            .id(liveRec.id)
         } else {
             VStack(spacing: 0) {
                 HStack {
@@ -577,8 +578,14 @@ struct SavedScanDetailView: View {
     let onDeleted: () -> Void
     let onSelectRecord: (SavedScanRecord) -> Void
 
-    @State private var scene = SCNScene()
-    @State private var inspectEye = SCNNode()
+    private struct Preview {
+        let scene: SCNScene
+        let eye: SCNNode
+        let distance: Float
+        let proxy = InteractiveSCNProxy()
+    }
+    @State private var preview: Preview?
+    @State private var requestID = UUID()
     @State private var loadedMesh: MeshData?
     @State private var showTrim = false
     @State private var showCADPrep = false
@@ -603,7 +610,6 @@ struct SavedScanDetailView: View {
                     showTrim = false
                     if let saved {
                         if saved.id == record.id {
-                            loadScene()
                             statusText = "Đã lưu bản cắt • \(saved.triangleCount) mặt"
                         } else {
                             onSelectRecord(saved)
@@ -621,7 +627,6 @@ struct SavedScanDetailView: View {
                     showCADPrep = false
                     if let saved {
                         if saved.id == record.id {
-                            loadScene()
                             statusText = "Đã lưu chuẩn CAD • \(saved.triangleCount) mặt"
                         } else {
                             onSelectRecord(saved)
@@ -668,10 +673,23 @@ struct SavedScanDetailView: View {
                         .tint(.white)
                         .foregroundStyle(.white)
                 } else if loadError {
-                    Text("Không thể đọc file mô hình")
-                        .foregroundStyle(.secondary)
-                } else {
-                    SceneView(scene: scene, pointOfView: inspectEye, options: [.allowsCameraControl])
+                        Text("Không đọc được mô hình hoặc mesh chưa có mặt")
+                        .foregroundStyle(.white)
+                } else if let preview {
+                    InteractiveSCNView(scene: preview.scene, pointOfView: preview.eye,
+                                       allowCameraControl: true, proxy: preview.proxy)
+                        .id(requestID)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                preview.eye.transform = SCNMatrix4Identity
+                                preview.eye.position = SCNVector3(0, 0, preview.distance)
+                                preview.proxy.resetCamera(to: preview.eye)
+                            } label: {
+                                Image(systemName: "scope").padding(10)
+                            }
+                            .accessibilityLabel("Đặt lại góc nhìn")
+                            .foregroundStyle(.white)
+                        }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -731,6 +749,7 @@ struct SavedScanDetailView: View {
         }
         .padding(.bottom, 8)
         .onAppear { loadScene() }
+        .onDisappear { requestID = UUID() }
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(url: item.url)
         }
@@ -751,67 +770,32 @@ struct SavedScanDetailView: View {
     }
 
     private func loadScene() {
-        let newScene = SCNScene()
-        newScene.background.contents = UIColor.clear
-
-        let ambNode = SCNNode()
-        let amb = SCNLight()
-        amb.type = .ambient
-        amb.intensity = 350
-        ambNode.light = amb
-        newScene.rootNode.addChildNode(ambNode)
-
-        let topNode = SCNNode()
-        let top = SCNLight()
-        top.type = .directional
-        top.intensity = 550
-        topNode.light = top
-        topNode.eulerAngles = SCNVector3(-0.6, 0.4, 0)
-        newScene.rootNode.addChildNode(topNode)
-
-        let eye = SCNNode()
-        eye.camera = SCNCamera()
-        eye.camera?.zNear = 0.01
-        eye.camera?.zFar = 8.0
-        let inspectLight = SCNLight()
-        inspectLight.type = .directional
-        inspectLight.intensity = 450
-        eye.light = inspectLight
-        eye.position = SCNVector3(0, 0, 0.35)
-        newScene.rootNode.addChildNode(eye)
-
-        scene = newScene
-        inspectEye = eye
+        let token = UUID()
+        requestID = token
         isLoading = true
         loadError = false
-
+        preview = nil
+        loadedMesh = nil
         store.loadMesh(for: record) { mesh in
-            guard let mesh, !mesh.vertices.isEmpty else {
-                loadedMesh = nil
-                isLoading = false
+            guard token == requestID else { return }
+            defer { isLoading = false }
+            guard let mesh, !mesh.vertices.isEmpty, mesh.indices.count >= 3 else {
                 loadError = true
                 return
             }
+            // Use the same centered, two-sided preview as the trim editor.
+            let bounds = computeBoundsCenterAndEyeZ(mesh.vertices)
+            guard let geometry = MeshTrimEngine.makeColoredGeometry(
+                mesh: mesh, color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1),
+                flip: meshFlip, offset: -bounds.centerScn
+            ) else {
+                loadError = true
+                return
+            }
+            let (scene, eye) = makeStudioScene(eyePosition: SCNVector3(0, 0, bounds.eyeZ))
+            scene.rootNode.addChildNode(SCNNode(geometry: geometry))
             loadedMesh = mesh
-            let flip: (SIMD3<Float>) -> SIMD3<Float> = { SIMD3<Float>($0.x, -$0.y, -$0.z) }
-            var sum = SIMD3<Float>()
-            for v in mesh.vertices { sum += flip(v) }
-            let centerScn = sum / Float(mesh.vertices.count)
-            var maxR2: Float = 0
-            for v in mesh.vertices {
-                let d = flip(v) - centerScn
-                let r2 = simd_length_squared(d)
-                if r2 > maxR2 { maxR2 = r2 }
-            }
-            let maxR = sqrt(maxR2)
-            let eyeZ = max(0.32, min(3.5, maxR * 2.4))
-
-            if let geo = TSDFMesher.makeSceneGeometry(mesh, flip: flip, offset: -centerScn, alpha: 1.0) {
-                let node = SCNNode(geometry: geo)
-                newScene.rootNode.addChildNode(node)
-            }
-            eye.position = SCNVector3(0, 0, eyeZ)
-            isLoading = false
+            preview = Preview(scene: scene, eye: eye, distance: bounds.eyeZ)
         }
     }
 

@@ -83,5 +83,51 @@ func checkFusion() {
     }
     precondition(counts[1] > counts[0])
 }
+func checkStaticMarkers() {
+    let id = matrix_identity_float4x4
+    let visible: Set<Int> = [1, 2, 3, 4, 5]
+    let other: Set<Int> = [6, 7, 8, 9]
+    let points: [SIMD2<Float>] = [SIMD2(0.1,0.5), SIMD2(0.3,0.49), SIMD2(0.5,0.5), SIMD2(0.6,0.5)]
+    precondition(!MarkerResumeGate.spread(points))
+    precondition(MarkerResumeGate.spread(points + [SIMD2(0.75,0.65)]))
+    var gate = MarkerResumeGate()
+    for i in 0...5 {
+        gate.observe(id, ids: visible, now: Double(i)/10, resuming: false)
+    }
+    precondition(gate.ready)
+    gate = MarkerResumeGate()
+    for i in 0..<30 {
+        gate.observe(id, ids: visible, now: Double(i)/10, resuming: true)
+        precondition(!gate.ready)
+    }
+    gate.observe(id, ids: [1,2,3,5], now: 3, resuming: true)
+    precondition(gate.ready && gate.acceptsFirstFrame(id, ids: visible, now: 3.1))
+    precondition(!gate.acceptsFirstFrame(id, ids: other, now: 3.1))
+    precondition(!gate.acceptsFirstFrame(id, ids: visible, now: 3.5))
+    var shifted = id
+    shifted.columns.3.x = 0.025
+    precondition(!gate.acceptsFirstFrame(shifted, ids: visible, now: 3.1))
+    let rotated = simd_float4x4(simd_quatf(angle: 0.2, axis: SIMD3<Float>(0,1,0)))
+    precondition(!gate.acceptsFirstFrame(rotated, ids: visible, now: 3.1))
+    gate.observe(id, ids: other, now: 3.1, resuming: true)
+    precondition(!gate.ready && gate.elapsed == 0)
+    gate.observe(shifted, ids: other, now: 3.2, resuming: true)
+    precondition(gate.elapsed == 0)
+    gate.observe(shifted, ids: other, now: 4, resuming: true)
+    precondition(gate.elapsed == 0)
+    gate.observe(shifted, ids: [6,7,8], now: 4.1, resuming: true)
+    precondition(!gate.ready && !gate.fresh(4.1))
+
+    let ring = PrintedRing(aspect: 3.7, angle: .pi / 5)
+    let major = ring.direction(1,0), minor = ring.direction(0,1)
+    precondition(abs(simd_length(major) / simd_length(minor) - 3.7) < 0.001)
+    precondition(abs(simd_dot(major, minor)) < 0.001)
+    precondition(PrintedRing.hasBand(core: 205, band: 85, outside: 180))
+    precondition(!PrintedRing.hasBand(core: 205, band: 85, outside: 92))
+    precondition(!PrintedRing.compatible(0.010, 0.007))
+    precondition(PrintedRing.compatible(0.0085, 0.007))
+}
+
+checkStaticMarkers()
 checkQuality()
 checkFusion()
