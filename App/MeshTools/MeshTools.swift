@@ -16,9 +16,12 @@ struct AlignmentResult {
     var rmsMM: Float
     var inlierRatio: Float
     var pairCount: Int
+    var guide: MergeGuide? = nil
+    var anchorErrorMM: Float? { guide?.errorMM(transform) }
 
     var usable: Bool {
-        pairCount >= 80 && inlierRatio >= 0.10 && rmsMM.isFinite && rmsMM <= 2.0
+        pairCount >= 80 && inlierRatio >= (guide?.halves == true ? 0.04 : 0.10)
+            && rmsMM.isFinite && rmsMM <= 2.0 && (guide?.accepts(transform) ?? true)
     }
 }
 
@@ -396,7 +399,13 @@ enum MeshAlignEngine {
                 }
             }
         }
-        guard bestArea > 1e-6 else { return nil }
+        // Reject skinny pick triangles on either scan. Such landmarks do not lock roll.
+        func stableTriangle(_ points: [SIMD3<Float>]) -> Bool {
+            let a = points[b1] - points[b0], b = points[b2] - points[b0]
+            let longest = max(simd_length(a), max(simd_length(b), simd_length(a - b)))
+            return longest > 0.006 && simd_length(simd_cross(a, b)) > longest * max(0.003, longest * 0.06)
+        }
+        guard bestArea > 1e-6, stableTriangle(src), stableTriangle(dst) else { return nil }
 
         let s0 = src[b0], s1 = src[b1], s2 = src[b2]
         let d0 = dst[b0], d1 = dst[b1], d2 = dst[b2]
@@ -726,7 +735,7 @@ enum MeshAlignEngine {
         for i in 0..<min(3, scored.count) {
             guard let res = refineICP(source: source, target: target, initTransform: scored[i].transform) else { continue }
             guard res.usable else { continue }
-            let quality = res.inlierRatio / max(Float(0.4), res.rmsMM)
+            let quality = min(0.42, res.inlierRatio) / max(Float(0.4), res.rmsMM)
             if quality > bestQuality {
                 bestQuality = quality
                 bestResult = res
@@ -735,7 +744,9 @@ enum MeshAlignEngine {
         guard let winner = bestResult, winner.usable else {
             return nil
         }
-        return winner
+        var result = winner
+        result.guide = MergeGuide(seed: winner.transform, halves: false)
+        return result
     }
 
     private static func voxelDownsample(_ mesh: MeshData,
@@ -766,20 +777,19 @@ enum MeshAlignEngine {
         }
         var all: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
         all.reserveCapacity(bins.count)
-        for (_, v) in bins {
+        // Stable order for repeated PPF attempts on the same pair.
+        for key in bins.keys.sorted(by: { a, b in
+            if a.z != b.z { return a.z < b.z }
+            if a.y != b.y { return a.y < b.y }
+            return a.x < b.x
+        }) {
+            guard let v = bins[key] else { continue }
             let nLen = simd_length(v.nSum)
             guard nLen > 0.25 else { continue }
             all.append((v.pSum / Float(v.count), v.nSum / nLen))
         }
         guard all.count > maxCount else { return all }
-        let step = max(1, all.count / maxCount)
-        var out: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
-        out.reserveCapacity(maxCount)
-        for i in stride(from: 0, to: all.count, by: step) {
-            out.append(all[i])
-            if out.count >= maxCount { break }
-        }
-        return out
+        return (0..<maxCount).map { all[$0 * all.count / maxCount] }
     }
 
     private static func orthonormalize(_ m: simd_float4x4) -> simd_float4x4 {
@@ -867,30 +877,38 @@ enum MeshAlignEngine {
         )
     }
 
-    /// Chạy riêng tầng tinh (Fine ICP) cho nút "Khớp tinh thêm" ở màn Preview.
-    static func refineFineOnly(source: MeshData,
-                               target: MeshData,
-                               initTransform: simd_float4x4) -> AlignmentResult? {
-        let tgtPts = subsample(target, maxCount: 24000)
-        let srcPts = subsample(source, maxCount: 14000)
-        guard tgtPts.count >= 80, srcPts.count >= 80 else { return nil }
-        var t = orthonormalize(initTransform)
-        let fineGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.004)
-        guard let finalStats = runICPStage(
-            src: srcPts, tgt: tgtPts, grid: fineGrid,
-            cellSize: 0.004, transform: &t,
-            iters: 20, maxDistStart: 0.0075, maxDistEnd: 0.0028,
-            minNormalDot: 0.70
-        ) else {
-            return nil
+    // Landmarks remain part of the objective through all refinements. A repeated tap
+    // is always limited relative to the original registration, never the latest one.
+    static func alignPicked(source: MeshData, target: MeshData, guide: MergeGuide,
+                            exact: Bool = false) -> AlignmentResult? {
+        guard guide.accepts(guide.seed) else { return nil }
+        return refineFineOnly(source: source, target: target, initTransform: guide.seed,
+                              guide: guide, exact: exact)
+    }
+
+    static func refineFineOnly(source: MeshData, target: MeshData, initTransform: simd_float4x4,
+                               guide: MergeGuide?, exact: Bool = false) -> AlignmentResult? {
+        let tgt = subsample(target, maxCount: 24000)
+        let src = subsample(source, maxCount: 14000)
+        guard tgt.count >= 80, src.count >= 80 else { return nil }
+        let grid = buildVoxelGrid(points: tgt, cellSize: 0.004)
+        func solve(_ iterations: Int) -> AlignmentResult? {
+            var t = orthonormalize(initTransform)
+            guard let stats = runICPStage(src: src, tgt: tgt, grid: grid,
+                cellSize: 0.004, transform: &t, iters: iterations,
+                maxDistStart: 0.005, maxDistEnd: 0.003, minNormalDot: 0.75, guide: guide)
+            else { return nil }
+            return AlignmentResult(transform: orthonormalize(t), rmsMM: stats.rms * 1000,
+                inlierRatio: Float(stats.pairCount) / Float(src.count), pairCount: stats.pairCount, guide: guide)
         }
-        t = orthonormalize(t)
-        return AlignmentResult(
-            transform: t,
-            rmsMM: finalStats.rms * 1000.0,
-            inlierRatio: Float(finalStats.pairCount) / Float(srcPts.count),
-            pairCount: finalStats.pairCount
-        )
+        let initial = solve(0)
+        if exact { return initial }
+        guard let updated = solve(12), updated.usable else { return initial }
+        if let initial, initial.usable,
+           updated.rmsMM >= initial.rmsMM || updated.inlierRatio < initial.inlierRatio * 0.75 {
+            return initial
+        }
+        return updated
     }
 
     private static func subsample(_ mesh: MeshData, maxCount: Int) -> [(p: SIMD3<Float>, n: SIMD3<Float>)] {
@@ -959,11 +977,13 @@ enum MeshAlignEngine {
                                     iters: Int,
                                     maxDistStart: Float,
                                     maxDistEnd: Float,
-                                    minNormalDot: Float) -> (rms: Float, pairCount: Int)? {
+                                    minNormalDot: Float, guide: MergeGuide? = nil) -> (rms: Float, pairCount: Int)? {
         let invCell = 1.0 / cellSize
         var A = [Double](repeating: 0, count: 42)
         var J = [Double](repeating: 0, count: 6)
         var evaluateOnly = false
+        var usedTarget = [Bool](repeating: false, count: guide == nil ? 0 : tgt.count)
+        var matchedTarget: [Int] = []
 
         var pairs: [(q: SIMD3<Float>, tp: SIMD3<Float>, tn: SIMD3<Float>, r: Float)] = []
         pairs.reserveCapacity(src.count)
@@ -975,6 +995,8 @@ enum MeshAlignEngine {
             let maxDist2 = maxDist * maxDist
             let huberDelta = max(0.001, maxDist * 0.35)
 
+            for index in matchedTarget { usedTarget[index] = false }
+            matchedTarget.removeAll(keepingCapacity: true)
             pairs.removeAll(keepingCapacity: true)
             var center = SIMD3<Float>()
 
@@ -1008,6 +1030,12 @@ enum MeshAlignEngine {
                     }
                 }
                 if bestIdx >= 0 {
+                    if guide != nil {
+                        // Prevent many points along an exposed seam voting for the same edge.
+                        if usedTarget[bestIdx] { continue }
+                        usedTarget[bestIdx] = true
+                        matchedTarget.append(bestIdx)
+                    }
                     let tp = tgt[bestIdx].p
                     let tn = tgt[bestIdx].n
                     let r = simd_dot(q - tp, tn)
@@ -1039,6 +1067,9 @@ enum MeshAlignEngine {
             }
 
             if evaluateOnly { return (Float((err2 / Double(count)).squareRoot()), count) }
+            if let guide {
+                guide.constrain(&A, pose: t, center: center, count: count)
+            }
             guard let dxSol = solve6x6(&A, damping: 1e-5) else { return nil }
             let rot = SIMD3<Float>(Float(dxSol[0]), Float(dxSol[1]), Float(dxSol[2]))
             let tr = SIMD3<Float>(Float(dxSol[3]), Float(dxSol[4]), Float(dxSol[5]))
@@ -1049,7 +1080,12 @@ enum MeshAlignEngine {
             let q = ang > 1e-7 ? simd_quatf(angle: ang, axis: rot / ang) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             var dMat = simd_float4x4(q)
             dMat.columns.3 = SIMD4<Float>(center - q.act(center) + tr, 1)
-            t = dMat * t
+            let nextPose = dMat * t
+            if let guide, !guide.accepts(nextPose) {
+                evaluateOnly = true
+                continue
+            }
+            t = nextPose
 
             if ang < 1e-4 && trLen < 5e-5 { evaluateOnly = true }
         }

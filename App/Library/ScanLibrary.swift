@@ -578,13 +578,6 @@ struct SavedScanDetailView: View {
     let onDeleted: () -> Void
     let onSelectRecord: (SavedScanRecord) -> Void
 
-    private struct Preview {
-        let scene: SCNScene
-        let eye: SCNNode
-        let distance: Float
-        let proxy = InteractiveSCNProxy()
-    }
-    @State private var preview: Preview?
     @State private var requestID = UUID()
     @State private var loadedMesh: MeshData?
     @State private var showTrim = false
@@ -675,21 +668,9 @@ struct SavedScanDetailView: View {
                 } else if loadError {
                         Text("Không đọc được mô hình hoặc mesh chưa có mặt")
                         .foregroundStyle(.white)
-                } else if let preview {
-                    InteractiveSCNView(scene: preview.scene, pointOfView: preview.eye,
-                                       allowCameraControl: true, proxy: preview.proxy)
+                } else if let mesh = loadedMesh {
+                    LocalMeshPreview(mesh: mesh)
                         .id(requestID)
-                        .overlay(alignment: .topTrailing) {
-                            Button {
-                                preview.eye.transform = SCNMatrix4Identity
-                                preview.eye.position = SCNVector3(0, 0, preview.distance)
-                                preview.proxy.resetCamera(to: preview.eye)
-                            } label: {
-                                Image(systemName: "scope").padding(10)
-                            }
-                            .accessibilityLabel("Đặt lại góc nhìn")
-                            .foregroundStyle(.white)
-                        }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -774,7 +755,6 @@ struct SavedScanDetailView: View {
         requestID = token
         isLoading = true
         loadError = false
-        preview = nil
         loadedMesh = nil
         store.loadMesh(for: record) { mesh in
             guard token == requestID else { return }
@@ -783,19 +763,7 @@ struct SavedScanDetailView: View {
                 loadError = true
                 return
             }
-            // Use the same centered, two-sided preview as the trim editor.
-            let bounds = computeBoundsCenterAndEyeZ(mesh.vertices)
-            guard let geometry = MeshTrimEngine.makeColoredGeometry(
-                mesh: mesh, color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1),
-                flip: meshFlip, offset: -bounds.centerScn
-            ) else {
-                loadError = true
-                return
-            }
-            let (scene, eye) = makeStudioScene(eyePosition: SCNVector3(0, 0, bounds.eyeZ))
-            scene.rootNode.addChildNode(SCNNode(geometry: geometry))
             loadedMesh = mesh
-            preview = Preview(scene: scene, eye: eye, distance: bounds.eyeZ)
         }
     }
 

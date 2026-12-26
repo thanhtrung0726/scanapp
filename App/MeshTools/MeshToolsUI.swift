@@ -248,7 +248,13 @@ struct InteractiveSCNView: UIViewRepresentable {
                 .searchMode: SCNHitTestSearchMode.all.rawValue,
                 .ignoreHiddenNodes: true
             ])
-            let meshHit = hits.first(where: { !($0.node.geometry is SCNSphere) }) ?? hits.first
+            guard let eye = v.pointOfView?.presentation.simdWorldPosition else { return }
+            func depth(_ hit: SCNHitTestResult) -> Float {
+                let p = hit.worldCoordinates
+                return simd_length_squared(SIMD3<Float>(p.x, p.y, p.z) - eye)
+            }
+            let meshHit = hits.filter { !($0.node.geometry is SCNSphere) }
+                .min { depth($0) < depth($1) }
             guard let first = meshHit else { return }
             cb(first.worldCoordinates)
         }
@@ -887,6 +893,8 @@ struct MeshMergeView: View {
     @State private var queueRecords: [SavedScanRecord] = []
     @State private var currentSrcMesh: MeshData?
     @State private var candidateResult: AlignmentResult?
+    @State private var twoHalves = false
+    @State private var beforeFine: AlignmentResult?
 
     @State private var activeTab: MergePickTab = .base
     @State private var pickMode = false
@@ -924,7 +932,7 @@ struct MeshMergeView: View {
         VStack(spacing: 8) {
             HStack {
                 Button(step == .select ? "Đóng" : "Hủy", action: onClose)
-                    .disabled(step == .fusing)
+                    .disabled(isBusy || step == .fusing)
                 Spacer()
                 Text(headerTitle)
                     .font(.headline)
@@ -940,7 +948,7 @@ struct MeshMergeView: View {
             case .select:
                 selectView
             case .pick:
-                pickView
+                pickView.disabled(isBusy)
             case .preview:
                 previewView
             case .fusing:
@@ -1053,6 +1061,16 @@ struct MeshMergeView: View {
         let activeAccent: Color = (activeTab == .base) ? .green : .blue
 
         return VStack(spacing: 6) {
+            if queueIndex == 1 {
+                Picker("Kiểu ghép", selection: $twoHalves) {
+                    Text("Thông thường").tag(false)
+                    Text("Hai nửa trụ").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .disabled(isBusy)
+                .onChange(of: twoHalves) { _ in statusText = "" }
+            }
             HStack(spacing: 8) {
                 Button {
                     switchPickTab(to: .base)
@@ -1163,25 +1181,32 @@ struct MeshMergeView: View {
             }
             .padding(.horizontal, 6)
 
-            Text(statusText.isEmpty ? "Bấm Tự động ghép, hoặc chấm >= 3 cặp Đỏ → Vàng → Tím (trên A rồi B)" : statusText)
-                .font(.caption2.monospacedDigit())
-                .lineLimit(1)
+            Text(statusText.isEmpty
+                ? (twoHalves ? "Chấm cùng thứ tự trên A và B. Chọn 2 điểm ở đầu lệch và 1–2 điểm xa trên mép chung."
+                    : "Thử tự động hoặc chọn 3–4 cặp cùng thứ tự trên cả hai bản quét.")
+                : statusText)
+                .font(.caption.monospacedDigit())
+                .lineLimit(2)
                 .minimumScaleFactor(0.72)
                 .padding(.horizontal)
 
             HStack(spacing: 8) {
                 Button {
-                    runAutoAlign()
+                    if pickedBasePts.isEmpty && pickedSrcPts.isEmpty {
+                        runAutoAlign()
+                    } else {
+                        runAlignmentICP()
+                    }
                 } label: {
                     if isBusy && pickedBasePts.isEmpty {
                         ProgressView().padding(.horizontal, 6)
                     } else {
-                        Label("Tự động ghép", systemImage: "wand.and.stars")
+                        Label(pickedBasePts.isEmpty && pickedSrcPts.isEmpty ? "Tự động ghép" : "Ghép có neo", systemImage: "wand.and.stars")
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
-                .disabled(isBusy)
+                .disabled(isBusy || pickedBasePts.count != pickedSrcPts.count || (1...2).contains(pickedBasePts.count))
 
                 Button(pickMode ? "Xoay" : "Chấm điểm") {
                     pickMode.toggle()
@@ -1191,12 +1216,12 @@ struct MeshMergeView: View {
                 .disabled(isBusy)
 
                 Button {
-                    runAlignmentICP()
+                    runAlignmentICP(exact: true)
                 } label: {
                     if isBusy && !pickedBasePts.isEmpty {
                         ProgressView().padding(.horizontal, 6)
                     } else {
-                        Text("Khớp ICP")
+                        Text("Chỉ dùng điểm")
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1237,9 +1262,20 @@ struct MeshMergeView: View {
             }
 
             if let res = candidateResult {
-                Text(String(format: "Sai số RMS: %.2f mm • Khớp %.0f%% (%d cặp điểm)", res.rmsMM, res.inlierRatio * 100, res.pairCount))
+                Text(String(format: "RMS bề mặt %.2f mm • Vùng trùng ước tính %.0f%%", res.rmsMM, res.inlierRatio * 100))
                     .font(.caption.bold().monospacedDigit())
                     .foregroundStyle(res.rmsMM < 1.2 ? .green : .orange)
+                if let error = res.anchorErrorMM {
+                    Text(String(format: "RMS điểm chấm %.2f mm", error)).font(.caption.monospacedDigit())
+                }
+                if res.guide?.halves == true {
+                    Text("Kiểm tra đầu lệch và cả hai đường nối trước khi lưu.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if let previous = beforeFine {
+                    Button("Hoàn tác khớp tinh") { restoreAlignment(previous) }
+                        .font(.caption).disabled(isBusy)
+                }
             }
 
             Text("Cách đỉnh gần nhất • 🟢 ≤1  🟡 ≤2  🔴 <5  🔵 ≥5 mm")
@@ -1257,11 +1293,10 @@ struct MeshMergeView: View {
             }
 
             HStack(spacing: 10) {
-                Button("Chấm lại") {
-                    pickedBasePts.removeAll()
-                    pickedSrcPts.removeAll()
+                Button("Sửa điểm") {
                     candidateResult = nil
-                    setupPickScenes()
+                    beforeFine = nil
+                    statusText = ""
                     step = .pick
                 }
                 .buttonStyle(.bordered)
@@ -1348,6 +1383,8 @@ struct MeshMergeView: View {
                 return
             }
             currentSrcMesh = mesh
+            beforeFine = nil
+            if queueIndex != 1 { twoHalves = false }
             pickedBasePts = []
             pickedSrcPts = []
             pickMode = false
@@ -1466,7 +1503,7 @@ struct MeshMergeView: View {
     }
 
     private func handlePickBase(_ worldPt: SCNVector3) {
-        guard pickedBasePts.count < 4 else { return }
+        guard !isBusy, pickedBasePts.count < 4 else { return }
         let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + baseCenterScn)
         pickedBasePts.append(orig)
         rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseDefaultEyeZ))
@@ -1475,7 +1512,7 @@ struct MeshMergeView: View {
     }
 
     private func handlePickSrc(_ worldPt: SCNVector3) {
-        guard pickedSrcPts.count < 4 else { return }
+        guard !isBusy, pickedSrcPts.count < 4 else { return }
         let orig = meshFlip(SIMD3<Float>(worldPt.x, worldPt.y, worldPt.z) + srcCenterScn)
         pickedSrcPts.append(orig)
         rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcDefaultEyeZ))
@@ -1532,9 +1569,11 @@ struct MeshMergeView: View {
         guard let srcMesh = currentSrcMesh else { return }
         let targetMesh = buildCombinedTargetMesh()
         isBusy = true
-        statusText = "Đang tự động tìm góc ghép (PPF + 3-Stage ICP)..."
+        let halves = twoHalves
+        statusText = halves ? "Đang tìm trục và so phần đầu hai nửa..." : "Đang tìm hướng ghép..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = MeshAlignEngine.autoAlignGlobal(source: srcMesh, target: targetMesh)
+            let res = halves ? HalfCylinderMerge.align(source: srcMesh, target: targetMesh)
+                : MeshAlignEngine.autoAlignGlobal(source: srcMesh, target: targetMesh)
             let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
                 guard candidate.usable else { return nil }
                 return MeshAlignEngine.distanceColors(source: srcMesh, target: targetMesh, pose: candidate.transform)
@@ -1542,7 +1581,8 @@ struct MeshMergeView: View {
             DispatchQueue.main.async {
                 isBusy = false
                 guard let res, let colors else {
-                    statusText = "Tự động chưa chắc chắn (vật đối xứng / ít vùng trùng) — hãy chấm >= 3 cặp điểm"
+                    statusText = halves ? "Chưa xác định chắc góc trụ. Chấm 3–4 cặp, ưu tiên đầu lệch."
+                        : "Chưa đủ chi tiết. Chấm 3–4 cặp hoặc thử Hai nửa trụ."
                     return
                 }
                 statusText = ""
@@ -1553,31 +1593,48 @@ struct MeshMergeView: View {
         }
     }
 
+    private func restoreAlignment(_ result: AlignmentResult) {
+        guard let mesh = currentSrcMesh else { return }
+        let target = buildCombinedTargetMesh()
+        isBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let colors = MeshAlignEngine.distanceColors(source: mesh, target: target, pose: result.transform)
+            DispatchQueue.main.async {
+                isBusy = false
+                beforeFine = nil
+                candidateResult = result
+                statusText = ""
+                buildPreviewScene(alignedSource: mesh, transform: result.transform, colors: colors)
+            }
+        }
+    }
+
     private func runRefineFineOnly() {
         guard let srcMesh = currentSrcMesh, let cur = candidateResult else { return }
         let targetMesh = buildCombinedTargetMesh()
         isBusy = true
         statusText = "Đang chạy thêm vòng tinh (Fine ICP)..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = MeshAlignEngine.refineFineOnly(source: srcMesh, target: targetMesh, initTransform: cur.transform)
+            let res = MeshAlignEngine.refineFineOnly(source: srcMesh, target: targetMesh, initTransform: cur.transform, guide: cur.guide)
             let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
                 guard candidate.usable else { return nil }
                 return MeshAlignEngine.distanceColors(source: srcMesh, target: targetMesh, pose: candidate.transform)
             }
             DispatchQueue.main.async {
                 isBusy = false
-                guard let res, let colors, res.rmsMM <= cur.rmsMM, res.inlierRatio >= cur.inlierRatio * 0.95 else {
-                    statusText = "Không cải thiện được thêm"
+                guard let res, let colors, res.rmsMM + 0.001 < cur.rmsMM, res.inlierRatio >= cur.inlierRatio * 0.75 else {
+                    statusText = "Giữ góc cũ vì khớp tinh chưa cải thiện đủ"
                     return
                 }
                 statusText = ""
+                beforeFine = cur
                 candidateResult = res
                 buildPreviewScene(alignedSource: srcMesh, transform: res.transform, colors: colors)
             }
         }
     }
 
-    private func runAlignmentICP() {
+    private func runAlignmentICP(exact: Bool = false) {
         guard let srcMesh = currentSrcMesh,
               pickedBasePts.count >= 3,
               pickedBasePts.count == pickedSrcPts.count else { return }
@@ -1587,11 +1644,16 @@ struct MeshMergeView: View {
             return
         }
 
+        let guide = MergeGuide(seed: initXF, halves: twoHalves, source: pickedSrcPts, target: pickedBasePts)
+        guard guide.accepts(initXF) else {
+            statusText = "Điểm chấm lệch trên 4 mm RMS. Kiểm tra thứ tự màu và chấm lại."
+            return
+        }
         let targetMesh = buildCombinedTargetMesh()
         isBusy = true
-        statusText = "Đang chạy Point-to-Plane ICP..."
+        statusText = exact ? "Đang kiểm tra điểm chấm..." : "Đang khớp có giữ điểm chấm..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = MeshAlignEngine.refineICP(source: srcMesh, target: targetMesh, initTransform: initXF)
+            let res = MeshAlignEngine.alignPicked(source: srcMesh, target: targetMesh, guide: guide, exact: exact)
 
             let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
                 guard candidate.usable else { return nil }
@@ -1600,7 +1662,7 @@ struct MeshMergeView: View {
             DispatchQueue.main.async {
                 isBusy = false
                 guard let res, let colors else {
-                    statusText = "ICP chưa đạt • Chọn lại 3 điểm trên vùng chung, cách xa nhau"
+                    statusText = "Thiếu vùng chung hoặc sai số lớn. Chọn lại các điểm cách xa nhau."
                     return
                 }
                 statusText = ""

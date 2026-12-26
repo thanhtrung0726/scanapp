@@ -27,6 +27,12 @@ parts = [
     part("Scanning/Mesher.swift", "private static let cubeEdges", "    init()"),
     part("Scanning/Mesher.swift", "static func extractSparseMesh(from", "static func makeSceneGeometry") + "}",
     "enum MeshMergeEngine {" + (root / "App/MeshTools/MeshTools.swift").read_text().split("enum MeshMergeEngine {", 1)[1],
+    part(cad, "enum CADPrimitiveFitter", "    static func fitSphere") + "}",
+    part("MeshTools/MeshTools.swift", "struct AlignmentResult", "enum MeshTrimEngine"),
+    part("MeshTools/MeshTools.swift", "enum MeshAlignEngine", "enum MeshMergeEngine"),
+    (root / "App/MeshTools/MergeGuide.swift").read_text(),
+    (root / "App/Library/LocalRaster.swift").read_text(),
+    (root / "Tests/MergeChecks.swift").read_text(),
     (root / "Tests/GeometryChecks.swift").read_text(),
     (root / "Tests/ScanChecks.swift").read_text(),
 ]
