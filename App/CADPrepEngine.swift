@@ -465,7 +465,7 @@ enum CADRegionSelector {
 // MARK: - 4 Mathematical Primitive Fitters
 
 enum CADPrimitiveFitter {
-    private static func extractSamples(mesh: MeshData, mask: [Bool], maxSamples: Int = 2500) -> (pts: [SIMD3<Float>], norms: [SIMD3<Float>]) {
+    static func extractSamples(mesh: MeshData, mask: [Bool], maxSamples: Int = 2500) -> (pts: [SIMD3<Float>], norms: [SIMD3<Float>]) {
         guard mask.count == mesh.vertices.count else { return ([], []) }
         var indices: [Int] = []
         indices.reserveCapacity(min(mesh.vertices.count, 8192))
@@ -489,7 +489,7 @@ enum CADPrimitiveFitter {
         return (pts, norms)
     }
 
-    private static func computeRMSMM(pts: [SIMD3<Float>], prim: CADPrimitive) -> Float {
+    static func computeRMSMM(pts: [SIMD3<Float>], prim: CADPrimitive) -> Float {
         guard !pts.isEmpty else { return 0 }
         let basis = CADMath.orthonormalBasis(for: prim.axis)
         var sumSq: Double = 0
@@ -1794,7 +1794,8 @@ enum CADMeshEditor {
         return (outMesh, outPrims)
     }
 
-    /// Chỉnh vị trí / kích thước theo ràng buộc riêng của hình (slideAxis, kéo từng đầu +, -) hoặc tự do XYZ/RX/RY/RZ.
+    /// Chỉnh vị trí / kích thước theo ràng buộc riêng của hình (slideAxis, kéo từng đầu +, -),
+    /// theo hệ trục riêng của khối (localDeltaMM / localRotDeg) hoặc hệ trục thế giới (worldDeltaMM / rotDeg).
     static func transformPrimitive(_ prim: CADPrimitive,
                                    slideAxisMM: Float = 0,
                                    topEndDeltaMM: Float = 0,
@@ -1802,20 +1803,25 @@ enum CADMeshEditor {
                                    radius1DeltaMM: Float = 0,
                                    radius2DeltaMM: Float = 0,
                                    worldDeltaMM: SIMD3<Float> = SIMD3<Float>(),
-                                   rotDeg: SIMD3<Float> = SIMD3<Float>()) -> CADPrimitive {
+                                   rotDeg: SIMD3<Float> = SIMD3<Float>(),
+                                   localDeltaMM: SIMD3<Float> = SIMD3<Float>(),
+                                   localRotDeg: SIMD3<Float> = SIMD3<Float>()) -> CADPrimitive {
         var out = prim
-        let ax = CADMath.normalizedOrDefault(out.axis)
+        let w = CADMath.normalizedOrDefault(out.axis)
+        let uProjInit = out.uAxis - w * simd_dot(out.uAxis, w)
+        let u = simd_length(uProjInit) > 1e-4 ? simd_normalize(uProjInit) : CADMath.orthonormalBasis(for: w).u
+        let v = CADMath.normalizedOrDefault(simd_cross(w, u))
 
         // 1. Trượt dọc đúng trục/pháp tuyến riêng của hình
         if slideAxisMM != 0 {
-            out.origin += ax * (slideAxisMM / 1000.0)
+            out.origin += w * (slideAxisMM / 1000.0)
         }
 
         // 2. Kéo riêng đầu + (top) hoặc đầu - (bottom) dọc trục, giữ nguyên đầu đối diện
         if (topEndDeltaMM != 0 || bottomEndDeltaMM != 0) && (out.kind == .cylinder || out.kind == .cone) {
             let newLen = max(0.003, out.length + (topEndDeltaMM + bottomEndDeltaMM) / 1000.0)
             let actualShift = (topEndDeltaMM - bottomEndDeltaMM) * 0.5 / 1000.0
-            out.origin += ax * actualShift
+            out.origin += w * actualShift
             out.length = newLen
         }
 
@@ -1836,12 +1842,30 @@ enum CADMeshEditor {
             }
         }
 
-        // 4. Dịch tự do theo hệ trục thế giới XYZ
+        // 4. Dịch theo hệ trục riêng của khối (X=u, Y=v, Z=trục hình w)
+        if localDeltaMM.x != 0 || localDeltaMM.y != 0 || localDeltaMM.z != 0 {
+            out.origin += (u * localDeltaMM.x + v * localDeltaMM.y + w * localDeltaMM.z) / 1000.0
+        }
+
+        // 5. Dịch tự do theo hệ trục thế giới XYZ
         if worldDeltaMM.x != 0 || worldDeltaMM.y != 0 || worldDeltaMM.z != 0 {
             out.origin += worldDeltaMM / 1000.0
         }
 
-        // 5. Xoay tự do quanh trục thế giới X / Y / Z
+        // 6. Xoay quanh trục riêng của khối (RX=u, RY=v, RZ=w)
+        if localRotDeg.x != 0 || localRotDeg.y != 0 || localRotDeg.z != 0 {
+            var q = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            if localRotDeg.x != 0 { q = simd_quatf(angle: localRotDeg.x * .pi / 180.0, axis: u) * q }
+            if localRotDeg.y != 0 { q = simd_quatf(angle: localRotDeg.y * .pi / 180.0, axis: v) * q }
+            if localRotDeg.z != 0 { q = simd_quatf(angle: localRotDeg.z * .pi / 180.0, axis: w) * q }
+            let newAx = CADMath.normalizedOrDefault(q.act(out.axis))
+            let uCand = q.act(out.uAxis)
+            let uProj = uCand - newAx * simd_dot(uCand, newAx)
+            out.axis = newAx
+            out.uAxis = simd_length(uProj) > 1e-4 ? simd_normalize(uProj) : CADMath.orthonormalBasis(for: newAx).u
+        }
+
+        // 7. Xoay tự do quanh trục thế giới X / Y / Z
         if rotDeg.x != 0 || rotDeg.y != 0 || rotDeg.z != 0 {
             var q = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             if rotDeg.x != 0 { q = simd_quatf(angle: rotDeg.x * .pi / 180.0, axis: SIMD3<Float>(1, 0, 0)) * q }
@@ -2072,44 +2096,100 @@ enum CADOverlayBuilder {
         return holder
     }
 
-    /// Gizmo 3 trục màu RGB (X Đỏ, Y Xanh lá, Z Xanh dương) tại tâm khối khi chỉnh Tự do XYZ.
-    static func makeAxisGizmoNode(at origin: SIMD3<Float>, centerScn: SIMD3<Float>, armLength: Float) -> SCNNode {
+    /// Gizmo 3 trục màu RGB (X Đỏ, Y Xanh lá, Z Xanh dương) vẽ đè lên mesh (readsFromDepthBuffer = false).
+    static func makeAxisGizmoNode(at origin: SIMD3<Float>,
+                                  xAxis: SIMD3<Float>,
+                                  yAxis: SIMD3<Float>,
+                                  zAxis: SIMD3<Float>,
+                                  centerScn: SIMD3<Float>,
+                                  armLength: Float) -> SCNNode {
         let root = SCNNode()
+        root.renderingOrder = 60
         let oScn = meshFlip(origin) - centerScn
         root.position = SCNVector3(oScn.x, oScn.y, oScn.z)
-        let len = max(0.025, min(0.16, armLength))
-        let shaftR = CGFloat(len * 0.022)
-        let tipR = CGFloat(len * 0.068)
-        let tipH = CGFloat(len * 0.22)
+        let len = max(0.028, min(0.18, armLength))
+        let shaftR = CGFloat(len * 0.026)
+        let tipR = CGFloat(len * 0.078)
+        let tipH = CGFloat(len * 0.24)
 
         let axes: [(SIMD3<Float>, UIColor)] = [
-            (SIMD3<Float>(1, 0, 0), .systemRed),
-            (SIMD3<Float>(0, 1, 0), .systemGreen),
-            (SIMD3<Float>(0, 0, 1), .systemBlue)
+            (xAxis, .systemRed),
+            (yAxis, .systemGreen),
+            (zAxis, .systemBlue)
         ]
 
         for (dirWorld, color) in axes {
             let dirScn = CADMath.normalizedOrDefault(meshFlip(dirWorld), fallback: SIMD3<Float>(0, 1, 0))
             let holder = orientationNode(originScn: SIMD3<Float>(), dirScn: dirScn)
+            holder.renderingOrder = 60
             let mat = SCNMaterial()
             mat.lightingModel = .constant
             mat.diffuse.contents = color
+            mat.readsFromDepthBuffer = false
+            mat.writesToDepthBuffer = false
 
             let shaft = SCNCylinder(radius: shaftR, height: CGFloat(len))
             shaft.materials = [mat]
             let shaftNode = SCNNode(geometry: shaft)
             shaftNode.position = SCNVector3(0, len * 0.5, 0)
+            shaftNode.renderingOrder = 60
             holder.addChildNode(shaftNode)
 
             let tip = SCNCone(topRadius: 0, bottomRadius: tipR, height: tipH)
             tip.materials = [mat]
             let tipNode = SCNNode(geometry: tip)
             tipNode.position = SCNVector3(0, len + Float(tipH) * 0.45, 0)
+            tipNode.renderingOrder = 60
             holder.addChildNode(tipNode)
 
             root.addChildNode(holder)
         }
         return root
+    }
+
+    /// Mũi tên 2 đầu dọc trục riêng của khối (hiển thị rõ hướng khi trượt dọc trục).
+    static func makeSingleAxisArrowNode(at origin: SIMD3<Float>,
+                                        axis: SIMD3<Float>,
+                                        length: Float,
+                                        centerScn: SIMD3<Float>,
+                                        color: UIColor) -> SCNNode {
+        let oScn = meshFlip(origin) - centerScn
+        let axScn = CADMath.normalizedOrDefault(meshFlip(axis), fallback: SIMD3<Float>(0, 1, 0))
+        let holder = orientationNode(originScn: oScn, dirScn: axScn)
+        holder.renderingOrder = 55
+
+        let len = max(0.05, min(0.45, length))
+        let shaftR = CGFloat(max(0.0011, min(0.0024, len * 0.014)))
+        let tipR = shaftR * 3.1
+        let tipH = tipR * 2.8
+
+        let mat = SCNMaterial()
+        mat.lightingModel = .constant
+        mat.diffuse.contents = color
+        mat.readsFromDepthBuffer = false
+        mat.writesToDepthBuffer = false
+
+        let shaft = SCNCylinder(radius: shaftR, height: CGFloat(len))
+        shaft.materials = [mat]
+        let shaftNode = SCNNode(geometry: shaft)
+        shaftNode.renderingOrder = 55
+        holder.addChildNode(shaftNode)
+
+        let topTip = SCNCone(topRadius: 0, bottomRadius: tipR, height: tipH)
+        topTip.materials = [mat]
+        let topNode = SCNNode(geometry: topTip)
+        topNode.position = SCNVector3(0, len * 0.5 + Float(tipH) * 0.4, 0)
+        topNode.renderingOrder = 55
+        holder.addChildNode(topNode)
+
+        let botTip = SCNCone(topRadius: tipR, bottomRadius: 0, height: tipH)
+        botTip.materials = [mat]
+        let botNode = SCNNode(geometry: botTip)
+        botNode.position = SCNVector3(0, -len * 0.5 - Float(tipH) * 0.4, 0)
+        botNode.renderingOrder = 55
+        holder.addChildNode(botNode)
+
+        return holder
     }
 }
 

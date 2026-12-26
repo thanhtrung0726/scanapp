@@ -70,22 +70,24 @@ struct RulerScrubberView: View {
     let unit: String
     let step: Float
     let stepOptions: [Float]
+    var accentColor: Color = .yellow
     let onSelectStep: (Float) -> Void
     let onDelta: (Float) -> Void
     let onTapValue: () -> Void
 
     @State private var dragAccumPt: CGFloat = 0
-    @State private var scrollOffsetPt: CGFloat = 0
+    @State private var visualOffsetPt: CGFloat = 0
+    @State private var stepResidualPt: CGFloat = 0
     @State private var haptic = UIImpactFeedbackGenerator(style: .light)
 
-    private let ptsPerStep: CGFloat = 12.0
+    private let ptsPerStep: CGFloat = 10.0
 
     var body: some View {
         VStack(spacing: 5) {
             HStack(spacing: 6) {
                 Text(label)
                     .font(.caption2.bold())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(accentColor)
                     .lineLimit(1)
 
                 Spacer()
@@ -95,8 +97,9 @@ struct RulerScrubberView: View {
                         .font(.caption.bold().monospacedDigit())
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3)
-                        .background(Color.yellow.opacity(0.22))
-                        .foregroundStyle(.yellow)
+                        .background(accentColor.opacity(0.22))
+                        .foregroundStyle(accentColor)
+                        .overlay(Capsule().stroke(accentColor.opacity(0.55), lineWidth: 1))
                         .clipShape(Capsule())
                 }
                 .accessibilityLabel("Nhập số chính xác")
@@ -112,8 +115,8 @@ struct RulerScrubberView: View {
                                 .font(.system(size: 10, weight: abs(step - opt) < 1e-4 ? .bold : .regular, design: .monospaced))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 3)
-                                .background(abs(step - opt) < 1e-4 ? Color.cyan : Color(.tertiarySystemFill))
-                                .foregroundStyle(abs(step - opt) < 1e-4 ? .black : .primary)
+                                .background(abs(step - opt) < 1e-4 ? accentColor : Color(.tertiarySystemFill))
+                                .foregroundStyle(abs(step - opt) < 1e-4 ? .white : .primary)
                                 .clipShape(RoundedRectangle(cornerRadius: 4))
                         }
                     }
@@ -127,7 +130,7 @@ struct RulerScrubberView: View {
                 Canvas { ctx, size in
                     let midX = size.width * 0.5
                     let spacing = ptsPerStep
-                    let shift = scrollOffsetPt.truncatingRemainder(dividingBy: spacing * 5)
+                    let shift = visualOffsetPt.truncatingRemainder(dividingBy: spacing * 5)
                     var x = midX + shift
                     while x > -spacing * 5 { x -= spacing * 5 }
 
@@ -148,35 +151,36 @@ struct RulerScrubberView: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                // Kim chỉ màu vàng cố định ở giữa
+                // Kim chỉ màu theo trục đang chọn
                 Rectangle()
-                    .fill(Color.yellow)
+                    .fill(accentColor)
                     .frame(width: 2.5, height: 34)
-                    .shadow(color: .yellow.opacity(0.6), radius: 2)
+                    .shadow(color: accentColor.opacity(0.65), radius: 2)
             }
             .frame(height: 44)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        if dragAccumPt == 0 && scrollOffsetPt == 0 {
+                        if dragAccumPt == 0 {
                             haptic.prepare()
                         }
                         let deltaPt = val.translation.width - dragAccumPt
                         dragAccumPt = val.translation.width
-                        scrollOffsetPt += deltaPt
+                        visualOffsetPt += deltaPt
+                        stepResidualPt += deltaPt
 
-                        let wholeSteps = Int((scrollOffsetPt / ptsPerStep).rounded(.towardZero))
+                        let wholeSteps = Int((stepResidualPt / ptsPerStep).rounded(.towardZero))
                         if wholeSteps != 0 {
                             let applied = Float(wholeSteps) * step
-                            scrollOffsetPt -= CGFloat(wholeSteps) * ptsPerStep
+                            stepResidualPt -= CGFloat(wholeSteps) * ptsPerStep
                             onDelta(applied)
                             haptic.impactOccurred()
                         }
                     }
                     .onEnded { _ in
                         dragAccumPt = 0
-                        scrollOffsetPt = 0
+                        stepResidualPt = 0
                     }
             )
         }
@@ -225,15 +229,17 @@ struct CADPrepView: View {
     @State private var candidateBase: CADPrimitive?
     @State private var candidatePreview: CADPrimitive?
     @State private var editTab: CADEditTab = .locked
-    @State private var lockedParam: CADLockedParam = .diameter
-    @State private var freeParam: CADFreeParam = .moveX
-    @State private var linearStepMM: Float = 0.5
+    @State private var lockedParam: CADLockedParam = .slideAxis
+    @State private var freeParam: CADFreeParam = .moveZ
+    @State private var useLocalFrame = true
+    @State private var linearStepMM: Float = 1.0
     @State private var angleStepDeg: Float = 1.0
     @State private var lockedSlideAccumMM: Float = 0
     @State private var lockedTopAccumMM: Float = 0
     @State private var lockedBotAccumMM: Float = 0
     @State private var freeMoveAccumMM = SIMD3<Float>()
     @State private var freeRotAccumDeg = SIMD3<Float>()
+    @State private var cachedFitSamplePts: [SIMD3<Float>] = []
 
     // Axis/plane constraints
     @State private var axisLock: CADAxisLock = .free
@@ -677,6 +683,7 @@ struct CADPrepView: View {
                 unit: "mm",
                 step: linearStepMM,
                 stepOptions: [0.1, 0.5, 1.0, 5.0],
+                accentColor: .cyan,
                 onSelectStep: { linearStepMM = $0 },
                 onDelta: { delta in applyLockedDelta(delta) },
                 onTapValue: { openExactValueAlert(forLocked: lockedParam, current: cand) }
@@ -684,12 +691,23 @@ struct CADPrepView: View {
         }
     }
 
+    private func freeParamColor(_ p: CADFreeParam) -> Color {
+        switch p {
+        case .moveX, .rotX: return .red
+        case .moveY, .rotY: return .green
+        case .moveZ, .rotZ: return .blue
+        }
+    }
+
     private func freeXYZEditor(_ cand: CADPrimitive) -> some View {
         let planeRefs = primitives.filter { $0.kind == .plane }
         let isRot = freeParam.isRotation
+        let activeColor = freeParamColor(freeParam)
         return VStack(spacing: 6) {
             HStack(spacing: 4) {
                 ForEach(CADFreeParam.allCases) { p in
+                    let pColor = freeParamColor(p)
+                    let isActive = (freeParam == p)
                     Button {
                         freeParam = p
                     } label: {
@@ -697,19 +715,23 @@ struct CADPrepView: View {
                             .font(.caption2.bold())
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 5)
-                            .background(freeParam == p ? (p.isRotation ? Color.purple : Color.orange) : Color(.tertiarySystemFill))
-                            .foregroundStyle(freeParam == p ? .white : .primary)
+                            .background(isActive ? pColor : pColor.opacity(0.18))
+                            .foregroundStyle(isActive ? .white : pColor)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(pColor.opacity(isActive ? 1.0 : 0.6), lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                 }
             }
 
             RulerScrubberView(
-                label: isRot ? "Xoay \(freeParam.rawValue)" : "Dịch \(freeParam.rawValue)",
+                label: isRot
+                    ? "Xoay \(freeParam.rawValue) (\(useLocalFrame ? "Khối" : "Gốc"))"
+                    : "Dịch \(freeParam.rawValue) (\(useLocalFrame ? "Khối" : "Gốc"))",
                 value: currentFreeValue(),
                 unit: isRot ? "°" : "mm",
                 step: isRot ? angleStepDeg : linearStepMM,
                 stepOptions: isRot ? [0.2, 1.0, 5.0] : [0.1, 0.5, 1.0, 5.0],
+                accentColor: activeColor,
                 onSelectStep: { s in
                     if isRot { angleStepDeg = s } else { linearStepMM = s }
                 },
@@ -718,6 +740,18 @@ struct CADPrepView: View {
             )
 
             HStack(spacing: 6) {
+                Button {
+                    useLocalFrame.toggle()
+                    freeMoveAccumMM = SIMD3<Float>()
+                    freeRotAccumDeg = SIMD3<Float>()
+                    rebuildOverlays()
+                } label: {
+                    Label(useLocalFrame ? "Hệ khối" : "Hệ gốc", systemImage: useLocalFrame ? "cube" : "globe")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(useLocalFrame ? .blue : .orange)
+
                 Button("Đổi trục 90°") {
                     guard let cur = candidatePreview else { return }
                     let flipped = CADMeshEditor.flipPrimitiveAxis90(cur)
@@ -1055,17 +1089,22 @@ struct CADPrepView: View {
 
     private func applyFreeDelta(_ delta: Float) {
         guard let cur = candidatePreview else { return }
-        var wDelta = SIMD3<Float>()
-        var rDelta = SIMD3<Float>()
+        var dVec = SIMD3<Float>()
+        var rVec = SIMD3<Float>()
         switch freeParam {
-        case .moveX: freeMoveAccumMM.x += delta; wDelta.x = delta
-        case .moveY: freeMoveAccumMM.y += delta; wDelta.y = delta
-        case .moveZ: freeMoveAccumMM.z += delta; wDelta.z = delta
-        case .rotX: freeRotAccumDeg.x += delta; rDelta.x = delta
-        case .rotY: freeRotAccumDeg.y += delta; rDelta.y = delta
-        case .rotZ: freeRotAccumDeg.z += delta; rDelta.z = delta
+        case .moveX: freeMoveAccumMM.x += delta; dVec.x = delta
+        case .moveY: freeMoveAccumMM.y += delta; dVec.y = delta
+        case .moveZ: freeMoveAccumMM.z += delta; dVec.z = delta
+        case .rotX: freeRotAccumDeg.x += delta; rVec.x = delta
+        case .rotY: freeRotAccumDeg.y += delta; rVec.y = delta
+        case .rotZ: freeRotAccumDeg.z += delta; rVec.z = delta
         }
-        let next = CADMeshEditor.transformPrimitive(cur, worldDeltaMM: wDelta, rotDeg: rDelta)
+        let next: CADPrimitive
+        if useLocalFrame {
+            next = CADMeshEditor.transformPrimitive(cur, localDeltaMM: dVec, localRotDeg: rVec)
+        } else {
+            next = CADMeshEditor.transformPrimitive(cur, worldDeltaMM: dVec, rotDeg: rVec)
+        }
         updateCandidate(next)
     }
 
@@ -1093,9 +1132,12 @@ struct CADPrepView: View {
     }
 
     private func updateCandidate(_ updated: CADPrimitive) {
-        let refreshed = selectedVertexCount >= 6
-            ? CADPrimitiveFitter.recomputeRMS(for: updated, mesh: currentMesh, mask: selectedMask)
-            : updated
+        var refreshed = updated
+        if !cachedFitSamplePts.isEmpty {
+            refreshed.rmsMM = CADPrimitiveFitter.computeRMSMM(pts: cachedFitSamplePts, prim: updated)
+        } else if selectedVertexCount >= 6 {
+            refreshed = CADPrimitiveFitter.recomputeRMS(for: updated, mesh: currentMesh, mask: selectedMask)
+        }
         candidatePreview = refreshed
         rebuildOverlays()
     }
@@ -1142,6 +1184,9 @@ struct CADPrepView: View {
         let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
         centerScn = bounds.centerScn
         defaultEyeZ = bounds.eyeZ
+        cachedFitSamplePts = selectedVertexCount >= 6
+            ? CADPrimitiveFitter.extractSamples(mesh: currentMesh, mask: selectedMask, maxSamples: 1000).pts
+            : []
         refreshMeshGeometry()
         rebuildOverlays()
         syncScalePlaceholder()
@@ -1244,8 +1289,38 @@ struct CADPrepView: View {
         if let cand = candidatePreview {
             overlaysNode.addChildNode(CADOverlayBuilder.makePrimitiveOverlayNode(cand, centerScn: centerScn, isPreview: true, isSelected: false))
             if editTab == .freeXYZ {
-                let arm = max(0.03, min(0.14, defaultEyeZ * 0.16))
-                overlaysNode.addChildNode(CADOverlayBuilder.makeAxisGizmoNode(at: cand.origin, centerScn: centerScn, armLength: arm))
+                let arm = max(0.035, min(0.16, defaultEyeZ * 0.22))
+                let xAx: SIMD3<Float>
+                let yAx: SIMD3<Float>
+                let zAx: SIMD3<Float>
+                if useLocalFrame {
+                    let w = simd_length(cand.axis) > 1e-6 ? simd_normalize(cand.axis) : SIMD3<Float>(0, 0, 1)
+                    let uRaw = cand.uAxis - w * simd_dot(cand.uAxis, w)
+                    let u = simd_length(uRaw) > 1e-4 ? simd_normalize(uRaw) : SIMD3<Float>(1, 0, 0)
+                    let v = simd_normalize(simd_cross(w, u))
+                    xAx = u; yAx = v; zAx = w
+                } else {
+                    xAx = SIMD3<Float>(1, 0, 0)
+                    yAx = SIMD3<Float>(0, 1, 0)
+                    zAx = SIMD3<Float>(0, 0, 1)
+                }
+                overlaysNode.addChildNode(CADOverlayBuilder.makeAxisGizmoNode(
+                    at: cand.origin,
+                    xAxis: xAx,
+                    yAxis: yAx,
+                    zAxis: zAx,
+                    centerScn: centerScn,
+                    armLength: arm
+                ))
+            } else if editTab == .locked && lockedParam == .slideAxis && cand.kind != .sphere {
+                let arrowLen = max(0.06, cand.length * 1.45)
+                overlaysNode.addChildNode(CADOverlayBuilder.makeSingleAxisArrowNode(
+                    at: cand.origin,
+                    axis: cand.axis,
+                    length: arrowLen,
+                    centerScn: centerScn,
+                    color: .systemCyan
+                ))
             }
         }
 
@@ -1263,6 +1338,7 @@ struct CADPrepView: View {
         selectedVertexCount = 0
         candidateBase = nil
         candidatePreview = nil
+        cachedFitSamplePts = []
         refreshMeshGeometry()
         rebuildOverlays()
         statusText = "Đã xóa vùng chọn"
@@ -1394,8 +1470,13 @@ struct CADPrepView: View {
         refPlaneID = primitives.first(where: { $0.kind == .plane })?.id
 
         editTab = .locked
-        lockedParam = (prim.kind == .plane) ? .slideAxis : .diameter
+        lockedParam = (prim.kind == .sphere) ? .diameter : .slideAxis
+        freeParam = .moveZ
+        useLocalFrame = true
         scaleRef = (prim.kind == .plane) ? .parallelDist : .diameter
+        cachedFitSamplePts = selectedVertexCount >= 6
+            ? CADPrimitiveFitter.extractSamples(mesh: currentMesh, mask: selectedMask, maxSamples: 1000).pts
+            : []
         syncScalePlaceholder()
         if switchToOrbit { interactMode = .orbit }
         rebuildOverlays()
@@ -1407,6 +1488,7 @@ struct CADPrepView: View {
         pickedSeeds = []
         selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
         selectedVertexCount = 0
+        cachedFitSamplePts = []
         refreshMeshGeometry()
         rebuildOverlays()
         statusText = "Đã hủy bản nháp"
@@ -1425,6 +1507,7 @@ struct CADPrepView: View {
             pickedSeeds = []
             selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
             selectedVertexCount = 0
+            cachedFitSamplePts = []
             refreshMeshGeometry()
             rebuildOverlays()
             statusText = "Đã lưu khung \(finalPrim.name)"
@@ -1447,6 +1530,7 @@ struct CADPrepView: View {
                 pickedSeeds = []
                 selectedMask = [Bool](repeating: false, count: snapped.vertices.count)
                 selectedVertexCount = 0
+                cachedFitSamplePts = []
                 isBusy = false
                 refreshMeshGeometry()
                 rebuildOverlays()
@@ -1494,6 +1578,9 @@ struct CADPrepView: View {
         let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
         centerScn = bounds.centerScn
         defaultEyeZ = bounds.eyeZ
+        cachedFitSamplePts = selectedVertexCount >= 6
+            ? CADPrimitiveFitter.extractSamples(mesh: currentMesh, mask: selectedMask, maxSamples: 1000).pts
+            : []
         eye.simdTransform = matrix_identity_float4x4
         eye.position = SCNVector3(0, 0, bounds.eyeZ)
         scnProxy.resetCamera(to: eye)
