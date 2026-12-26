@@ -2,9 +2,15 @@
 
 Bản thử nghiệm iOS 16+ trên nhánh `_gpt_scan3d`. File `_gpt_Scan3D.ipa` chưa ký. Giữ Bundle ID riêng khi ký và cài để tránh đè bản khác. Ứng dụng dùng thư viện riêng. Nếu cần mở lại dữ liệu cũ, hãy giữ một bản sao cả thư mục ScanLibrary gồm index.json và các tệp .s3d.
 
+## Thử bản ưu tiên chất lượng
+
+- [Danh sách 59 phép kiểm tra và giải thích TSDF](./_gpt_Kiem_tra.md) · [Checklist HTML](./_gpt_Kiem_tra.html) · [Nhật ký đo CSV](./_gpt_Nhat_ky.csv). Tải HTML về máy rồi mở bằng trình duyệt để đổi độ sâu, đánh dấu kết quả và xuất báo cáo.
+- Trong tùy chọn quét, chọn **Chất lượng & hiệu chuẩn** để bật/tắt lọc mép, độ phủ Metal, khép vòng và hiệu chỉnh tỷ lệ. Khởi đầu với 1 mm và hệ số 1. Khi hoàn tất, dùng **Chia sẻ báo cáo quét** trước khi quét mới.
+- Với mẫu gợn sóng tổng hợp có bước 5 mm, biên độ 0,45 mm, [bài thử hòa lưới](./Tests/ScanChecks.swift) đo RMS theo Z của các đỉnh bên trong là 0,054 mm ở voxel 1 mm và 0,023 mm ở 0,8 mm. Mẫu không nhiễu, ghép hai lần ở tư thế trùng nhau. Kết quả chỉ kiểm tra thuật toán hòa lưới. Độ chính xác của từng iPhone phải đo với vật chuẩn.
+
 ## Quét và sửa lưới
 
-1. **Chi tiết** dùng voxel 0,8 mm trên Metal, giới hạn xa nhất 400 mm. Thu hẹp khung vào vật. Nếu quá nóng, rớt khung hình hay báo gần đầy bộ nhớ khối, dừng và thử chế độ Nhỏ. Bước lưới không cho biết độ chính xác của cảm biến.
+1. **0,8 mm (Chi tiết)** dùng voxel 0,8 mm trên Metal, giới hạn xa nhất 400 mm. Thu hẹp khung vào vật. Nếu quá nóng, rớt khung hình hay báo gần đầy bộ nhớ khối, dừng và thử chế độ Nhỏ. Bước lưới không cho biết độ chính xác của cảm biến.
 2. **Lỗ sâu** cần đo cả hai phía. Quét mặt A, lật vật, quét mặt B, giữ lại một phần mặt bên và một đặc điểm lệch tâm ở cả hai lượt. Vị trí mốc trên bàn so với vật đã thay đổi sau khi lật. Khi chưa thấy đáy lỗ mù, để trống số đo chiều sâu.
 3. **Ghép** cho phép chọn ít nhất ba cặp điểm phân bố rộng, tránh thẳng hàng. Sau ICP, kiểm tra màu khoảng cách đến đỉnh gần nhất ở bản đích. Xanh lá ≤ 1 mm, vàng đến 2 mm, đỏ dưới 5 mm và xanh dương từ 5 mm hoặc ngoài vùng chung. Đây là phép so một chiều, có thể bị ảnh hưởng bởi mật độ lưới. Chỉ nhận kết quả có ít nhất 80 cặp, tỉ lệ khớp từ 10% và RMS tối đa 2 mm. Vật đối xứng vẫn có thể ghép sai.
 4. **Vá lỗ** cho phép chỉnh ngưỡng chu vi rồi bấm Chọn tự động. Kiểm tra từng mép cam. Biên gần tròn được bỏ qua khi tự chọn. Chạm sát mép để đổi lựa chọn thủ công. Tránh vá lỗ bắt vít và vùng tiếp xúc cần giữ để dựng phôi. Xem trước rồi áp dụng hoặc bỏ. Tiếp tuyến và Độ cong dùng xấp xỉ theo pháp tuyến biên. Làm mịn cũng có xem trước.

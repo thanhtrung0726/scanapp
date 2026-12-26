@@ -1,0 +1,1 @@
+run_id,build,iphone,ios,part,object_mode,marker_mode,mirror,voxel_scan_mm,voxel_merge_mm,depth_limit_mm,distance_mm,edge_filter,coverage,loop_enabled,scale_factor,feature,used_for_calibration,reference_mm,measured_mm,signed_error_mm,absolute_error_mm,tolerance_mm,seam_gap_mm,loop_status,dropouts,seconds,fps_start,fps_end,peak_blocks_pct,thermal,triangles,result,notes
