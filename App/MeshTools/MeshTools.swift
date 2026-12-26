@@ -16,11 +16,16 @@ struct AlignmentResult {
     var rmsMM: Float
     var inlierRatio: Float
     var pairCount: Int
+
+    var usable: Bool {
+        pairCount >= 80 && inlierRatio >= 0.10 && rmsMM.isFinite && rmsMM <= 2.0
+    }
 }
 
 enum MeshTrimEngine {
     static func makeColoredGeometry(mesh: MeshData,
                                     color: UIColor,
+                                    colors: [SIMD4<Float>]? = nil,
                                     flip: (SIMD3<Float>) -> SIMD3<Float>,
                                     offset: SIMD3<Float> = SIMD3<Float>()) -> SCNGeometry? {
         guard !mesh.indices.isEmpty, !mesh.vertices.isEmpty else { return nil }
@@ -58,7 +63,15 @@ enum MeshTrimEngine {
         mat.specular.contents = UIColor(white: 0.22, alpha: 1.0)
         mat.shininess = 0.25
         mat.isDoubleSided = true
-        let geom = SCNGeometry(sources: [vSrc, nSrc], elements: [el])
+        var sources = [vSrc, nSrc]
+        if let colors, colors.count == vCount {
+            mat.diffuse.contents = UIColor.white
+            sources.append(SCNGeometrySource(data: colors.withUnsafeBytes { Data($0) },
+                                               semantic: .color, vectorCount: vCount,
+                                               usesFloatComponents: true, componentsPerVector: 4,
+                                               bytesPerComponent: 4, dataOffset: 0, dataStride: 16))
+        }
+        let geom = SCNGeometry(sources: sources, elements: [el])
         geom.materials = [mat]
         return geom
     }
@@ -361,175 +374,6 @@ enum MeshTrimEngine {
         return inside
     }
 
-    private struct DirectedEdge: Hashable {
-        let u: Int32
-        let v: Int32
-    }
-
-    /// Tự động phát hiện và vá các lỗ thủng nhỏ (theo đường chéo bounding box của viền lỗ).
-    /// Bỏ qua viền hở lớn (như đáy vật thể quét đặt trên bàn) để không bịt kín sai.
-    static func fillSmallHoles(mesh: MeshData,
-                               maxHoleDiameterMM: Float = 15.0,
-                               smoothPatch: Bool = true) -> (mesh: MeshData, filledCount: Int) {
-        let vCount = mesh.vertices.count
-        let iCount = mesh.indices.count
-        guard vCount >= 3, iCount >= 9 else { return (mesh, 0) }
-
-        var edgeSet = Set<DirectedEdge>()
-        edgeSet.reserveCapacity(iCount)
-        var k = 0
-        while k + 2 < iCount {
-            let a = mesh.indices[k]
-            let b = mesh.indices[k + 1]
-            let c = mesh.indices[k + 2]
-            if a != b && b != c && c != a {
-                edgeSet.insert(DirectedEdge(u: a, v: b))
-                edgeSet.insert(DirectedEdge(u: b, v: c))
-                edgeSet.insert(DirectedEdge(u: c, v: a))
-            }
-            k += 3
-        }
-
-        // Các cạnh biên (u->v) không có cạnh ngược (v->u)
-        var outgoing: [Int32: [Int32]] = [:]
-        for e in edgeSet {
-            if !edgeSet.contains(DirectedEdge(u: e.v, v: e.u)) {
-                outgoing[e.u, default: []].append(e.v)
-            }
-        }
-        guard !outgoing.isEmpty else { return (mesh, 0) }
-
-        var visitedEdges = Set<DirectedEdge>()
-        var loops: [[Int32]] = []
-        for (startU, nexts) in outgoing {
-            for startV in nexts {
-                let firstEdge = DirectedEdge(u: startU, v: startV)
-                if visitedEdges.contains(firstEdge) { continue }
-                var loop: [Int32] = [startU]
-                var cur = startV
-                visitedEdges.insert(firstEdge)
-                var guardCount = 0
-                var closed = false
-                while guardCount < 600 {
-                    guardCount += 1
-                    if cur == startU {
-                        closed = true
-                        break
-                    }
-                    loop.append(cur)
-                    guard let cands = outgoing[cur] else { break }
-                    guard let nxt = cands.first(where: { !visitedEdges.contains(DirectedEdge(u: cur, v: $0)) }) else { break }
-                    visitedEdges.insert(DirectedEdge(u: cur, v: nxt))
-                    cur = nxt
-                }
-                if closed && loop.count >= 3 {
-                    loops.append(loop)
-                }
-            }
-        }
-        guard !loops.isEmpty else { return (mesh, 0) }
-
-        let maxDiagM = max(0.002, maxHoleDiameterMM / 1000.0)
-        var out = mesh
-        var filledCount = 0
-        var interiorRangeList: [(range: Range<Int>, rim: [Int], adj: [[Int]])] = []
-
-        for loop in loops {
-            var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-            var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-            var sum = SIMD3<Float>()
-            var valid = true
-            for vi32 in loop {
-                let vi = Int(vi32)
-                guard vi >= 0 && vi < out.vertices.count else { valid = false; break }
-                let p = out.vertices[vi]
-                guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { valid = false; break }
-                minP = simd_min(minP, p)
-                maxP = simd_max(maxP, p)
-                sum += p
-            }
-            guard valid else { continue }
-            let diag = simd_length(maxP - minP)
-            guard diag.isFinite && diag <= maxDiagM else { continue }
-
-            let n = loop.count
-            let centroid = sum / Float(n)
-            let startNewIdx = out.vertices.count
-            let cIdx = Int32(out.vertices.count)
-            out.vertices.append(centroid)
-            out.normals.append(SIMD3<Float>(0, 0, 1))
-
-            if n >= 10 {
-                var midIdx: [Int32] = []
-                midIdx.reserveCapacity(n)
-                for i in 0..<n {
-                    let pRim = out.vertices[Int(loop[i])]
-                    let pMid = (pRim + centroid) * 0.5
-                    midIdx.append(Int32(out.vertices.count))
-                    out.vertices.append(pMid)
-                    out.normals.append(SIMD3<Float>(0, 0, 1))
-                }
-                for i in 0..<n {
-                    let j = (i + 1) % n
-                    let u = loop[i]
-                    let v = loop[j]
-                    let mu = midIdx[i]
-                    let mv = midIdx[j]
-                    // Chiều ngược lại với cạnh biên (u->v) để pháp tuyến hướng ra ngoài giống mesh gốc
-                    out.indices.append(v); out.indices.append(u); out.indices.append(mu)
-                    out.indices.append(v); out.indices.append(mu); out.indices.append(mv)
-                    out.indices.append(mv); out.indices.append(mu); out.indices.append(cIdx)
-                }
-
-                // Lập danh sách kề cho các đỉnh mới để làm mượt kiểu màng (Laplacian fairing)
-                if smoothPatch {
-                    let endNewIdx = out.vertices.count
-                    let newCount = endNewIdx - startNewIdx
-                    var localAdj = [[Int]](repeating: [], count: newCount)
-                    // cIdx là chỉ số 0 trong vùng mới; midIdx[i] là chỉ số 1+i
-                    for i in 0..<n {
-                        let prev = (i + n - 1) % n
-                        let next = (i + 1) % n
-                        localAdj[0].append(Int(midIdx[i]))
-                        localAdj[1 + i] = [Int(loop[i]), Int(loop[next]), Int(midIdx[prev]), Int(midIdx[next]), Int(cIdx)]
-                    }
-                    interiorRangeList.append((startNewIdx..<endNewIdx, loop.map { Int($0) }, localAdj))
-                }
-            } else {
-                for i in 0..<n {
-                    let u = loop[i]
-                    let v = loop[(i + 1) % n]
-                    out.indices.append(v); out.indices.append(u); out.indices.append(cIdx)
-                }
-                if smoothPatch {
-                    interiorRangeList.append((startNewIdx..<(startNewIdx + 1), loop.map { Int($0) }, [loop.map { Int($0) }]))
-                }
-            }
-            filledCount += 1
-        }
-
-        if smoothPatch && !interiorRangeList.isEmpty {
-            for _ in 0..<5 {
-                var nextPos = out.vertices
-                for patch in interiorRangeList {
-                    for (localIdx, globalIdx) in patch.range.enumerated() {
-                        let nbs = patch.adj[localIdx]
-                        guard !nbs.isEmpty else { continue }
-                        var avg = SIMD3<Float>()
-                        for nb in nbs { avg += out.vertices[nb] }
-                        avg /= Float(nbs.count)
-                        nextPos[globalIdx] = out.vertices[globalIdx] * 0.3 + avg * 0.7
-                    }
-                }
-                out.vertices = nextPos
-            }
-        }
-
-        if filledCount > 0 {
-            CADMeshEditor.recomputeNormals(&out)
-        }
-        return (out, filledCount)
-    }
 }
 
 enum MeshAlignEngine {
@@ -881,13 +725,14 @@ enum MeshAlignEngine {
         var bestQuality: Float = -1
         for i in 0..<min(3, scored.count) {
             guard let res = refineICP(source: source, target: target, initTransform: scored[i].transform) else { continue }
+            guard res.usable else { continue }
             let quality = res.inlierRatio / max(Float(0.4), res.rmsMM)
             if quality > bestQuality {
                 bestQuality = quality
                 bestResult = res
             }
         }
-        guard let winner = bestResult, winner.pairCount >= 80, winner.rmsMM < 6.0 else {
+        guard let winner = bestResult, winner.usable else {
             return nil
         }
         return winner
@@ -1050,7 +895,7 @@ enum MeshAlignEngine {
 
     private static func subsample(_ mesh: MeshData, maxCount: Int) -> [(p: SIMD3<Float>, n: SIMD3<Float>)] {
         let count = mesh.vertices.count
-        let step = max(1, count / maxCount)
+        let step = max(1, (count + maxCount - 1) / maxCount)
         var out: [(SIMD3<Float>, SIMD3<Float>)] = []
         out.reserveCapacity(min(count, maxCount))
         for i in stride(from: 0, to: count, by: step) {
@@ -1078,6 +923,34 @@ enum MeshAlignEngine {
         return grid
     }
 
+    // Unsigned nearest-vertex distance, not an accuracy measurement.
+    static func distanceColors(source: MeshData, target: MeshData, pose: simd_float4x4) -> [SIMD4<Float>] {
+        let size: Float = 0.005
+        func cell(_ p: SIMD3<Float>) -> SIMD3<Int32> {
+            SIMD3(Int32(floor(p.x/size)), Int32(floor(p.y/size)), Int32(floor(p.z/size)))
+        }
+        var grid: [SIMD3<Int32>: [Int]] = [:]
+        for (j, p) in target.vertices.enumerated() { grid[cell(p), default: []].append(j) }
+        return source.vertices.map { p in
+            let h = pose * SIMD4<Float>(p,1)
+            let q = SIMD3<Float>(h.x,h.y,h.z)
+            let key = cell(q)
+            var best = size*size
+            for dz in Int32(-1)...1 {
+                for dy in Int32(-1)...1 {
+                    for dx in Int32(-1)...1 {
+                        guard let ids = grid[key &+ SIMD3<Int32>(dx,dy,dz)] else { continue }
+                        for j in ids { best = min(best, simd_length_squared(target.vertices[j] - q)) }
+                    }
+                }
+            }
+            if best >= size*size { return SIMD4<Float>(0.12,0.44,1,1) }
+            if best <= 0.001*0.001 { return SIMD4<Float>(0.14,0.91,0.40,1) }
+            if best <= 0.002*0.002 { return SIMD4<Float>(1,0.82,0.04,1) }
+            return SIMD4<Float>(1,0.14,0.07,1)
+        }
+    }
+
     private static func runICPStage(src: [(p: SIMD3<Float>, n: SIMD3<Float>)],
                                     tgt: [(p: SIMD3<Float>, n: SIMD3<Float>)],
                                     grid: [SIMD3<Int32>: [Int]],
@@ -1090,14 +963,15 @@ enum MeshAlignEngine {
         let invCell = 1.0 / cellSize
         var A = [Double](repeating: 0, count: 42)
         var J = [Double](repeating: 0, count: 6)
-        var lastRms: Float = 1.0
-        var lastPairs = 0
+        var evaluateOnly = false
 
         var pairs: [(q: SIMD3<Float>, tp: SIMD3<Float>, tn: SIMD3<Float>, r: Float)] = []
         pairs.reserveCapacity(src.count)
 
-        for iter in 0..<iters {
-            let maxDist = iter < (iters / 2) ? maxDistStart : maxDistEnd
+        for iter in 0...iters {
+            evaluateOnly = evaluateOnly || iter == iters
+            let maxDist = !evaluateOnly && iter < (iters / 2) ? maxDistStart : maxDistEnd
+            let reach = Int32(ceil(maxDist / cellSize))
             let maxDist2 = maxDist * maxDist
             let huberDelta = max(0.001, maxDist * 0.35)
 
@@ -1116,9 +990,12 @@ enum MeshAlignEngine {
 
                 var bestIdx = -1
                 var bestD2 = maxDist2
-                for dz in Int32(-1)...1 {
-                    for dy in Int32(-1)...1 {
-                        for dx in Int32(-1)...1 {
+                for dz in (-reach)...reach {
+                    for dy in (-reach)...reach {
+                        for dx in (-reach)...reach {
+                            let cellCenter = SIMD3<Float>(Float(cx+dx)+0.5, Float(cy+dy)+0.5, Float(cz+dz)+0.5) * cellSize
+                            let outside = simd_max(simd_abs(q-cellCenter) - SIMD3<Float>(repeating: cellSize*0.5), SIMD3<Float>.zero)
+                            if simd_length_squared(outside) >= bestD2 { continue }
                             guard let bucket = grid[SIMD3<Int32>(cx + dx, cy + dy, cz + dz)] else { continue }
                             for ti in bucket {
                                 let d2 = simd_length_squared(q - tgt[ti].p)
@@ -1161,25 +1038,23 @@ enum MeshAlignEngine {
                 }
             }
 
-            lastRms = Float((err2 / Double(count)).squareRoot())
-            lastPairs = count
-
-            guard let dxSol = solve6x6(&A, damping: 1e-5) else { break }
+            if evaluateOnly { return (Float((err2 / Double(count)).squareRoot()), count) }
+            guard let dxSol = solve6x6(&A, damping: 1e-5) else { return nil }
             let rot = SIMD3<Float>(Float(dxSol[0]), Float(dxSol[1]), Float(dxSol[2]))
             let tr = SIMD3<Float>(Float(dxSol[3]), Float(dxSol[4]), Float(dxSol[5]))
             let ang = simd_length(rot)
             let trLen = simd_length(tr)
-            if !ang.isFinite || !trLen.isFinite || ang > 0.4 || trLen > 0.15 { break }
+            if !ang.isFinite || !trLen.isFinite || ang > 0.4 || trLen > 0.15 { return nil }
 
             let q = ang > 1e-7 ? simd_quatf(angle: ang, axis: rot / ang) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             var dMat = simd_float4x4(q)
             dMat.columns.3 = SIMD4<Float>(center - q.act(center) + tr, 1)
             t = dMat * t
 
-            if ang < 1e-4 && trLen < 5e-5 { break }
+            if ang < 1e-4 && trLen < 5e-5 { evaluateOnly = true }
         }
 
-        return lastPairs >= 60 ? (lastRms, lastPairs) : nil
+        return nil
     }
 
     private static func solve6x6(_ A: inout [Double], damping: Double) -> [Double]? {

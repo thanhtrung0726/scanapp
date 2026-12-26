@@ -8,6 +8,7 @@ targets:
     info:
       path: Info.plist
       properties:
+        CFBundleDisplayName: "_gpt_Scan3D"
         UILaunchScreen: {}
         NSCameraUsageDescription: "Dùng camera TrueDepth để quét 3D"
         UIFileSharingEnabled: true
@@ -15,5 +16,5 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.scan3d
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.scan3d.gpt
     scheme: {}

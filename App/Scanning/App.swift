@@ -28,12 +28,14 @@ enum ScanMarkerMode: String, CaseIterable {
 }
 
 enum ScanScaleMode: String, CaseIterable {
+    case detail = "Chi tiết"
     case small = "Nhỏ 1.0"
     case medium = "Vừa 1.35"
     case large = "Lớn 1.8"
 
     var voxelSize: Float {
         switch self {
+        case .detail: return 0.0008
         case .small: return 0.0010
         case .medium: return 0.00135
         case .large: return 0.0018
@@ -42,6 +44,7 @@ enum ScanScaleMode: String, CaseIterable {
 
     var truncFront: Float {
         switch self {
+        case .detail: return 0.0038
         case .small: return 0.0045
         case .medium: return 0.0060
         case .large: return 0.0075
@@ -50,6 +53,7 @@ enum ScanScaleMode: String, CaseIterable {
 
     var truncBack: Float {
         switch self {
+        case .detail: return 0.0020
         case .small: return 0.0024
         case .medium: return 0.0032
         case .large: return 0.0040
@@ -58,6 +62,7 @@ enum ScanScaleMode: String, CaseIterable {
 
     var maxDepthMM: Float {
         switch self {
+        case .detail: return 400
         case .small: return 600
         case .medium: return 800
         case .large: return 1000
@@ -66,6 +71,7 @@ enum ScanScaleMode: String, CaseIterable {
 
     var sampleStride: Int {
         switch self {
+        case .detail: return 1
         case .small, .medium: return 2
         case .large: return 3
         }
@@ -73,6 +79,7 @@ enum ScanScaleMode: String, CaseIterable {
 
     var shortLabel: String {
         switch self {
+        case .detail: return "Chi tiết • voxel 0.8mm"
         case .small: return "Nhỏ 1.0mm"
         case .medium: return "Vừa 1.35mm"
         case .large: return "Lớn 1.8mm"
@@ -406,7 +413,7 @@ struct ContentView: View {
                 Text("\(Int(s.depth)) mm")
                     .font(.caption.monospacedDigit())
                     .frame(width: 56, alignment: .leading)
-                Slider(value: $s.depth, in: 120...s.scaleMode.maxDepthMM)
+                Slider(value: $s.depth, in: 160...s.scaleMode.maxDepthMM)
                 Button("Bắt đầu (+)") {
                     showOptions = false
                     s.startScan()
@@ -932,7 +939,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private let motion = CMMotionManager()
 
     private let gpuMesher = MetalTSDFEngine()
-    private let fallbackMesher = TSDFMesher()
+    private lazy var fallbackMesher = TSDFMesher()
     private let relocalizer = MarkerRelocalizer()
     private let physicalTracker = PhysicalMarkerTracker()
     private var idleObjectMode: ScanObjectMode = .staticModel
@@ -1260,7 +1267,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.meshQueue.sync {}
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
-            self.fallbackMesher.reset()
+            if self.gpuMesher == nil { self.fallbackMesher.reset() }
             self.relocQueue.async { self.relocalizer.reset() }
             self.cachedYellowWorldPts.removeAll(keepingCapacity: true)
             self.cachedRedWorldPts = lockedPts
@@ -1340,7 +1347,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 truncFront: chosenScaleMode.truncFront,
                 truncBack: chosenScaleMode.truncBack
             )
-            self.fallbackMesher.reset()
+            if self.gpuMesher == nil { self.fallbackMesher.reset() }
             self.physicalTracker.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.cachedYellowWorldPts.removeAll(keepingCapacity: true)
@@ -1406,7 +1413,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             let useGPU = (self.gpuMesher != nil)
             let denseSnap = useGPU ? nil : self.fallbackMesher.makeSnapshot()
             let gen = self.scanGeneration
-            let modeSummary = "\(self.activeObjectMode.rawValue) • \(self.activeMarkerMode.rawValue) • \(self.activeScaleMode.shortLabel)"
+            let scale = useGPU ? self.activeScaleMode.shortLabel : "CPU • voxel 1.5 mm"
+            let modeSummary = "\(self.activeObjectMode.rawValue) • \(self.activeMarkerMode.rawValue) • \(scale)"
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -1529,7 +1537,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             self.meshQueue.sync {}
             self.resetTrackingBuffers()
             self.gpuMesher?.reset()
-            self.fallbackMesher.reset()
+            if self.gpuMesher == nil { self.fallbackMesher.reset() }
             self.physicalTracker.reset()
             self.relocQueue.async { self.relocalizer.reset() }
             self.cachedYellowWorldPts.removeAll(keepingCapacity: true)
@@ -1735,6 +1743,8 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
     private func blockSummary() -> String {
         let blkCount = gpuMesher?.allocatedBlockCount ?? 0
         let blkPct = min(100, blkCount * 100 / MetalTSDFEngine.maxBlocks)
+        if gpuMesher == nil { return "CPU • voxel 1.5 mm" }
+        if blkPct >= 95 { return "Bộ nhớ khối \(blkPct)% • Nên dừng" }
         return "\(blkCount) khối (\(blkPct)%)"
     }
 
@@ -2650,7 +2660,9 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var ref = [Sample?](repeating: nil, count: gw * gh)
         var zbuf = [Float](repeating: .greatestFiniteMagnitude, count: gw * gh)
 
+        var worldToReference = initPose.inverse
         func projectRef(using camPose: simd_float4x4) {
+            worldToReference = camPose.inverse
             let hits: Int
             let rX0 = wideCapture ? 0 : roiX0
             let rX1 = wideCapture ? (w - 1) : roiX1
@@ -2696,13 +2708,12 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
         var pairs: [(SIMD3<Float>, Sample)] = []
         pairs.reserveCapacity(checkedCount + 1)
 
-        for iter in 0..<totalIters {
+        for iter in 0...totalIters {
             if wideCapture {
                 if iter == 0 || iter == 3 || iter == 6 { projectRef(using: t) }
             } else if iter == 0 {
                 projectRef(using: t)
             }
-            let toCam = t.inverse
             let maxDist: Float = wideCapture
                 ? (iter < 4 ? 0.045 : 0.012)
                 : (iter < 3 ? 0.045 : 0.012)
@@ -2712,7 +2723,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
             for j in stride(from: 0, to: samples.count, by: 4) {
                 let q4 = t * SIMD4(samples[j].p, 1), n4 = t * SIMD4(samples[j].n, 0)
                 let q = SIMD3(q4.x, q4.y, q4.z)
-                let qc = toCam * SIMD4(q, 1)
+                let qc = worldToReference * SIMD4(q, 1)
                 guard qc.z > 0.04 else { continue }
                 let u = Int((qc.x * fx / qc.z + cx) / 4), v = Int((qc.y * fy / qc.z + cy) / 4)
                 guard u >= 0 && v >= 0 && u < gw && v < gh else { continue }
@@ -2746,6 +2757,7 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
                 for b in 0..<a { A[a * 7 + b] = A[b * 7 + a] }
             }
             rms = Float((err / Double(count)).squareRoot())
+            if iter == totalIters { break } // Score the final pose without another update.
             let sol = Self.solveDegeneracyAware6x6(A, wideCapture: wideCapture)
             finalDegenerate = sol.isDegenerate
             let rot = SIMD3(Float(sol.dx[0]), Float(sol.dx[1]), Float(sol.dx[2]))

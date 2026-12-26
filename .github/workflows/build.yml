@@ -1,12 +1,16 @@
-name: Build IPA
+name: _gpt_Build IPA
 on:
   push:
-    branches: [main]
+    branches: [_gpt_scan3d]
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
+    if: github.ref == 'refs/heads/_gpt_scan3d'
+    concurrency:
+      group: gpt-scan3d-ipa
+      cancel-in-progress: true
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -16,23 +20,28 @@ jobs:
           XCODEGEN_BIN=$(find xcodegen_bin -name xcodegen -type f | head -n 1)
           chmod +x "$XCODEGEN_BIN"
           "$XCODEGEN_BIN" generate
-      - run: xcodebuild -project Scan3D.xcodeproj -scheme Scan3D -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Build iOS
+        run: |
+          set -o pipefail
+          if ! xcodebuild -project Scan3D.xcodeproj -scheme Scan3D -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            grep ': error:' "$RUNNER_TEMP/build.log" | head -40 | sed 's/^/::error::/' || true
+            exit 1
+          fi
       - run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Scan3D.app Payload/
-          zip -r Scan3D.ipa Payload
+          zip -r _gpt_Scan3D.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: Scan3D-ipa
-          path: Scan3D.ipa
-      - name: Publish latest IPA release
-        continue-on-error: true
+          name: _gpt_Scan3D-ipa
+          path: _gpt_Scan3D.ipa
+      - name: Publish GPT preview
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest Scan3D.ipa --clobber
-            gh release edit latest --notes "Commit: $GITHUB_SHA"
+          tag="_gpt_${GITHUB_SHA::10}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" _gpt_Scan3D.ipa --clobber
           else
-            gh release create latest Scan3D.ipa --title "Latest Scan3D IPA" --notes "Commit: $GITHUB_SHA"
-          fi
+            gh release create "$tag" _gpt_Scan3D.ipa --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "_gpt_Scan3D ${GITHUB_SHA::10}" --notes "Unsigned IPA · $GITHUB_SHA"

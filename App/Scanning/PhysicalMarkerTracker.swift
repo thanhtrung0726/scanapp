@@ -146,10 +146,9 @@ final class PhysicalMarkerTracker {
     /// rồi KHÓA CỨNG khung marker (tuyệt đối không thêm hoặc xê dịch tọa độ mốc nữa).
     @discardableResult
     func lockAndOptimizeMap() -> Int {
+        let stable = confirmedCount
+        guard stable >= 3 else { return stable }
         globalMarkers.removeAll { $0.obsCount < 2 }
-        guard globalMarkers.count >= 3 else {
-            return globalMarkers.count
-        }
 
         var idToIdx: [Int: Int] = [:]
         idToIdx.reserveCapacity(globalMarkers.count)

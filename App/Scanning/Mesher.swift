@@ -7,6 +7,7 @@ struct MeshData {
     var vertices: [SIMD3<Float>] = []
     var normals: [SIMD3<Float>] = []
     var indices: [Int32] = []
+    var primitives: [CADPrimitive] = []
 }
 
 struct TSDFSnapshot {

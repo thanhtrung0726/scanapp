@@ -117,13 +117,14 @@ private enum BinaryS3DCodec {
     private static let magic: [UInt8] = [0x53, 0x33, 0x44, 0x31]
     private static let headerSize = 12
 
-    static func encode(_ mesh: MeshData) -> Data {
+    static func encode(_ mesh: MeshData) throws -> Data {
         let vCount = mesh.vertices.count
         let iCount = mesh.indices.count
         let totalBytes = headerSize + vCount * 24 + iCount * 4
         var data = Data(capacity: totalBytes)
 
-        data.append(contentsOf: magic)
+        // S3D2 keeps the geometry layout, followed by a JSON array of CAD features.
+        data.append(contentsOf: mesh.primitives.isEmpty ? magic : [0x53, 0x33, 0x44, 0x32])
         var vcLE = UInt32(vCount).littleEndian
         var icLE = UInt32(iCount).littleEndian
         withUnsafeBytes(of: &vcLE) { data.append(contentsOf: $0) }
@@ -141,20 +142,29 @@ private enum BinaryS3DCodec {
         vBuf.withUnsafeBytes { data.append(contentsOf: $0) }
         nBuf.withUnsafeBytes { data.append(contentsOf: $0) }
         mesh.indices.withUnsafeBytes { data.append(contentsOf: $0) }
+        if !mesh.primitives.isEmpty { data.append(try JSONEncoder().encode(mesh.primitives)) }
         return data
     }
 
     static func decode(_ data: Data) -> MeshData? {
         guard data.count >= headerSize else { return nil }
         let hdr = [UInt8](data.prefix(headerSize))
-        guard hdr[0] == magic[0], hdr[1] == magic[1], hdr[2] == magic[2], hdr[3] == magic[3] else {
+        guard hdr[0] == magic[0], hdr[1] == magic[1], hdr[2] == magic[2], (hdr[3] == magic[3] || hdr[3] == 0x32) else {
             return nil
         }
 
         let vCount = Int(UInt32(hdr[4]) | (UInt32(hdr[5]) << 8) | (UInt32(hdr[6]) << 16) | (UInt32(hdr[7]) << 24))
         let iCount = Int(UInt32(hdr[8]) | (UInt32(hdr[9]) << 8) | (UInt32(hdr[10]) << 16) | (UInt32(hdr[11]) << 24))
         let expected = headerSize + vCount * 24 + iCount * 4
-        guard vCount >= 0, iCount >= 0, data.count == expected else { return nil }
+        guard iCount % 3 == 0, data.count >= expected else { return nil }
+        let primitives: [CADPrimitive]
+        if hdr[3] == 0x32 {
+            guard let list = try? JSONDecoder().decode([CADPrimitive].self, from: Data(data.dropFirst(expected))) else { return nil }
+            primitives = list
+        } else {
+            guard data.count == expected else { return nil }
+            primitives = []
+        }
 
         var vertices = [SIMD3<Float>]()
         vertices.reserveCapacity(vCount)
@@ -184,7 +194,9 @@ private enum BinaryS3DCodec {
                 }
             }
         }
-        return MeshData(vertices: vertices, normals: normals, indices: indices)
+        guard indices.allSatisfy({ $0 >= 0 && Int($0) < vCount }),
+              vertices.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return nil }
+        return MeshData(vertices: vertices, normals: normals, indices: indices, primitives: primitives)
     }
 }
 
@@ -231,9 +243,12 @@ final class ScanLibraryStore: ObservableObject {
         }
     }
 
-    private func persistIndex(_ list: [SavedScanRecord]) {
-        guard let data = try? JSONEncoder().encode(list) else { return }
-        try? data.write(to: indexURL, options: .atomic)
+    @discardableResult
+    private func persistIndex(_ list: [SavedScanRecord]) -> Bool {
+        do {
+            try JSONEncoder().encode(list).write(to: indexURL, options: .atomic)
+            return true
+        } catch { return false }
     }
 
     func saveScan(mesh: MeshData, modeSummary: String, customName: String? = nil, completion: ((SavedScanRecord?) -> Void)? = nil) {
@@ -253,7 +268,7 @@ final class ScanLibraryStore: ObservableObject {
         ioQueue.async {
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let encoded = BinaryS3DCodec.encode(mesh)
+                let encoded = try BinaryS3DCodec.encode(mesh)
                 try encoded.write(to: url, options: .atomic)
                 let record = SavedScanRecord(
                     id: id,
@@ -265,8 +280,9 @@ final class ScanLibraryStore: ObservableObject {
                     fileSizeBytes: Int64(encoded.count)
                 )
                 Task { @MainActor in
-                    self.records.insert(record, at: 0)
-                    self.persistIndex(self.records)
+                    let next = [record] + self.records
+                    guard self.persistIndex(next) else { completion?(nil); return }
+                    self.records = next
                     completion?(record)
                 }
             } catch {
@@ -287,7 +303,7 @@ final class ScanLibraryStore: ObservableObject {
         let url = meshURL(for: id)
         ioQueue.async {
             do {
-                let encoded = BinaryS3DCodec.encode(mesh)
+                let encoded = try BinaryS3DCodec.encode(mesh)
                 try encoded.write(to: url, options: .atomic)
                 let updated = SavedScanRecord(
                     id: existing.id,
@@ -299,10 +315,9 @@ final class ScanLibraryStore: ObservableObject {
                     fileSizeBytes: Int64(encoded.count)
                 )
                 Task { @MainActor in
-                    if let idx = self.records.firstIndex(where: { $0.id == id }) {
-                        self.records[idx] = updated
-                        self.persistIndex(self.records)
-                    }
+                    guard let idx = self.records.firstIndex(where: { $0.id == id }) else { completion?(nil); return }
+                    self.records[idx] = updated
+                    guard self.persistIndex(self.records) else { completion?(nil); return }
                     completion?(updated)
                 }
             } catch {

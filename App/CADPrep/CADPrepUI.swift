@@ -280,7 +280,10 @@ struct CADPrepView: View {
         self.store = store
         self.onDismiss = onDismiss
         self.onSaved = onSaved
-        _currentMesh = State(initialValue: initialMesh)
+        _primitives = State(initialValue: initialMesh.primitives)
+        var geometry = initialMesh
+        geometry.primitives = []
+        _currentMesh = State(initialValue: geometry)
     }
 
     var body: some View {
@@ -311,7 +314,7 @@ struct CADPrepView: View {
             Button("Lưu đè file gốc") { saveOverwrite() }
             Button("Lưu thành bản mới") { saveAsCopy() }
             if !primitives.isEmpty {
-                Button("Xuất .STEP SolidWorks") { exportSTEP() }
+                Button("STEP hình tham chiếu • SolidWorks") { exportSTEP() }
             }
             Button("Hủy", role: .cancel) {}
         }
@@ -1653,18 +1656,26 @@ struct CADPrepView: View {
         statusText = "Đã làm lại"
     }
 
+    private var projectMesh: MeshData {
+        var copy = currentMesh
+        copy.primitives = primitives
+        return copy
+    }
+
     private func saveOverwrite() {
         isBusy = true
-        store.updateScan(id: record.id, mesh: currentMesh) { updated in
+        store.updateScan(id: record.id, mesh: projectMesh) { updated in
             isBusy = false
-            onSaved(updated ?? record)
+            guard let updated else { statusText = "Lỗi lưu CAD • Kiểm tra bộ nhớ"; return }
+            onSaved(updated)
         }
     }
 
     private func saveAsCopy() {
         isBusy = true
-        store.saveScan(mesh: currentMesh, modeSummary: record.modeSummary, customName: "\(record.name) (CAD)") { created in
+        store.saveScan(mesh: projectMesh, modeSummary: record.modeSummary, customName: "\(record.name) (CAD)") { created in
             isBusy = false
+            guard let created else { statusText = "Lỗi lưu CAD • Kiểm tra bộ nhớ"; return }
             onSaved(created)
         }
     }

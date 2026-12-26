@@ -280,7 +280,11 @@ struct MeshTrimView: View {
     @State private var planeOffsetMM: Float = 2.0
     @State private var invertPlane = false
     @State private var maxHoleMM: Float = 15.0
-    @State private var smoothHoleFill = true
+    @State private var patchStyle: PatchStyle = .curvature
+    @State private var rims: [OpenRim] = []
+    @State private var pickedRims = Set<Int>()
+    @State private var pendingEdit: MeshData?
+    @State private var smoothLevel = 2
 
     @State private var lassoDrawing = false
     @State private var lassoPoints: [CGPoint] = []
@@ -322,7 +326,7 @@ struct MeshTrimView: View {
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
                     }
-                    .disabled(undoStack.isEmpty || isBusy)
+                    .disabled(undoStack.isEmpty || isBusy || pendingEdit != nil)
                     .accessibilityLabel("Hoàn tác")
 
                     Button {
@@ -330,14 +334,14 @@ struct MeshTrimView: View {
                     } label: {
                         Image(systemName: "arrow.uturn.forward")
                     }
-                    .disabled(redoStack.isEmpty || isBusy)
+                    .disabled(redoStack.isEmpty || isBusy || pendingEdit != nil)
                     .accessibilityLabel("Làm lại")
 
                     Button("Lưu") {
                         showSaveChoice = true
                     }
                     .fontWeight(.semibold)
-                    .disabled(isBusy || undoStack.isEmpty || currentMesh.indices.isEmpty)
+                    .disabled(isBusy || pendingEdit != nil || undoStack.isEmpty || currentMesh.indices.isEmpty)
                 }
             }
             .padding(.horizontal)
@@ -349,7 +353,8 @@ struct MeshTrimView: View {
                     scene: scene,
                     pointOfView: eye,
                     allowCameraControl: !(mode == .lasso && lassoDrawing),
-                    proxy: scnProxy
+                    proxy: scnProxy,
+                onTapWorld: mode == .holes ? toggleRim : nil
                 )
 
                 if mode == .lasso && lassoDrawing {
@@ -404,6 +409,7 @@ struct MeshTrimView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(isBusy || pendingEdit != nil)
             .padding(.horizontal)
 
             Group {
@@ -463,24 +469,7 @@ struct MeshTrimView: View {
                     }
 
                 case .holes:
-                    VStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text("Lỗ ≤ \(Int(maxHoleMM)) mm")
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 78, alignment: .leading)
-                            Slider(value: $maxHoleMM, in: 3...40, step: 1)
-                            Toggle(smoothHoleFill ? "Vá cong" : "Vá phẳng", isOn: $smoothHoleFill)
-                                .toggleStyle(.button)
-                                .font(.caption)
-                        }
-                        HStack(spacing: 10) {
-                            Button("Vá lỗ tự động") { applyFillHoles() }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.green)
-                            Button("Làm mịn nhẹ") { applyFeatureSmooth() }
-                                .buttonStyle(.bordered)
-                        }
-                    }
+                    repairPanel
                 }
             }
             .padding(.horizontal)
@@ -489,6 +478,11 @@ struct MeshTrimView: View {
         .padding(.bottom, 8)
         .onAppear { setupScene() }
         .onChange(of: mode) { next in
+            rims = []
+            pickedRims.removeAll()
+            pendingEdit = nil
+            statusText = ""
+            if next == .holes { detectRims() }
             lassoPoints = []
             lassoDrawing = false
             if next != .floor {
@@ -504,7 +498,9 @@ struct MeshTrimView: View {
             if mode == .floor && detectedPlane != nil { updateFloorPreview() }
         }
         .confirmationDialog("Lưu thay đổi cắt lưới?", isPresented: $showSaveChoice, titleVisibility: .visible) {
-            Button("Lưu đè file gốc") { saveOverwrite() }
+            if initialMesh.primitives.isEmpty {
+                Button("Lưu đè file gốc") { saveOverwrite() }
+            }
             Button("Lưu thành bản mới") { saveAsCopy() }
             Button("Hủy", role: .cancel) {}
         }
@@ -556,6 +552,7 @@ struct MeshTrimView: View {
         redoStack.append(currentMesh)
         if redoStack.count > 10 { redoStack.removeFirst() }
         currentMesh = prev
+        if mode == .holes { detectRims() }
         detectedPlane = nil
         refreshGeometry(cutMask: nil)
         statusText = "Đã hoàn tác • \(currentMesh.indices.count / 3) mặt"
@@ -566,6 +563,7 @@ struct MeshTrimView: View {
         undoStack.append(currentMesh)
         if undoStack.count > 10 { undoStack.removeFirst() }
         currentMesh = next
+        if mode == .holes { detectRims() }
         detectedPlane = nil
         refreshGeometry(cutMask: nil)
         statusText = "Đã làm lại • \(currentMesh.indices.count / 3) mặt"
@@ -701,41 +699,118 @@ struct MeshTrimView: View {
         }
     }
 
-    private func applyFillHoles() {
-        let before = currentMesh
-        let maxMM = maxHoleMM
-        let smooth = smoothHoleFill
-        isBusy = true
-        statusText = "Đang tìm & vá các lỗ nhỏ..."
-        DispatchQueue.global(qos: .userInitiated).async {
-            let res = MeshTrimEngine.fillSmallHoles(mesh: before, maxHoleDiameterMM: maxMM, smoothPatch: smooth)
-            DispatchQueue.main.async {
-                isBusy = false
-                guard res.filledCount > 0 else {
-                    statusText = "Không thấy lỗ nào ≤ \(Int(maxMM)) mm"
-                    return
+    private var repairPanel: some View {
+        VStack(spacing: 6) {
+            if let edit = pendingEdit {
+                Text("Đang xem thử • vùng vá màu cam").font(.caption)
+                HStack {
+                    Button("Bỏ thay đổi") {
+                        pendingEdit = nil
+                        paintRims()
+                        statusText = "Đã bỏ bản xem thử"
+                    }.buttonStyle(.bordered)
+                    Button("Áp dụng") {
+                        pushUndo(currentMesh)
+                        currentMesh = edit
+                        detectedPlane = nil
+                        pendingEdit = nil
+                        refreshGeometry(cutMask: nil)
+                        detectRims()
+                    }.buttonStyle(.borderedProminent)
                 }
-                pushUndo(before)
-                currentMesh = res.mesh
-                refreshGeometry(cutMask: nil)
-                statusText = "Đã vá \(res.filledCount) lỗ • \(currentMesh.indices.count / 3) mặt"
+            } else {
+                Text("Chạm mép để đổi • Cam sẽ vá \(pickedRims.count)/\(rims.count) • Xanh dương giữ lại")
+                    .font(.caption2).minimumScaleFactor(0.72).lineLimit(1)
+                Picker("Kiểu vá", selection: $patchStyle) {
+                    ForEach(PatchStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+                HStack {
+                    Text("Chu vi ≤ \(Int(maxHoleMM)) mm").font(.caption.monospacedDigit())
+                    Slider(value: $maxHoleMM, in: 3...120, step: 1)
+                    Button("Chọn tự động") { autoPick() }.font(.caption)
+                }
+                HStack {
+                    Button("Bỏ chọn") { pickedRims.removeAll(); paintRims() }.font(.caption)
+                    Button("Xem trước vá") { previewRepair(smooth: false) }
+                        .buttonStyle(.borderedProminent).disabled(pickedRims.isEmpty)
+                }
+                HStack {
+                    Picker("Mức mịn", selection: $smoothLevel) {
+                        Text("Nhẹ").tag(1)
+                        Text("Vừa").tag(2)
+                        Text("Mạnh").tag(4)
+                    }.pickerStyle(.segmented)
+                    Button("Thử làm mịn") { previewRepair(smooth: true) }
+                        .buttonStyle(.bordered).font(.caption)
+                }
             }
         }
     }
 
-    private func applyFeatureSmooth() {
-        let before = currentMesh
+    private func detectRims() {
+        rims = []
+        pickedRims.removeAll()
         isBusy = true
-        statusText = "Đang làm mịn giữ cạnh sắc..."
+        let mesh = currentMesh
         DispatchQueue.global(qos: .userInitiated).async {
-            let adj = CADRegionSelector.buildVertexNeighbors(before)
-            let smoothed = CADMeshEditor.featurePreservingSmooth(mesh: before, neighbors: adj, iterations: 2, sharpnessDeg: 28.0)
+            let found = MeshRepair.rims(mesh)
             DispatchQueue.main.async {
+                rims = found
                 isBusy = false
-                pushUndo(before)
-                currentMesh = smoothed
-                refreshGeometry(cutMask: nil)
-                statusText = "Đã làm mịn nhẹ (giữ cạnh)"
+                autoPick()
+            }
+        }
+    }
+
+    private func autoPick() {
+        pickedRims = Set(rims.indices.filter { rims[$0].perimeterMM <= maxHoleMM && !rims[$0].protect })
+        paintRims()
+        statusText = rims.isEmpty ? "Không thấy vòng biên hở" : "Tự chọn bỏ qua biên gần tròn • kiểm tra trước khi vá"
+    }
+
+    private func toggleRim(_ hit: SCNVector3) {
+        guard !isBusy, pendingEdit == nil else { return }
+        let p = meshFlip(SIMD3<Float>(hit.x,hit.y,hit.z) + centerScn)
+        var best = -1, distance: Float = 0.006
+        for i in rims.indices {
+            for j in rims[i].ids {
+                let d = simd_distance(currentMesh.vertices[j],p)
+                if d < distance { best = i; distance = d }
+            }
+        }
+        guard best >= 0 else { statusText = "Chạm sát mép đã tô màu"; return }
+        guard rims[best].canFill else { statusText = "Biên phức tạp • cần quét bù"; return }
+        if pickedRims.remove(best) == nil { pickedRims.insert(best) }
+        let label = pickedRims.contains(best) ? "Sẽ vá" : "Giữ lại"
+        statusText = String(format: "%@ • chu vi %.1f mm", label, rims[best].perimeterMM)
+        paintRims()
+    }
+
+    private func paintRims() {
+        var colors = [SIMD4<Float>](repeating: SIMD4(0.36,0.68,0.58,1), count: currentMesh.vertices.count)
+        for i in rims.indices {
+            let color: SIMD4<Float> = pickedRims.contains(i) ? SIMD4(1,0.32,0.04,1) : SIMD4(0.07,0.42,1,1)
+            for j in rims[i].ids { colors[j] = color }
+        }
+        meshNode.geometry = MeshTrimEngine.makeColoredGeometry(mesh: currentMesh, color: .white,
+                                                              colors: colors, flip: meshFlip, offset: -centerScn)
+    }
+
+    private func previewRepair(smooth: Bool) {
+        let mesh = currentMesh, loops = rims, selection = pickedRims, style = patchStyle
+        let level = smoothLevel
+        isBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let edit = smooth ? MeshRepair.smooth(mesh, iterations: level)
+                : MeshRepair.fill(mesh, rims: loops, selected: selection, style: style)
+            var colors = [SIMD4<Float>](repeating: SIMD4(0.25,0.76,0.52,1), count: edit.vertices.count)
+            for i in mesh.vertices.count..<edit.vertices.count { colors[i] = SIMD4(1,0.38,0.06,1) }
+            DispatchQueue.main.async {
+                pendingEdit = edit
+                meshNode.geometry = MeshTrimEngine.makeColoredGeometry(mesh: edit, color: .white,
+                                                                      colors: colors, flip: meshFlip, offset: -centerScn)
+                statusText = smooth ? "Làm mịn giữ biên • \(level) lượt" : "Vá thử \(selection.count) vùng • \(style.rawValue)"
+                isBusy = false
             }
         }
     }
@@ -744,14 +819,18 @@ struct MeshTrimView: View {
         isBusy = true
         store.updateScan(id: record.id, mesh: currentMesh) { updated in
             isBusy = false
-            onSaved(updated ?? record)
+            guard let updated else { statusText = "Lưu thất bại"; return }
+            onSaved(updated)
         }
     }
 
     private func saveAsCopy() {
         isBusy = true
-        store.saveScan(mesh: currentMesh, modeSummary: record.modeSummary, customName: "\(record.name) (Cắt)") { created in
+        var copy = currentMesh
+        copy.primitives = []
+        store.saveScan(mesh: copy, modeSummary: record.modeSummary, customName: "\(record.name) (Cắt)") { created in
             isBusy = false
+            guard let created else { statusText = "Lưu thất bại"; return }
             onSaved(created)
         }
     }
@@ -1127,6 +1206,9 @@ struct MeshMergeView: View {
                     .foregroundStyle(res.rmsMM < 1.2 ? .green : .orange)
             }
 
+            Text("Cách đỉnh gần nhất • 🟢 ≤1  🟡 ≤2  🔴 <5  🔵 ≥5 mm")
+                .font(.caption2).minimumScaleFactor(0.7).lineLimit(1)
+            if !statusText.isEmpty { Text(statusText).font(.caption2) }
             let isLast = (queueIndex + 1 >= queueRecords.count)
             if isLast {
                 Picker("Độ mịn hòa lưới", selection: $resolution) {
@@ -1417,14 +1499,19 @@ struct MeshMergeView: View {
         statusText = "Đang tự động tìm góc ghép (PPF + 3-Stage ICP)..."
         DispatchQueue.global(qos: .userInitiated).async {
             let res = MeshAlignEngine.autoAlignGlobal(source: srcMesh, target: targetMesh)
+            let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
+                guard candidate.usable else { return nil }
+                return MeshAlignEngine.distanceColors(source: srcMesh, target: targetMesh, pose: candidate.transform)
+            }
             DispatchQueue.main.async {
                 isBusy = false
-                guard let res else {
+                guard let res, let colors else {
                     statusText = "Tự động chưa chắc chắn (vật đối xứng / ít vùng trùng) — hãy chấm >= 3 cặp điểm"
                     return
                 }
+                statusText = ""
                 candidateResult = res
-                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform, colors: colors)
                 step = .preview
             }
         }
@@ -1437,14 +1524,19 @@ struct MeshMergeView: View {
         statusText = "Đang chạy thêm vòng tinh (Fine ICP)..."
         DispatchQueue.global(qos: .userInitiated).async {
             let res = MeshAlignEngine.refineFineOnly(source: srcMesh, target: targetMesh, initTransform: cur.transform)
+            let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
+                guard candidate.usable else { return nil }
+                return MeshAlignEngine.distanceColors(source: srcMesh, target: targetMesh, pose: candidate.transform)
+            }
             DispatchQueue.main.async {
                 isBusy = false
-                guard let res else {
+                guard let res, let colors, res.rmsMM <= cur.rmsMM, res.inlierRatio >= cur.inlierRatio * 0.95 else {
                     statusText = "Không cải thiện được thêm"
                     return
                 }
+                statusText = ""
                 candidateResult = res
-                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform, colors: colors)
             }
         }
     }
@@ -1464,17 +1556,26 @@ struct MeshMergeView: View {
         statusText = "Đang chạy Point-to-Plane ICP..."
         DispatchQueue.global(qos: .userInitiated).async {
             let res = MeshAlignEngine.refineICP(source: srcMesh, target: targetMesh, initTransform: initXF)
-                ?? AlignmentResult(transform: initXF, rmsMM: 99.0, inlierRatio: 0, pairCount: 0)
+
+            let colors = res.flatMap { candidate -> [SIMD4<Float>]? in
+                guard candidate.usable else { return nil }
+                return MeshAlignEngine.distanceColors(source: srcMesh, target: targetMesh, pose: candidate.transform)
+            }
             DispatchQueue.main.async {
                 isBusy = false
+                guard let res, let colors else {
+                    statusText = "ICP chưa đạt • Chọn lại 3 điểm trên vùng chung, cách xa nhau"
+                    return
+                }
+                statusText = ""
                 candidateResult = res
-                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform, colors: colors)
                 step = .preview
             }
         }
     }
 
-    private func buildPreviewScene(alignedSource: MeshData, transform xf: simd_float4x4) {
+    private func buildPreviewScene(alignedSource: MeshData, transform xf: simd_float4x4, colors: [SIMD4<Float>]) {
         let srcWorld = applyTransform(alignedSource, transform: xf)
         var allPts: [SIMD3<Float>] = []
         for item in alignedItems {
@@ -1496,7 +1597,7 @@ struct MeshMergeView: View {
             let xfm = applyTransform(item.mesh, transform: item.transform)
             if let geo = MeshTrimEngine.makeColoredGeometry(
                 mesh: xfm,
-                color: UIColor(red: 0.22, green: 0.78, blue: 0.45, alpha: 1.0),
+                color: .lightGray,
                 flip: meshFlip,
                 offset: -bounds.centerScn
             ) {
@@ -1505,7 +1606,7 @@ struct MeshMergeView: View {
         }
         if let geoSrc = MeshTrimEngine.makeColoredGeometry(
             mesh: srcWorld,
-            color: UIColor(red: 0.22, green: 0.56, blue: 0.96, alpha: 1.0),
+            color: .white, colors: colors,
             flip: meshFlip,
             offset: -bounds.centerScn
         ) {
@@ -1517,7 +1618,7 @@ struct MeshMergeView: View {
     }
 
     private func confirmCurrentAlignment() {
-        guard let srcMesh = currentSrcMesh, let res = candidateResult else { return }
+        guard let srcMesh = currentSrcMesh, let res = candidateResult, res.usable else { return }
         alignedItems.append((queueRecords[queueIndex], srcMesh, res.transform))
         queueIndex += 1
         candidateResult = nil

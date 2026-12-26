@@ -6,7 +6,7 @@ import simd
 
 // MARK: - CAD Primitive Models
 
-enum CADPrimitiveKind: String, CaseIterable, Identifiable {
+enum CADPrimitiveKind: String, CaseIterable, Identifiable, Codable {
     case plane = "Phẳng"
     case cylinder = "Trụ"
     case sphere = "Cầu"
@@ -50,7 +50,7 @@ enum CADPlaneRelation: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct CADPrimitive: Identifiable, Equatable {
+struct CADPrimitive: Identifiable, Equatable, Codable {
     var id: UUID = UUID()
     var name: String
     var kind: CADPrimitiveKind
@@ -68,6 +68,14 @@ struct CADPrimitive: Identifiable, Equatable {
     var length: Float
     var rmsMM: Float
     var inlierCount: Int
+
+    // Use the same right-handed frame for preview, sections and STEP.
+    var frame: (u: SIMD3<Float>, v: SIMD3<Float>, w: SIMD3<Float>) {
+        let base = CADMath.orthonormalBasis(for: axis)
+        let projected = uAxis - base.w * simd_dot(uAxis, base.w)
+        let u = CADMath.normalizedOrDefault(projected, fallback: base.u)
+        return (u, simd_cross(base.w, u), base.w)
+    }
 
     var diameterMM: Float { radius1 * 2000.0 }
     var diameter2MM: Float { radius2 * 2000.0 }
@@ -2028,10 +2036,12 @@ enum CADOverlayBuilder {
         let geom: SCNGeometry
         switch prim.kind {
         case .plane:
+            let f = prim.frame
+            holder.simdOrientation = simd_quatf(simd_float3x3(columns: (meshFlip(f.u), meshFlip(f.w), -meshFlip(f.v))))
             let box = SCNBox(
-                width: CGFloat(max(0.012, prim.radius1 * 2.0)),
+                width: CGFloat(prim.radius1 * 2.0),
                 height: 0.0008,
-                length: CGFloat(max(0.012, prim.radius2 * 2.0)),
+                length: CGFloat(prim.radius2 * 2.0),
                 chamferRadius: 0
             )
             geom = box
@@ -2320,17 +2330,23 @@ enum CADStepExporter {
         topItems.append(globalAx)
 
         for (idx, prim) in primitives.enumerated() {
+            guard prim.radius1 > 0,
+                  prim.kind != .plane || prim.radius2 > 0,
+                  prim.kind != .cone || prim.radius2 > prim.radius1,
+                  (prim.kind != .cylinder && prim.kind != .cone) || prim.length > 0 else {
+                throw NSError(domain: "Scan3D", code: 1, userInfo: [NSLocalizedDescriptionKey: "Kiểm tra kích thước của " + prim.name])
+            }
             let label = sb.safeName(prim.name, fallback: "\(prim.kind.defaultPrefix)_\(idx + 1)")
             let o = SIMD3<Double>(Double(prim.origin.x), Double(prim.origin.y), Double(prim.origin.z)) * 1000.0
-            let basisF = CADMath.orthonormalBasis(for: prim.axis)
+            let basisF = prim.frame
             let z = SIMD3<Double>(Double(basisF.w.x), Double(basisF.w.y), Double(basisF.w.z))
             let x = SIMD3<Double>(Double(basisF.u.x), Double(basisF.u.y), Double(basisF.u.z))
             let y = SIMD3<Double>(Double(basisF.v.x), Double(basisF.v.y), Double(basisF.v.z))
 
             switch prim.kind {
             case .plane:
-                let hx = max(5.0, Double(prim.radius1) * 1000.0)
-                let hy = max(5.0, Double(prim.radius2) * 1000.0)
+                let hx = Double(prim.radius1) * 1000.0
+                let hy = Double(prim.radius2) * 1000.0
                 let p0 = o - x * hx - y * hy
                 let p1 = o + x * hx - y * hy
                 let p2 = o + x * hx + y * hy
@@ -2349,8 +2365,8 @@ enum CADStepExporter {
                 topItems.append(model)
 
             case .cylinder:
-                let r = max(0.25, Double(prim.radius1) * 1000.0)
-                let halfL = max(1.0, Double(prim.length) * 500.0)
+                let r = Double(prim.radius1) * 1000.0
+                let halfL = Double(prim.length) * 500.0
                 let cBot = o - z * halfL
                 let cTop = o + z * halfL
                 let b0 = cBot + x * r
@@ -2383,9 +2399,9 @@ enum CADStepExporter {
                 topItems.append(solid)
 
             case .cone:
-                let r1 = max(0.05, Double(prim.radius1) * 1000.0)
-                let r2 = max(r1 + 0.05, Double(prim.radius2) * 1000.0)
-                let len = max(2.0, Double(prim.length) * 1000.0)
+                let r1 = Double(prim.radius1) * 1000.0
+                let r2 = Double(prim.radius2) * 1000.0
+                let len = Double(prim.length) * 1000.0
                 let halfL = len * 0.5
                 let semiAngle = atan2(r2 - r1, len)
                 let cBot = o - z * halfL
@@ -2420,7 +2436,7 @@ enum CADStepExporter {
                 topItems.append(solid)
 
             case .sphere:
-                let r = max(0.5, Double(prim.radius1) * 1000.0)
+                let r = Double(prim.radius1) * 1000.0
                 let e0 = o + x * r
                 let e1 = o - x * r
                 let ve0 = sb.vertex(e0)
