@@ -631,45 +631,415 @@ enum MeshAlignEngine {
         return t
     }
 
-    /// Coarse-to-Fine Point-to-Plane ICP dùng bảng băm voxel 3D, trọng số Huber để khớp khít < 0.5 mm.
+    /// Căn chỉnh TỰ ĐỘNG hoàn toàn (không cần chấm điểm) bằng 4D Point Pair Feature (PPF) Voting + kiểm chứng 3 tầng ICP.
+    static func autoAlignGlobal(source: MeshData, target: MeshData) -> AlignmentResult? {
+        guard source.vertices.count >= 100, target.vertices.count >= 100 else { return nil }
+
+        // Tính bounding box của mẫu đích
+        var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var validT = 0
+        let bStep = max(1, target.vertices.count / 10000)
+        for i in stride(from: 0, to: target.vertices.count, by: bStep) {
+            let p = target.vertices[i]
+            guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { continue }
+            minP = simd_min(minP, p)
+            maxP = simd_max(maxP, p)
+            validT += 1
+        }
+        guard validT >= 20 else { return nil }
+        let diag = simd_length(maxP - minP)
+        guard diag.isFinite && diag > 0.01 else { return nil }
+
+        let dStep = max(Float(0.004), min(Float(0.015), diag * 0.032))
+        let minPairDist = dStep * 2.0
+        let maxPairDist = diag * 0.75
+        let angStep = Float.pi / 12.0 // 15°
+        let alphaBins = 30            // 12° / bin
+        let alphaStep = (2.0 * Float.pi) / Float(alphaBins)
+
+        // Downsample thích ứng bằng voxel trung bình
+        var tVox = max(Float(0.006), diag * 0.042)
+        var tgtDesc = voxelDownsample(target, voxelSize: tVox, maxCount: 650)
+        for _ in 0..<3 where tgtDesc.count > 650 {
+            tVox *= 1.35
+            tgtDesc = voxelDownsample(target, voxelSize: tVox, maxCount: 650)
+        }
+        let sVox = max(Float(0.006), tVox * 1.15)
+        let srcDesc = voxelDownsample(source, voxelSize: sVox, maxCount: 320)
+        guard tgtDesc.count >= 35, srcDesc.count >= 25 else { return nil }
+
+        @inline(__always)
+        func clampUnit(_ x: Float) -> Float { max(-1.0, min(1.0, x)) }
+
+        @inline(__always)
+        func ppfKey(dist: Float, n1: SIMD3<Float>, n2: SIMD3<Float>, dUnit: SIMD3<Float>) -> UInt64 {
+            let qD = UInt64(min(1023, max(0, Int((dist / dStep).rounded()))))
+            let q1 = UInt64(min(12, max(0, Int((acos(clampUnit(simd_dot(n1, dUnit))) / angStep).rounded()))))
+            let q2 = UInt64(min(12, max(0, Int((acos(clampUnit(simd_dot(n2, dUnit))) / angStep).rounded()))))
+            let q3 = UInt64(min(12, max(0, Int((acos(clampUnit(simd_dot(n1, n2))) / angStep).rounded()))))
+            return qD | (q1 << 12) | (q2 << 16) | (q3 << 20)
+        }
+
+        // Khung local đưa (p -> 0, n -> +X)
+        func localFrame(p: SIMD3<Float>, n: SIMD3<Float>) -> simd_float4x4 {
+            let xAxis = SIMD3<Float>(1, 0, 0)
+            let d = simd_dot(n, xAxis)
+            let q: simd_quatf
+            if d < -0.9995 {
+                q = simd_quatf(angle: .pi, axis: SIMD3<Float>(0, 1, 0))
+            } else if d > 0.9995 {
+                q = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            } else {
+                q = simd_quatf(from: n, to: xAxis)
+            }
+            let r = simd_float3x3(q)
+            let t = -(r * p)
+            return simd_float4x4(columns: (
+                SIMD4<Float>(r.columns.0, 0),
+                SIMD4<Float>(r.columns.1, 0),
+                SIMD4<Float>(r.columns.2, 0),
+                SIMD4<Float>(t, 1)
+            ))
+        }
+
+        @inline(__always)
+        func alphaAngle(tMat: simd_float4x4, other: SIMD3<Float>) -> Float {
+            let ql4 = tMat * SIMD4<Float>(other, 1)
+            return atan2(-ql4.z, ql4.y)
+        }
+
+        // Xây bảng băm PPF 4D cho target (giới hạn <= 24 phần tử / bucket tránh bùng nổ mặt phẳng)
+        var table: [UInt64: [(refIdx: Int32, alpha: Float)]] = [:]
+        table.reserveCapacity(min(80000, tgtDesc.count * 40))
+
+        let tRefCount = tgtDesc.count
+        var tFrames: [simd_float4x4] = []
+        tFrames.reserveCapacity(tRefCount)
+        for i in 0..<tRefCount {
+            tFrames.append(localFrame(p: tgtDesc[i].p, n: tgtDesc[i].n))
+        }
+
+        let tSecStride = max(1, tRefCount / 180)
+        for i in 0..<tRefCount {
+            let p1 = tgtDesc[i].p
+            let n1 = tgtDesc[i].n
+            let tf = tFrames[i]
+            for j in stride(from: 0, to: tRefCount, by: tSecStride) where j != i {
+                let d = tgtDesc[j].p - p1
+                let dist = simd_length(d)
+                guard dist >= minPairDist && dist <= maxPairDist else { continue }
+                let dUnit = d / dist
+                let key = ppfKey(dist: dist, n1: n1, n2: tgtDesc[j].n, dUnit: dUnit)
+                let aModel = alphaAngle(tMat: tf, other: tgtDesc[j].p)
+                if var list = table[key] {
+                    if list.count < 24 {
+                        list.append((Int32(i), aModel))
+                        table[key] = list
+                    }
+                } else {
+                    table[key] = [(Int32(i), aModel)]
+                }
+            }
+        }
+
+        // Bỏ phiếu Hough từ tối đa 45 điểm tham chiếu phân bố đều trên source
+        let maxRefs = 45
+        let refStep = max(1, srcDesc.count / maxRefs)
+        let accSize = tRefCount * alphaBins
+        var acc = [Int32](repeating: 0, count: accSize)
+        var rawCandidates: [(score: Int32, transform: simd_float4x4)] = []
+        rawCandidates.reserveCapacity(maxRefs * 2 + 2)
+
+        for si in stride(from: 0, to: srcDesc.count, by: refStep) {
+            for k in 0..<accSize { acc[k] = 0 }
+            let sr = srcDesc[si]
+            let sFrame = localFrame(p: sr.p, n: sr.n)
+            for sj in 0..<srcDesc.count where sj != si {
+                let d = srcDesc[sj].p - sr.p
+                let dist = simd_length(d)
+                guard dist >= minPairDist && dist <= maxPairDist else { continue }
+                let key = ppfKey(dist: dist, n1: sr.n, n2: srcDesc[sj].n, dUnit: d / dist)
+                guard let matches = table[key] else { continue }
+                let aScene = alphaAngle(tMat: sFrame, other: srcDesc[sj].p)
+                for m in matches {
+                    var diff = aScene - m.alpha
+                    while diff < 0 { diff += 2.0 * Float.pi }
+                    while diff >= 2.0 * Float.pi { diff -= 2.0 * Float.pi }
+                    let bin = min(alphaBins - 1, max(0, Int(diff / alphaStep)))
+                    acc[Int(m.refIdx) * alphaBins + bin] += 1
+                }
+            }
+
+            // Rút 2 đỉnh phiếu cao nhất của điểm tham chiếu hiện tại
+            var top1V: Int32 = 0, top1Idx = -1
+            var top2V: Int32 = 0, top2Idx = -1
+            for idx in 0..<accSize {
+                let v = acc[idx]
+                if v > top1V {
+                    top2V = top1V; top2Idx = top1Idx
+                    top1V = v; top1Idx = idx
+                } else if v > top2V {
+                    top2V = v; top2Idx = idx
+                }
+            }
+            for (votes, flatIdx) in [(top1V, top1Idx), (top2V, top2Idx)] where votes >= 4 && flatIdx >= 0 {
+                let tIdx = flatIdx / alphaBins
+                let aBin = flatIdx % alphaBins
+                let alpha = (Float(aBin) + 0.5) * alphaStep
+                let rx = simd_float4x4(simd_quatf(angle: alpha, axis: SIMD3<Float>(1, 0, 0)))
+                let tCand = tFrames[tIdx].inverse * rx * sFrame
+                rawCandidates.append((votes, orthonormalize(tCand)))
+            }
+        }
+
+        @inline(__always)
+        func upper3x3(_ m: simd_float4x4) -> simd_float3x3 {
+            simd_float3x3(columns: (
+                SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+                SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z),
+                SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+            ))
+        }
+
+        // Lọc trùng giữ tối đa 14 pose khác biệt
+        rawCandidates.sort { $0.score > $1.score }
+        var distinctPoses: [simd_float4x4] = []
+        distinctPoses.reserveCapacity(16)
+        let transThresh = dStep * 2.0
+        let cosRotThresh = cos(20.0 * Float.pi / 180.0)
+        for cand in rawCandidates {
+            let pA = SIMD3<Float>(cand.transform.columns.3.x, cand.transform.columns.3.y, cand.transform.columns.3.z)
+            let rA = upper3x3(cand.transform)
+            let isDup = distinctPoses.contains { other in
+                let pB = SIMD3<Float>(other.columns.3.x, other.columns.3.y, other.columns.3.z)
+                if simd_distance(pA, pB) > transThresh { return false }
+                let rel = rA * upper3x3(other).transpose
+                let trace = rel.columns.0.x + rel.columns.1.y + rel.columns.2.z
+                let cosAng = max(-1.0, min(1.0, (trace - 1.0) * 0.5))
+                return cosAng >= cosRotThresh
+            }
+            if !isDup {
+                distinctPoses.append(cand.transform)
+                if distinctPoses.count >= 14 { break }
+            }
+        }
+
+        // Luôn thêm pose identity và dịch tâm trọng lực (rất hữu ích nếu 2 bản đã gần khớp sẵn)
+        distinctPoses.append(matrix_identity_float4x4)
+        var sMean = SIMD3<Float>(), tMean = SIMD3<Float>()
+        for sp in srcDesc { sMean += sp.p }
+        for tp in tgtDesc { tMean += tp.p }
+        sMean /= Float(srcDesc.count); tMean /= Float(tgtDesc.count)
+        var tCent = matrix_identity_float4x4
+        tCent.columns.3 = SIMD4<Float>(tMean - sMean, 1)
+        distinctPoses.append(tCent)
+
+        // Chấm điểm nhanh trên 1.500 điểm mẫu nguồn
+        let evalCell = max(Float(0.012), diag * 0.04)
+        let evalTgt = subsample(target, maxCount: 6000)
+        let evalSrc = subsample(source, maxCount: 1500)
+        guard evalTgt.count >= 50, evalSrc.count >= 50 else { return nil }
+        let evalGrid = buildVoxelGrid(points: evalTgt, cellSize: evalCell)
+        let invEval = 1.0 / evalCell
+        let evalMaxD2 = (evalCell * 1.1) * (evalCell * 1.1)
+
+        var scored: [(score: Float, transform: simd_float4x4)] = []
+        scored.reserveCapacity(distinctPoses.count)
+        for pose in distinctPoses {
+            var hits: Float = 0
+            for s in evalSrc {
+                let q4 = pose * SIMD4<Float>(s.p, 1)
+                let n4 = pose * SIMD4<Float>(s.n, 0)
+                let q = SIMD3<Float>(q4.x, q4.y, q4.z)
+                let qn = SIMD3<Float>(n4.x, n4.y, n4.z)
+                let cx = Int32(floor(q.x * invEval))
+                let cy = Int32(floor(q.y * invEval))
+                let cz = Int32(floor(q.z * invEval))
+                var matched = false
+                outer: for dz in Int32(-1)...1 {
+                    for dy in Int32(-1)...1 {
+                        for dx in Int32(-1)...1 {
+                            guard let bucket = evalGrid[SIMD3<Int32>(cx + dx, cy + dy, cz + dz)] else { continue }
+                            for ti in bucket {
+                                if simd_length_squared(q - evalTgt[ti].p) <= evalMaxD2 && simd_dot(qn, evalTgt[ti].n) > 0.45 {
+                                    matched = true
+                                    break outer
+                                }
+                            }
+                        }
+                    }
+                }
+                if matched { hits += 1 }
+            }
+            scored.append((hits / Float(evalSrc.count), pose))
+        }
+        scored.sort { $0.score > $1.score }
+
+        // Tinh chỉnh top 3 ứng viên tốt nhất bằng 3-stage ICP
+        var bestResult: AlignmentResult?
+        var bestQuality: Float = -1
+        for i in 0..<min(3, scored.count) {
+            guard let res = refineICP(source: source, target: target, initTransform: scored[i].transform) else { continue }
+            let quality = res.inlierRatio / max(Float(0.4), res.rmsMM)
+            if quality > bestQuality {
+                bestQuality = quality
+                bestResult = res
+            }
+        }
+        guard let winner = bestResult, winner.pairCount >= 80, winner.rmsMM < 6.0 else {
+            return nil
+        }
+        return winner
+    }
+
+    private static func voxelDownsample(_ mesh: MeshData,
+                                        voxelSize: Float,
+                                        maxCount: Int) -> [(p: SIMD3<Float>, n: SIMD3<Float>)] {
+        let inv = 1.0 / max(0.001, voxelSize)
+        var bins: [SIMD3<Int32>: (pSum: SIMD3<Float>, nSum: SIMD3<Float>, count: Int)] = [:]
+        bins.reserveCapacity(min(mesh.vertices.count, 4096))
+        for i in 0..<mesh.vertices.count {
+            let p = mesh.vertices[i]
+            guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { continue }
+            let rawN = i < mesh.normals.count ? mesh.normals[i] : SIMD3<Float>(0, 0, 1)
+            let nLen = simd_length(rawN)
+            guard rawN.x.isFinite && rawN.y.isFinite && rawN.z.isFinite && nLen > 1e-5 else { continue }
+            let key = SIMD3<Int32>(
+                Int32(floor(p.x * inv)),
+                Int32(floor(p.y * inv)),
+                Int32(floor(p.z * inv))
+            )
+            if var acc = bins[key] {
+                acc.pSum += p
+                acc.nSum += rawN / nLen
+                acc.count += 1
+                bins[key] = acc
+            } else {
+                bins[key] = (p, rawN / nLen, 1)
+            }
+        }
+        var all: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
+        all.reserveCapacity(bins.count)
+        for (_, v) in bins {
+            let nLen = simd_length(v.nSum)
+            guard nLen > 0.25 else { continue }
+            all.append((v.pSum / Float(v.count), v.nSum / nLen))
+        }
+        guard all.count > maxCount else { return all }
+        let step = max(1, all.count / maxCount)
+        var out: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
+        out.reserveCapacity(maxCount)
+        for i in stride(from: 0, to: all.count, by: step) {
+            out.append(all[i])
+            if out.count >= maxCount { break }
+        }
+        return out
+    }
+
+    private static func orthonormalize(_ m: simd_float4x4) -> simd_float4x4 {
+        var c0 = SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z)
+        var c1 = SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z)
+        let l0 = simd_length(c0)
+        c0 = l0 > 1e-6 ? (c0 / l0) : SIMD3<Float>(1, 0, 0)
+        c1 -= c0 * simd_dot(c1, c0)
+        let l1 = simd_length(c1)
+        c1 = l1 > 1e-6 ? (c1 / l1) : SIMD3<Float>(0, 1, 0)
+        let c2 = simd_normalize(simd_cross(c0, c1))
+        return simd_float4x4(columns: (
+            SIMD4<Float>(c0, 0),
+            SIMD4<Float>(c1, 0),
+            SIMD4<Float>(c2, 0),
+            SIMD4<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z, 1)
+        ))
+    }
+
+    /// 3-Stage Ultra-Coarse → Coarse → Fine Point-to-Plane ICP dùng bảng băm voxel 3D + Huber + chuẩn hóa trực chuẩn.
     static func refineICP(source: MeshData,
                           target: MeshData,
                           initTransform: simd_float4x4) -> AlignmentResult? {
         guard !source.vertices.isEmpty, !target.vertices.isEmpty else { return nil }
 
         let tgtPts = subsample(target, maxCount: 24000)
-        let srcPts = subsample(source, maxCount: 12000)
+        let srcPts = subsample(source, maxCount: 14000)
         guard tgtPts.count >= 80, srcPts.count >= 80 else { return nil }
 
-        var t = initTransform
+        var t = orthonormalize(initTransform)
 
-        // Coarse stage: 15 vòng (cell 10 mm, maxDist 25 mm, <= 6k điểm nguồn)
-        let coarseGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.010)
-        let coarseStep = max(1, srcPts.count / 6000)
-        var coarseSrc: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
-        coarseSrc.reserveCapacity(min(srcPts.count, 6000))
-        for i in stride(from: 0, to: srcPts.count, by: coarseStep) {
-            coarseSrc.append(srcPts[i])
+        // Stage 1: Ultra-Coarse (24 mm, maxDist 60 -> 28 mm, <= 4k điểm)
+        let ultraGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.024)
+        let ultraStep = max(1, srcPts.count / 4000)
+        var ultraSrc: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
+        ultraSrc.reserveCapacity(min(srcPts.count, 4000))
+        for i in stride(from: 0, to: srcPts.count, by: ultraStep) { ultraSrc.append(srcPts[i]) }
+        if runICPStage(
+            src: ultraSrc, tgt: tgtPts, grid: ultraGrid,
+            cellSize: 0.024, transform: &t,
+            iters: 12, maxDistStart: 0.060, maxDistEnd: 0.028,
+            minNormalDot: 0.25
+        ) == nil {
+            _ = runICPStage(
+                src: ultraSrc, tgt: tgtPts, grid: ultraGrid,
+                cellSize: 0.024, transform: &t,
+                iters: 12, maxDistStart: 0.060, maxDistEnd: 0.028,
+                minNormalDot: 0.0
+            )
         }
+        t = orthonormalize(t)
+
+        // Stage 2: Coarse (10 mm, maxDist 22 -> 12 mm, <= 7k điểm)
+        let coarseGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.010)
+        let coarseStep = max(1, srcPts.count / 7000)
+        var coarseSrc: [(p: SIMD3<Float>, n: SIMD3<Float>)] = []
+        coarseSrc.reserveCapacity(min(srcPts.count, 7000))
+        for i in stride(from: 0, to: srcPts.count, by: coarseStep) { coarseSrc.append(srcPts[i]) }
         _ = runICPStage(
             src: coarseSrc, tgt: tgtPts, grid: coarseGrid,
             cellSize: 0.010, transform: &t,
-            iters: 15, maxDistStart: 0.025, maxDistEnd: 0.014,
+            iters: 14, maxDistStart: 0.022, maxDistEnd: 0.012,
             minNormalDot: 0.50
         )
+        t = orthonormalize(t)
 
-        // Fine stage: 20 vòng (cell 4 mm, maxDist 8 mm -> 3.8 mm, <= 12k điểm nguồn)
+        // Stage 3: Fine (4 mm, maxDist 7.5 -> 3.0 mm, <= 14k điểm)
         let fineGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.004)
         guard let finalStats = runICPStage(
             src: srcPts, tgt: tgtPts, grid: fineGrid,
             cellSize: 0.004, transform: &t,
-            iters: 20, maxDistStart: 0.008, maxDistEnd: 0.0038,
-            minNormalDot: 0.68
+            iters: 20, maxDistStart: 0.0075, maxDistEnd: 0.0030,
+            minNormalDot: 0.70
         ) else {
             return nil
         }
+        t = orthonormalize(t)
 
         guard finalStats.pairCount >= 80 else { return nil }
+        return AlignmentResult(
+            transform: t,
+            rmsMM: finalStats.rms * 1000.0,
+            inlierRatio: Float(finalStats.pairCount) / Float(srcPts.count),
+            pairCount: finalStats.pairCount
+        )
+    }
+
+    /// Chạy riêng tầng tinh (Fine ICP) cho nút "Khớp tinh thêm" ở màn Preview.
+    static func refineFineOnly(source: MeshData,
+                               target: MeshData,
+                               initTransform: simd_float4x4) -> AlignmentResult? {
+        let tgtPts = subsample(target, maxCount: 24000)
+        let srcPts = subsample(source, maxCount: 14000)
+        guard tgtPts.count >= 80, srcPts.count >= 80 else { return nil }
+        var t = orthonormalize(initTransform)
+        let fineGrid = buildVoxelGrid(points: tgtPts, cellSize: 0.004)
+        guard let finalStats = runICPStage(
+            src: srcPts, tgt: tgtPts, grid: fineGrid,
+            cellSize: 0.004, transform: &t,
+            iters: 20, maxDistStart: 0.0075, maxDistEnd: 0.0028,
+            minNormalDot: 0.70
+        ) else {
+            return nil
+        }
+        t = orthonormalize(t)
         return AlignmentResult(
             transform: t,
             rmsMM: finalStats.rms * 1000.0,
@@ -832,17 +1202,19 @@ enum MeshAlignEngine {
 enum MeshMergeEngine {
     private static let hashBuckets = 262144
     private static let hashMask = 262143
-    private static let maxBlocks = 65536
+    private static let maxBlocks = 98304
     private static let chunkBlocks = 2048
 
-    /// Hòa lưới nhiều bản quét đã căn chỉnh bằng Sparse TSDF Re-Fusion (tái sử dụng TSDFMesher.extractSparseMesh).
+    /// Hòa lưới nhiều bản quét đã căn chỉnh bằng Gaussian-weighted Sparse TSDF Re-Fusion
+    /// kèm nội suy trọng tâm tam giác (barycentric sub-splatting) tránh hở lỗ mép nối.
     static func fuseMeshes(_ items: [(mesh: MeshData, transform: simd_float4x4)],
                            voxelSize: Float = 0.00135) -> MeshData {
         guard !items.isEmpty else { return MeshData() }
-        let trunc = max(voxelSize * 3.0, 0.0036)
+        let trunc = max(voxelSize * 2.5, 0.0032)
         let invVoxel = 1.0 / voxelSize
         let invTrunc = 1.0 / trunc
         let tangMax2 = (voxelSize * 1.65) * (voxelSize * 1.65)
+        let invGaussDenom = 1.0 / (voxelSize * voxelSize * 0.75)
         let invInt16: Float = 1.0 / 32767.0
 
         var hashTable = [SIMD4<Int32>](repeating: SIMD4<Int32>(0, 0, 0, -1), count: hashBuckets)
@@ -901,7 +1273,11 @@ enum MeshMergeEngine {
                         let signedD = simd_dot(diff, nW)
                         if abs(signedD) > trunc { continue }
                         let tang = diff - nW * signedD
-                        if simd_length_squared(tang) > tangMax2 { continue }
+                        let tang2 = simd_length_squared(tang)
+                        if tang2 > tangMax2 { continue }
+
+                        let wGauss = wAdd * exp(-tang2 * invGaussDenom) * 4.0
+                        if wGauss < 0.15 { continue }
 
                         let bx = gx >> 3
                         let ptr = getOrAllocBlock(bx, by, bz)
@@ -910,8 +1286,8 @@ enum MeshMergeEngine {
                         let oldW = Float(weightPool[vIdx])
                         let oldSdf = Float(sdfPool[vIdx]) * invInt16
                         let tsdf = max(-1.0, min(1.0, signedD * invTrunc))
-                        let totalW = oldW + wAdd
-                        let newSdf = oldW > 0 ? ((oldSdf * oldW + tsdf * wAdd) / totalW) : tsdf
+                        let totalW = oldW + wGauss
+                        let newSdf = oldW > 0 ? ((oldSdf * oldW + tsdf * wGauss) / totalW) : tsdf
                         sdfPool[vIdx] = Int16(max(-32767.0, min(32767.0, (newSdf * 32767.0).rounded())))
                         weightPool[vIdx] = UInt8(min(250.0, totalW))
                     }
@@ -919,8 +1295,7 @@ enum MeshMergeEngine {
             }
         }
 
-        let edgeMidThresh = voxelSize * 1.4
-        let edgeDenseThresh = voxelSize * 2.4
+        let subSplatThresh = voxelSize * 1.25
 
         for item in items {
             let mesh = item.mesh
@@ -933,38 +1308,49 @@ enum MeshMergeEngine {
             var validN = [Bool](repeating: false, count: vCount)
 
             for i in 0..<vCount {
-                let p4 = xf * SIMD4<Float>(mesh.vertices[i], 1)
-                worldV[i] = SIMD3<Float>(p4.x, p4.y, p4.z)
+                let lv = mesh.vertices[i]
+                guard lv.x.isFinite && lv.y.isFinite && lv.z.isFinite else { continue }
+                let p4 = xf * SIMD4<Float>(lv, 1)
+                let pv = SIMD3<Float>(p4.x, p4.y, p4.z)
+                guard pv.x.isFinite && pv.y.isFinite && pv.z.isFinite else { continue }
+                worldV[i] = pv
                 let rawN = (i < mesh.normals.count) ? mesh.normals[i] : SIMD3<Float>(0, 0, 1)
+                guard rawN.x.isFinite && rawN.y.isFinite && rawN.z.isFinite else { continue }
                 let n4 = xf * SIMD4<Float>(rawN, 0)
                 let nv = SIMD3<Float>(n4.x, n4.y, n4.z)
                 let nLen = simd_length(nv)
-                if nLen > 1e-5 {
+                if nLen.isFinite && nLen > 1e-5 {
                     worldN[i] = nv / nLen
                     validN[i] = true
                     splat(worldV[i], worldN[i], 2.0)
                 }
             }
 
-            // Nội suy thêm tâm/trung điểm cạnh cho tam giác lớn hơn ô voxel để tránh hở lỗ
+            // Nội suy trọng tâm tam giác (barycentric grid) cho mặt lớn hơn 1.25× voxelSize
             for k in stride(from: 0, to: mesh.indices.count, by: 3) {
                 let i0 = Int(mesh.indices[k]), i1 = Int(mesh.indices[k + 1]), i2 = Int(mesh.indices[k + 2])
+                guard i0 >= 0, i0 < vCount, i1 >= 0, i1 < vCount, i2 >= 0, i2 < vCount else { continue }
                 guard validN[i0], validN[i1], validN[i2] else { continue }
                 let p0 = worldV[i0], p1 = worldV[i1], p2 = worldV[i2]
-                let e01 = simd_distance(p0, p1)
-                let e12 = simd_distance(p1, p2)
-                let e02 = simd_distance(p0, p2)
-                let maxEdge = max(e01, max(e12, e02))
-                if maxEdge > edgeMidThresh {
+                let maxEdge = max(simd_distance(p0, p1), max(simd_distance(p1, p2), simd_distance(p0, p2)))
+                if maxEdge > subSplatThresh {
                     let fnRaw = simd_cross(p1 - p0, p2 - p0)
                     let fnLen = simd_length(fnRaw)
-                    guard fnLen > 1e-7 else { continue }
+                    guard fnLen.isFinite && fnLen > 1e-7 else { continue }
                     let fn = fnRaw / fnLen
-                    splat((p0 + p1 + p2) / 3.0, fn, 1.5)
-                    if maxEdge > edgeDenseThresh {
-                        if e01 > edgeMidThresh { splat(0.5 * (p0 + p1), fn, 1.0) }
-                        if e12 > edgeMidThresh { splat(0.5 * (p1 + p2), fn, 1.0) }
-                        if e02 > edgeMidThresh { splat(0.5 * (p0 + p2), fn, 1.0) }
+                    let steps = min(4, max(2, Int(ceil(maxEdge / voxelSize))))
+                    let invSteps = 1.0 / Float(steps)
+                    for a in 0...steps {
+                        for b in 0...(steps - a) {
+                            let c = steps - a - b
+                            // Bỏ qua 3 đỉnh góc đã được splat ở vòng trên
+                            if (a == steps) || (b == steps) || (c == steps) { continue }
+                            let wa = Float(a) * invSteps
+                            let wb = Float(b) * invSteps
+                            let wc = Float(c) * invSteps
+                            let pm = p0 * wa + p1 * wb + p2 * wc
+                            splat(pm, fn, 1.15)
+                        }
                     }
                 }
             }
@@ -979,7 +1365,7 @@ enum MeshMergeEngine {
             sdfPool: sdfPool,
             weightPool: weightPool
         )
-        let merged = TSDFMesher.extractSparseMesh(from: snap, minWeight: 2, smoothPasses: 1)
-        return TSDFMesher.removeSmallIslands(merged)
+        let merged = TSDFMesher.extractSparseMesh(from: snap, minWeight: 3, smoothPasses: 1)
+        return TSDFMesher.removeSmallIslands(merged, minRatio: 0.015)
     }
 }

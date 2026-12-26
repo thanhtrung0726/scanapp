@@ -1019,6 +1019,19 @@ struct MeshMergeView: View {
                     }
 
                     Button {
+                        undoLastActiveTabPoint()
+                    } label: {
+                        Label("Lùi 1 điểm", systemImage: "arrow.uturn.backward")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(activePtsCount > 0 ? 0.62 : 0.32))
+                            .foregroundStyle(activePtsCount > 0 ? .white : .gray)
+                            .clipShape(Capsule())
+                    }
+                    .disabled(activePtsCount == 0)
+
+                    Button {
                         clearActiveTabPoints()
                     } label: {
                         Label("Xóa điểm", systemImage: "trash")
@@ -1035,32 +1048,47 @@ struct MeshMergeView: View {
             }
             .padding(.horizontal, 6)
 
-            Text(statusText.isEmpty ? "Chấm >= 3 cặp cùng thứ tự màu: Đỏ → Vàng → Tím (trên A rồi đổi sang B)" : statusText)
+            Text(statusText.isEmpty ? "Bấm Tự động ghép, hoặc chấm >= 3 cặp Đỏ → Vàng → Tím (trên A rồi B)" : statusText)
                 .font(.caption2.monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
                 .padding(.horizontal)
 
-            HStack(spacing: 10) {
-                Button(pickMode ? "Chuyển sang Xoay" : "Bật Chấm điểm") {
+            HStack(spacing: 8) {
+                Button {
+                    runAutoAlign()
+                } label: {
+                    if isBusy && pickedBasePts.isEmpty {
+                        ProgressView().padding(.horizontal, 6)
+                    } else {
+                        Label("Tự động ghép", systemImage: "wand.and.stars")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .disabled(isBusy)
+
+                Button(pickMode ? "Xoay" : "Chấm điểm") {
                     pickMode.toggle()
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(pickMode ? .orange : .blue)
+                .disabled(isBusy)
 
                 Button {
                     runAlignmentICP()
                 } label: {
-                    if isBusy {
-                        ProgressView().padding(.horizontal, 8)
+                    if isBusy && !pickedBasePts.isEmpty {
+                        ProgressView().padding(.horizontal, 6)
                     } else {
-                        Text("Khớp tự động (ICP)")
+                        Text("Khớp ICP")
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
                 .disabled(isBusy || pickedBasePts.count < 3 || pickedBasePts.count != pickedSrcPts.count)
             }
+            .font(.caption.bold())
             .padding(.horizontal)
         }
     }
@@ -1110,7 +1138,7 @@ struct MeshMergeView: View {
                 .padding(.horizontal)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button("Chấm lại") {
                     pickedBasePts.removeAll()
                     pickedSrcPts.removeAll()
@@ -1119,13 +1147,29 @@ struct MeshMergeView: View {
                     step = .pick
                 }
                 .buttonStyle(.bordered)
+                .disabled(isBusy)
 
-                Button(isLast ? "Hòa lưới & Lưu" : "Xác nhận & ghép mẫu tiếp") {
+                Button {
+                    runRefineFineOnly()
+                } label: {
+                    if isBusy {
+                        ProgressView().padding(.horizontal, 6)
+                    } else {
+                        Text("Khớp tinh thêm")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .disabled(isBusy || candidateResult == nil)
+
+                Button(isLast ? "Hòa lưới & Lưu" : "Ghép mẫu tiếp") {
                     confirmCurrentAlignment()
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                .disabled(isBusy)
             }
+            .font(.caption.bold())
             .padding(.horizontal)
         }
     }
@@ -1206,6 +1250,20 @@ struct MeshMergeView: View {
             }
         }
         activeTab = next
+    }
+
+    private func undoLastActiveTabPoint() {
+        if activeTab == .base {
+            guard !pickedBasePts.isEmpty else { return }
+            pickedBasePts.removeLast()
+            rebuildMarkerSpheres(node: baseMarkersNode, pts: pickedBasePts, center: baseCenterScn, radius: markerRadius(for: baseCenterScn, eyeZ: baseDefaultEyeZ))
+            statusText = "Đã lùi 1 điểm trên Gốc A (còn \(pickedBasePts.count))"
+        } else {
+            guard !pickedSrcPts.isEmpty else { return }
+            pickedSrcPts.removeLast()
+            rebuildMarkerSpheres(node: srcMarkersNode, pts: pickedSrcPts, center: srcCenterScn, radius: markerRadius(for: srcCenterScn, eyeZ: srcDefaultEyeZ))
+            statusText = "Đã lùi 1 điểm trên Mẫu B (còn \(pickedSrcPts.count))"
+        }
     }
 
     private func clearActiveTabPoints() {
@@ -1352,6 +1410,45 @@ struct MeshMergeView: View {
         return MeshData(vertices: outV, normals: outN, indices: outI)
     }
 
+    private func runAutoAlign() {
+        guard let srcMesh = currentSrcMesh else { return }
+        let targetMesh = buildCombinedTargetMesh()
+        isBusy = true
+        statusText = "Đang tự động tìm góc ghép (PPF + 3-Stage ICP)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = MeshAlignEngine.autoAlignGlobal(source: srcMesh, target: targetMesh)
+            DispatchQueue.main.async {
+                isBusy = false
+                guard let res else {
+                    statusText = "Tự động chưa chắc chắn (vật đối xứng / ít vùng trùng) — hãy chấm >= 3 cặp điểm"
+                    return
+                }
+                candidateResult = res
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+                step = .preview
+            }
+        }
+    }
+
+    private func runRefineFineOnly() {
+        guard let srcMesh = currentSrcMesh, let cur = candidateResult else { return }
+        let targetMesh = buildCombinedTargetMesh()
+        isBusy = true
+        statusText = "Đang chạy thêm vòng tinh (Fine ICP)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = MeshAlignEngine.refineFineOnly(source: srcMesh, target: targetMesh, initTransform: cur.transform)
+            DispatchQueue.main.async {
+                isBusy = false
+                guard let res else {
+                    statusText = "Không cải thiện được thêm"
+                    return
+                }
+                candidateResult = res
+                buildPreviewScene(alignedSource: srcMesh, transform: res.transform)
+            }
+        }
+    }
+
     private func runAlignmentICP() {
         guard let srcMesh = currentSrcMesh,
               pickedBasePts.count >= 3,
@@ -1442,6 +1539,12 @@ struct MeshMergeView: View {
 
         step = .fusing
         statusText = "Giữ nguyên các file gốc, tạo file hợp nhất mới..."
+        // Giải phóng RAM/GPU SceneKit ngay trước khi hòa lưới Sparse TSDF
+        baseScene = SCNScene()
+        srcScene = SCNScene()
+        previewScene = SCNScene()
+        currentSrcMesh = nil
+
         DispatchQueue.global(qos: .userInitiated).async {
             let merged = MeshMergeEngine.fuseMeshes(itemsToFuse, voxelSize: voxel)
             DispatchQueue.main.async {

@@ -1573,14 +1573,17 @@ struct CADPrepView: View {
         let result = CADMeshEditor.alignWorld(mesh: currentMesh, primitives: primitives, basePlane: basePlane, secondary: sec)
         currentMesh = result.0
         primitives = result.1
+        candidateBase = nil
+        candidatePreview = nil
+        pickedSeeds = []
+        selectedMask = [Bool](repeating: false, count: currentMesh.vertices.count)
+        selectedVertexCount = 0
+        cachedFitSamplePts = []
         hasModified = true
 
         let bounds = computeBoundsCenterAndEyeZ(currentMesh.vertices)
         centerScn = bounds.centerScn
         defaultEyeZ = bounds.eyeZ
-        cachedFitSamplePts = selectedVertexCount >= 6
-            ? CADPrimitiveFitter.extractSamples(mesh: currentMesh, mask: selectedMask, maxSamples: 1000).pts
-            : []
         eye.simdTransform = matrix_identity_float4x4
         eye.position = SCNVector3(0, 0, bounds.eyeZ)
         scnProxy.resetCamera(to: eye)
