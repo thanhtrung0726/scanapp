@@ -85,6 +85,18 @@ struct ScanSection {
         return section
     }
 
+    func coordinates(selected: Set<UUID>) -> String? {
+        let chosen = holes.filter { selected.contains($0.id) }
+        guard let fit = PitchCircle.fit(chosen.map(\.center)) else { return nil }
+        var csv = "id,x_mm,y_mm,diameter_mm,pcd_x_mm,pcd_y_mm,pcd_mm,radial_error_mm\n"
+        for h in chosen {
+            let delta = simd_distance(h.center, fit.center) - fit.radius
+            csv += "\(h.id),\(h.center.x),\(h.center.y),\(h.radius*2),"
+            csv += "\(fit.center.x),\(fit.center.y),\(fit.radius*2),\(delta)\n"
+        }
+        return csv
+    }
+
     func dxf(selected: Set<UUID>) -> String {
         let picked = holes.filter { selected.contains($0.id) }
         var out = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"

@@ -66,3 +66,10 @@ let invalid = try? ContactPart.build(plate, mask: [true,true,true,true], plane: 
                                      heightMM: 0.2, gapMM: 0.3, reverse: false)
 precondition(invalid == nil)
 print("Passed contact solid and axial gap checks")
+
+let csv = section.coordinates(selected: Set(features.map(\.id)))!
+precondition(csv.split(separator: "\n").count == 5)
+precondition(section.coordinates(selected: []) == nil)
+if let output = ProcessInfo.processInfo.environment["PCD_SAMPLE"] {
+    try csv.write(toFile: output, atomically: true, encoding: .utf8)
+}

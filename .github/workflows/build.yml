@@ -4,8 +4,44 @@ on:
     branches: [_gpt_scan3d]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
+  geometry:
+    if: github.ref == 'refs/heads/_gpt_scan3d'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify geometry and scan files
+        env:
+          PCD_SAMPLE: sample.csv
+        run: |
+          set -o pipefail
+          if ! python3 Tests/geometry.py 2>&1 | tee "$RUNNER_TEMP/tests.log"; then
+            head -25 "$RUNNER_TEMP/tests.log" | sed 's/^/::error::/'
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: _gpt_test_pattern
+          path: sample.csv
+          retention-days: 1
+  flange:
+    needs: geometry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: Tools/requirements.txt
+      - uses: actions/download-artifact@v6
+        with:
+          name: _gpt_test_pattern
+      - run: python -m pip install -r Tools/requirements.txt
+      - run: python Tests/flange.py sample.csv
   build:
     if: github.ref == 'refs/heads/_gpt_scan3d'
     concurrency:
@@ -20,13 +56,6 @@ jobs:
           XCODEGEN_BIN=$(find xcodegen_bin -name xcodegen -type f | head -n 1)
           chmod +x "$XCODEGEN_BIN"
           "$XCODEGEN_BIN" generate
-      - name: Verify geometry and scan files
-        run: |
-          set -o pipefail
-          if ! python3 Tests/geometry.py 2>&1 | tee "$RUNNER_TEMP/tests.log"; then
-            head -25 "$RUNNER_TEMP/tests.log" | sed 's/^/::error::/'
-            exit 1
-          fi
       - name: Build iOS
         run: |
           set -o pipefail
@@ -42,8 +71,18 @@ jobs:
         with:
           name: _gpt_Scan3D-ipa
           path: _gpt_Scan3D.ipa
+  publish:
+    needs: [build, flange]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: _gpt_Scan3D-ipa
       - name: Publish GPT preview
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="_gpt_${GITHUB_SHA::10}"

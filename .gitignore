@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.ipa
+_gpt_PCD*.csv
+_gpt_Flange_*.step
+*.s3d
+DerivedData/
+build/
+.DS_Store

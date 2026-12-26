@@ -72,6 +72,7 @@ struct SectionWorkshop: View {
                 }))
             }
             if let p = pitch {
+                Button("Xuất tọa độ lỗ CSV • dựng mặt bích") { export(result, csv: true) }
                 Text(String(format: "PCD Ø%.3f mm • RMS %.3f mm\nTâm (%.3f, %.3f) mm", p.radius*2, p.rms, p.center.x, p.center.y))
                     .foregroundStyle(.teal)
                 if selected.count == 3 { Text("Ba tâm luôn xác định một đường tròn. Cần thêm tâm để kiểm tra sai lệch.").font(.caption) }
@@ -95,7 +96,7 @@ struct SectionWorkshop: View {
         }
     }
 
-    private func export(_ result: ScanSection?) {
+    private func export(_ result: ScanSection?, csv: Bool = false) {
         let input = mesh, ids = picked
         busy = true; error = ""
         Task {
@@ -107,8 +108,10 @@ struct SectionWorkshop: View {
                     }
                     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let file = dir.appendingPathComponent("_gpt_Section.dxf")
-                    try result.dxf(selected: ids).write(to: file, atomically: true, encoding: .utf8)
+                    let file = dir.appendingPathComponent(csv ? "_gpt_PCD.csv" : "_gpt_Section.dxf")
+                    let text = csv ? result.coordinates(selected: ids) : result.dxf(selected: ids)
+                    guard let text else { throw ScanExportError.emptyPoints }
+                    try text.write(to: file, atomically: true, encoding: .utf8)
                     return file
                 }.value
                 share = ExportedShareItem(url: url)

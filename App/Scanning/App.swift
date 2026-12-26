@@ -449,6 +449,11 @@ struct ContentView: View {
                     .font(.caption)
             }
 
+            if s.scaleMode == .detail {
+                Text("Lỗ sâu • Quét hai phía, giữ một vùng chung để ghép. Không vá miệng lỗ cần đo.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
             Text(s.modeDescription)
                 .font(.caption2)
                 .foregroundStyle(.secondary)

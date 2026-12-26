@@ -702,7 +702,7 @@ struct MeshTrimView: View {
     private var repairPanel: some View {
         VStack(spacing: 6) {
             if let edit = pendingEdit {
-                Text("Đang xem thử • vùng vá màu cam").font(.caption)
+                Text(edit.vertices.count == currentMesh.vertices.count ? "Đang xem thử làm mịn" : "Đang xem thử • vùng vá màu cam").font(.caption)
                 HStack {
                     Button("Bỏ thay đổi") {
                         pendingEdit = nil
@@ -726,7 +726,11 @@ struct MeshTrimView: View {
                 }.pickerStyle(.segmented)
                 HStack {
                     Text("Chu vi ≤ \(Int(maxHoleMM)) mm").font(.caption.monospacedDigit())
-                    Slider(value: $maxHoleMM, in: 3...120, step: 1)
+                    Slider(value: $maxHoleMM, in: 3...120, step: 1, onEditingChanged: { editing in
+                        guard !editing else { return }
+                        pickedRims = Set(pickedRims.filter { rims.indices.contains($0) && rims[$0].perimeterMM <= maxHoleMM })
+                        paintRims()
+                    })
                     Button("Chọn tự động") { autoPick() }.font(.caption)
                 }
                 HStack {
@@ -884,6 +888,7 @@ struct MeshMergeView: View {
 
     @State private var activeTab: MergePickTab = .base
     @State private var pickMode = false
+    @State private var showOther = true
     @State private var pickedBasePts: [SIMD3<Float>] = []
     @State private var pickedSrcPts: [SIMD3<Float>] = []
     @State private var pickProxy = InteractiveSCNProxy()
@@ -1010,6 +1015,34 @@ struct MeshMergeView: View {
         }
     }
 
+    private var companionPreview: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if showOther {
+                InteractiveSCNView(scene: activeTab == .base ? srcScene : baseScene,
+                                   pointOfView: activeTab == .base ? srcEye : baseEye,
+                                   allowCameraControl: false)
+                    .allowsHitTesting(false)
+                    .frame(width: 105, height: 110)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.7)))
+                    .contentShape(Rectangle())
+                    .onTapGesture { if !isBusy { switchPickTab(to: activeTab == .base ? .src : .base) } }
+            }
+            Button {
+                showOther.toggle()
+            } label: {
+                Label(showOther ? (activeTab == .base ? "Ẩn B" : "Ẩn A") : "So A/B",
+                      systemImage: showOther ? "eye.slash" : "rectangle.on.rectangle")
+                    .font(.caption2.bold())
+                    .padding(6)
+                    .background(Color.black.opacity(0.65))
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(8)
+    }
+
     private var pickView: some View {
         let srcName = queueIndex < queueRecords.count ? queueRecords[queueIndex].name : "Mẫu B"
         let activeScene = (activeTab == .base) ? baseScene : srcScene
@@ -1075,6 +1108,7 @@ struct MeshMergeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(activeAccent.opacity(pickMode ? 0.9 : 0.35), lineWidth: 1.5))
+                    .overlay(alignment: .bottomLeading) { companionPreview }
 
                 HStack(spacing: 6) {
                     Button {
