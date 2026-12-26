@@ -2052,6 +2052,21 @@ final class Scanner: NSObject, ObservableObject, AVCaptureDataOutputSynchronizer
               MarkerResumeGate.close(fit.pose, pose, meters: 0.055, radians: 0.17) else {
             return hold("Góc lệch • Về góc cũ")
         }
+        // A locked map can supply pixel-only matches. At grazing angles those
+        // alone can fit a wrong pose even with a small 2D residual.
+        let grazing = matched.filter { $0.coreAspect >= 2.35 }.count * 2 >= matched.count
+        if grazing || matched.filter({ $0.hasValidDepth }).count < 3 {
+            let measured = matched.compactMap { detection -> SIMD3<Float>? in
+                guard detection.hasValidDepth,
+                      let marker = physicalTracker.globalMarkers.first(where: { $0.id == detection.matchedID }) else { return nil }
+                let p = fit.pose * SIMD4<Float>(detection.pCam,1)
+                let point = SIMD3<Float>(p.x,p.y,p.z)
+                return simd_distance(point, marker.pWorld) <= 0.005 ? marker.pWorld : nil
+            }
+            guard MarkerResumeGate.supportedAtLowAngle(measured, pose: fit.pose, predicted: predicted) else {
+                return hold("Góc thấp • Nâng máy tìm lại độ sâu")
+            }
+        }
         if isRecordingActive && markerGate.ready {
             guard markerGate.acceptsFirstFrame(fit.pose, ids: ids, now: now) else {
                 return hold("Góc đã đổi • Giữ yên lại")

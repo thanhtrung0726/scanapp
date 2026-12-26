@@ -118,6 +118,14 @@ func checkStaticMarkers() {
     gate.observe(shifted, ids: [6,7,8], now: 4.1, resuming: true)
     precondition(!gate.ready && !gate.fresh(4.1))
 
+    let table: [SIMD3<Float>] = [.zero, SIMD3(0.10,0,0), SIMD3(0.05,0.02,0)]
+    precondition(MarkerResumeGate.supportedAtLowAngle(table, pose: id, predicted: id))
+    precondition(!MarkerResumeGate.supportedAtLowAngle(Array(table.prefix(2)), pose: id, predicted: id))
+    precondition(!MarkerResumeGate.supportedAtLowAngle(table, pose: shifted, predicted: id))
+    precondition(!MarkerResumeGate.supportedAtLowAngle(table, pose: rotated, predicted: id))
+    let line = [table[0], table[1], SIMD3<Float>(0.05,0,0)]
+    precondition(!MarkerResumeGate.supportedAtLowAngle(line, pose: id, predicted: id))
+
     let ring = PrintedRing(aspect: 3.7, angle: .pi / 5)
     let major = ring.direction(1,0), minor = ring.direction(0,1)
     precondition(abs(simd_length(major) / simd_length(minor) - 3.7) < 0.001)

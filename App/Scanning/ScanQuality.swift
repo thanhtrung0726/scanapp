@@ -177,6 +177,16 @@ struct MarkerResumeGate {
         return simd_distance(a.columns.3, b.columns.3) <= meters && trace >= 1 + 2 * cos(radians)
     }
 
+    static func supportedAtLowAngle(_ world: [SIMD3<Float>], pose: simd_float4x4,
+                                    predicted: simd_float4x4) -> Bool {
+        guard world.count >= 3, let a = world.first,
+              let b = world.max(by: { simd_length_squared($0 - a) < simd_length_squared($1 - a) }),
+              close(pose, predicted, meters: 0.016, radians: 0.040) else { return false }
+        let span = simd_length(b - a)
+        guard span >= 0.035 else { return false }
+        return world.contains { simd_length(simd_cross(b - a, $0 - a)) >= span * 0.008 }
+    }
+
     static func spread(_ points: [SIMD2<Float>]) -> Bool {
         guard points.count >= minimum, let a = points.first,
               let b = points.max(by: { simd_length_squared($0 - a) < simd_length_squared($1 - a) })

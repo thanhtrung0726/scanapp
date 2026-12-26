@@ -22,6 +22,7 @@ struct DetectedPhysicalMarker {
     var score: Float
     var matchedID: Int
     var checkPrintedSize = false
+    var coreAspect: Float = 1
 
     func matchesSize(of marker: GlobalPhysicalMarker) -> Bool {
         !checkPrintedSize || PrintedRing.compatible(physRadius * 2, marker.physRadius * 2)
@@ -870,7 +871,8 @@ final class PhysicalMarkerTracker {
                     isDark: false,
                     physRadius: physDiam * 0.5,
                     score: score,
-                    matchedID: -1, checkPrintedSize: staticRings && hasValidDepth
+                    matchedID: -1, checkPrintedSize: staticRings && hasValidDepth,
+                    coreAspect: Float(axisRatioI)
                 )
 
                 var dupIdx = -1
